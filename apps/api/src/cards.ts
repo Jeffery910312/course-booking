@@ -1,12 +1,15 @@
+import { randomUUID } from "node:crypto";
 import { allocate } from "@booking/shared";
 import {
   z,
   str,
   id,
   empty,
+  pos,
   signed,
   time,
   ensure,
+  fail,
   ledger,
   journal,
   type Route,
@@ -48,6 +51,47 @@ export async function expire(c: Ctx, only?: string) {
   }
   return { expired: rows.length };
 }
+
+async function lockActiveCards(c: Ctx, ...ids: string[]) {
+  // Acquire the entire set before expire() can lock an individual card.
+  const rows = await c.s.rows(
+    "select * from student_cards where id=any($1::uuid[]) order by id for update",
+    ids,
+  );
+  if (rows.length !== ids.length) fail("NOT_FOUND", 404);
+  for (const row of rows) await expire(c, row.id);
+  const active = await c.s.rows(
+    "select * from student_cards where id=any($1::uuid[]) and status='ACTIVE' and expires_at>clock_timestamp()",
+    ids,
+  );
+  ensure(active.length === ids.length, "CARD_INACTIVE");
+  return ids.map((id) => active.find((x) => x.id === id.toLowerCase())!);
+}
+
+async function postTransfer(
+  c: Ctx,
+  kind: "ROLLOVER" | "TRANSFER",
+  from_card_id: string,
+  to_card_id: string,
+  points: bigint,
+  amount_minor: bigint,
+  reason: string,
+  transfer_id = randomUUID(),
+) {
+  // post_card_transfer writes both ledger entries and closes a rollover source.
+  await c.s.insert("card_transfers", {
+    id: transfer_id,
+    kind,
+    from_card_id,
+    to_card_id,
+    points,
+    amount_minor,
+    actor_id: c.u.id,
+    reason,
+  });
+  return { transfer_id, from_card_id, to_card_id, points, amount_minor };
+}
+
 export function cards(route: Route) {
   route("GET", "/me/cards", "STUDENT", empty, async ({ s, u }) =>
     s.rows(
@@ -69,6 +113,92 @@ export function cards(route: Route) {
   );
   route("GET", "/admin/cards", "ADMIN", empty, async ({ s }) =>
     s.rows("select * from student_cards"),
+  );
+  route("GET", "/admin/cards/transfers", "ADMIN", empty, async ({ s }) =>
+    s.rows(`select t.*,f.student_id from_student_id,d.student_id to_student_id
+      from card_transfers t join student_cards f on f.id=t.from_card_id
+      join student_cards d on d.id=t.to_card_id order by t.created_at desc,t.id desc`),
+  );
+  route(
+    "POST",
+    "/admin/cards/rollover",
+    "FINANCE",
+    z.strictObject({ from_card_id: id, to_card_id: id, reason: str }),
+    async (c, b) => {
+      ensure(b.from_card_id.toLowerCase() !== b.to_card_id.toLowerCase());
+      const [from, to] = await lockActiveCards(c, b.from_card_id, b.to_card_id);
+      ensure(from.student_id === to.student_id, "DIFFERENT_STUDENT");
+      ensure(BigInt(from.reserved_points) === 0n, "RESERVED_POINTS");
+      const points = BigInt(from.balance_points);
+      ensure(points > 0n, "EMPTY_CARD");
+      return postTransfer(
+        c,
+        "ROLLOVER",
+        from.id,
+        to.id,
+        points,
+        BigInt(from.available_value_minor),
+        b.reason,
+      );
+    },
+  );
+  route(
+    "POST",
+    "/admin/cards/transfer",
+    "FINANCE",
+    z.strictObject({
+      from_card_id: id,
+      to_student_id: id,
+      points: pos,
+      reason: str,
+    }),
+    async (c, b) => {
+      const { s } = c;
+      const student = await s.one(
+        `select d.id from students d join users u on u.id=d.user_id
+         where d.id=$1 and u.status='ACTIVE' for share of d,u`,
+        b.to_student_id,
+      );
+      const [from] = await lockActiveCards(c, b.from_card_id);
+      ensure(student.id !== from.student_id, "SAME_STUDENT");
+      const points = BigInt(b.points),
+        balance = BigInt(from.balance_points);
+      if (points > balance) fail("INSUFFICIENT_POINTS");
+      const amount = allocate(
+        BigInt(from.available_value_minor),
+        points,
+        balance,
+      );
+      const transferId = randomUUID();
+      // Copy timestamps in PostgreSQL to retain the source's full precision.
+      const to = await s.one(
+        `insert into student_cards(student_id,origin_transfer_id,original_points,paid_amount_minor,
+          valid_from,expires_at,plan_snapshot,status)
+         select $1,$2,$3,$4,valid_from,expires_at,plan_snapshot || jsonb_build_object('transferred_from',id),'ACTIVE'
+         from student_cards where id=$5 returning id`,
+        student.id,
+        transferId,
+        points,
+        amount,
+        from.id,
+      );
+      await s.insert("card_value_lots", {
+        card_id: to.id,
+        unit_price_num: amount,
+        unit_price_den: points,
+      });
+      const result = await postTransfer(
+        c,
+        "TRANSFER",
+        from.id,
+        to.id,
+        points,
+        amount,
+        b.reason,
+        transferId,
+      );
+      return { ...result, to_student_id: student.id };
+    },
   );
   route("POST", "/admin/cards/expire", "FINANCE", empty, (c) => expire(c));
   route(

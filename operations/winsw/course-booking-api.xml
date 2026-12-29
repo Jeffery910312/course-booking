@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<service>
+  <id>course-booking-api</id>
+  <name>Course Booking API</name>
+  <description>Course Booking web API and local PostgreSQL when configured</description>
+  <executable>C:\Program Files\nodejs\node.exe</executable>
+  <arguments>scripts/dev-pg.mjs start</arguments>
+  <workingdirectory>D:\MyProgram\course-booking</workingdirectory>
+  <serviceaccount>
+    <!-- WinSW v2 reads domain/user. WinSW v3 reads username. -->
+    <domain>NT AUTHORITY</domain>
+    <user>LocalService</user>
+    <username>NT AUTHORITY\LocalService</username>
+  </serviceaccount>
+  <startmode>Automatic</startmode>
+  <delayedAutoStart>true</delayedAutoStart>
+  <stoptimeout>60 sec</stoptimeout>
+  <stopparentprocessfirst>true</stopparentprocessfirst>
+  <onfailure action="restart" delay="15 sec" />
+  <onfailure action="restart" delay="60 sec" />
+  <onfailure action="restart" delay="120 sec" />
+  <onfailure action="none" />
+  <resetfailure>1 hour</resetfailure>
+  <logpath>%BASE%\logs\api</logpath>
+  <log mode="roll-by-size-time">
+    <sizeThreshold>10240</sizeThreshold>
+    <pattern>yyyyMMdd</pattern>
+    <autoRollAtTime>00:00:00</autoRollAtTime>
+    <zipOlderThanNumDays>7</zipOlderThanNumDays>
+  </log>
+</service>

@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref } from 'vue'
 import { Plus } from 'lucide-vue-next'
+import { formatUnits } from '@booking/shared'
 import { get, write } from '../../api/client'
 import type { Row, Statement as PayStatement } from '../../api/types'
 import Badge from '../../components/Badge.vue'
@@ -12,6 +13,7 @@ import Modal from '../../components/Modal.vue'
 import Statement from '../../components/Statement.vue'
 import { useCommand } from '../../lib/commands'
 import { dateTime, decimalToMinor, money, shortId, statusLabel, today } from '../../lib/format'
+import { downloadCsv } from '../../lib/export'
 import { decimal, formBody, initialValues, integer, option, options, reason, select, textField, type Field } from '../../lib/forms'
 import { useAction } from '../../lib/state'
 
@@ -61,8 +63,11 @@ function refresh() {
   })
 }
 function refreshRun(id: string) {
-  runId.value = id
-  return detail.run(async () => { statements.value = await get<PayStatement[]>('/admin/payroll-runs/' + id) })
+  return detail.run(async () => {
+    runId.value = id
+    statements.value = []
+    statements.value = await get<PayStatement[]>('/admin/payroll-runs/' + id)
+  })
 }
 onMounted(refresh)
 function editRule(row?: Row) {
@@ -117,7 +122,26 @@ function runAction(run: Run, action: 'adjustments' | 'calculate' | 'confirm') {
   post('/admin/payroll-runs/' + run.id + '/' + action, config, async () => { await refresh(); await refreshRun(run.id) })
 }
 function showStatement(id: string) {
-  return detail.run(async () => { statement.value = await get<PayStatement>('/admin/payroll-statements/' + id) })
+  return detail.run(async () => {
+    const entry = await get<PayStatement>('/admin/payroll-statements/' + id)
+    const run = runs.value.find(item => item.id === entry.run_id)
+    statement.value = { ...entry, period_start: entry.period_start ?? run?.period_start, period_end: entry.period_end ?? run?.period_end }
+  })
+}
+function exportRun(run: Run) {
+  const entries = statements.value.filter(item => item.run_id === run.id)
+  return detail.run(async () => {
+    const rows: string[][] = []
+    for (let start = 0; start < entries.length; start += 8) {
+      const batch = await Promise.all(entries.slice(start, start + 8).map(async entry => {
+        const item = entry.items == null ? await get<PayStatement>('/admin/payroll-statements/' + entry.id) : entry
+        if (item.items == null) throw new Error('薪資單明細尚未載入，請重新匯出。')
+        return [teacherName(item.teacher_id), formatUnits(BigInt(item.net_minor)), statusLabel(item.status ?? run.status), String(item.items.length)]
+      }))
+      rows.push(...batch)
+    }
+    downloadCsv('薪資總表-' + run.period_start.slice(0, 7) + '.csv', ['老師', '應發金額（新台幣元）', '狀態', '明細筆數'], rows)
+  })
 }
 function payment(id: string) {
   post<{ paid_at: string; amount_minor: string }>('/admin/payroll-statements/' + id + '/payments', {
@@ -149,7 +173,7 @@ function payment(id: string) {
       </DataTable>
     </section>
     <section v-if="activeRun" class="panel stack">
-      <div class="section-head"><h2>{{ activeRun.period_start.slice(0, 7) }} 薪資單</h2><Badge :value="activeRun.status" /></div>
+      <div class="section-head"><h2>{{ activeRun.period_start.slice(0, 7) }} 薪資單</h2><div class="actions"><Badge :value="activeRun.status" /><button type="button" class="secondary small" :disabled="detail.busy.value || !statements.length" @click="exportRun(activeRun)">匯出本期薪資總表 CSV</button></div></div>
       <div v-if="!['CONFIRMED', 'PAID'].includes(activeRun.status)" class="actions">
         <button class="secondary small" @click="runAction(activeRun, 'adjustments')">薪資加減項</button><button class="secondary small" @click="runAction(activeRun, 'calculate')">試算</button><button class="primary small" @click="runAction(activeRun, 'confirm')">核定鎖帳</button>
       </div>
@@ -174,7 +198,7 @@ function payment(id: string) {
     </form>
   </Modal>
   <Modal v-if="statement" :title="'薪資單 #' + shortId(statement.id)" @close="statement = undefined">
-    <p>{{ teacherName(statement.teacher_id) }}</p><Statement :statement="statement" />
+    <Statement :statement="statement" :teacher-name="teacherName(statement.teacher_id)" />
     <div v-if="activeRun?.status === 'CONFIRMED' && statement.status !== 'PAID'" class="actions end"><button class="primary" @click="payment(statement.id)">標記已發薪</button></div>
   </Modal>
   <Command v-if="command" v-bind="command" @close="command = undefined" />

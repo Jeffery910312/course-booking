@@ -45,6 +45,9 @@ export function initialize() {
 export async function login(email: string, password: string) {
   accept(await write<SessionDTO>('/auth/login', { email, password }))
 }
+export async function loginWithLine(idToken: string) {
+  accept(await write<SessionDTO>('/auth/line/liff', { id_token: idToken, mode: 'login' }))
+}
 export async function logout() {
   try {
     await write('/auth/logout')

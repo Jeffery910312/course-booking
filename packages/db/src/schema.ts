@@ -1,3 +1,4 @@
+import { sql } from "drizzle-orm";
 import {
   customType,
   pgTable,
@@ -181,9 +182,29 @@ export const rooms = pgTable("rooms", {
   capacity: integer("capacity").notNull(),
   active: boolean("active").notNull(),
 });
+export const session_series = pgTable("session_series", {
+  ...autoCancelColumns(),
+  id: uuid("id").defaultRandom().primaryKey(),
+  created_at: timestamp("created_at", { withTimezone: true, precision: 3 })
+    .notNull()
+    .defaultNow(),
+  course_id: uuid("course_id").notNull(),
+  scheduled_teacher_id: uuid("scheduled_teacher_id").notNull(),
+  room_id: uuid("room_id"),
+  capacity: integer("capacity").notNull(),
+  points_cost_override: bigint("points_cost_override", { mode: "bigint" }),
+  cancel_hours: integer("cancel_hours").notNull().default(12),
+  weekdays: integer("weekdays").array().notNull(),
+  start_minute: integer("start_minute").notNull(),
+  duration_minutes: integer("duration_minutes").notNull(),
+  start_date: date("start_date").notNull(),
+  end_date: date("end_date").notNull(),
+  active: boolean("active").notNull().default(true),
+});
 export const class_sessions = pgTable("class_sessions", {
  ...autoCancelColumns(),
  auto_cancel_at:timestamp("auto_cancel_at",{withTimezone:true,precision:3}),
+  series_id: uuid("series_id"),
   id: uuid("id").defaultRandom().primaryKey(),
   created_at: timestamp("created_at", { withTimezone: true })
     .notNull()
@@ -336,6 +357,7 @@ export const student_cards = pgTable("student_cards", {
   student_id: uuid("student_id").notNull(),
   order_item_id: uuid("order_item_id"),
   batch_id: uuid("batch_id"),
+  origin_transfer_id: uuid("origin_transfer_id"),
   original_points: bigint("original_points", { mode: "bigint" }).notNull(),
   paid_amount_minor: bigint("paid_amount_minor", { mode: "bigint" }).notNull(),
   balance_points: bigint("balance_points", { mode: "bigint" }).notNull(),
@@ -374,6 +396,11 @@ export const card_extensions = pgTable("card_extensions", {
 });
 export const card_transfers = pgTable("card_transfers", {
   id: uuid("id").defaultRandom().primaryKey(),
+  transfer_group_id: uuid("transfer_group_id")
+    .generatedAlwaysAs(sql`id`)
+    .notNull(),
+  actor_id: uuid("actor_id").notNull(),
+  reason: text("reason").notNull(),
   created_at: timestamp("created_at", { withTimezone: true })
     .notNull()
     .defaultNow(),
@@ -455,6 +482,7 @@ export const card_ledger = pgTable("card_ledger", {
     mode: "bigint",
   }).notNull(),
   allocation_id: uuid("allocation_id"),
+  transfer_group_id: uuid("transfer_group_id"),
   reversal_of_id: uuid("reversal_of_id"),
   actor_id: uuid("actor_id").notNull(),
   reason: text("reason").notNull(),
@@ -648,4 +676,50 @@ export const write_leases = pgTable("write_leases", {
   epoch: bigint("epoch", { mode: "bigint" }).notNull(),
   lease_until: timestamp("lease_until", { withTimezone: true }).notNull(),
   state: text("state").notNull(),
+});
+export const external_identities = pgTable("external_identities", {
+  id: uuid("id").defaultRandom().primaryKey(),
+  user_id: uuid("user_id").notNull(),
+  provider: text("provider").notNull(),
+  provider_subject: text("provider_subject").notNull(),
+  display_name: text("display_name"),
+  picture_url: text("picture_url"),
+  linked_at: timestamp("linked_at", { withTimezone: true })
+    .notNull()
+    .defaultNow(),
+});
+export const notification_outbox = pgTable("notification_outbox", {
+  id: uuid("id").defaultRandom().primaryKey(),
+  user_id: uuid("user_id").notNull(),
+  channel: text("channel").notNull().default("LINE"),
+  event_type: text("event_type").notNull(),
+  dedupe_key: text("dedupe_key").notNull(),
+  payload: jsonb("payload").notNull(),
+  status: text("status").notNull().default("PENDING"),
+  attempts: integer("attempts").notNull().default(0),
+  last_error: text("last_error"),
+  sent_at: timestamp("sent_at", { withTimezone: true }),
+  created_at: timestamp("created_at", { withTimezone: true })
+    .notNull()
+    .defaultNow(),
+});
+export const announcements = pgTable("announcements", {
+  id: uuid("id").defaultRandom().primaryKey(),
+  title: text("title").notNull(),
+  body: text("body").notNull(),
+  audience: text("audience").notNull().default("ALL"),
+  level: text("level").notNull().default("INFO"),
+  pinned: boolean("pinned").notNull().default(false),
+  starts_at: timestamp("starts_at", { withTimezone: true })
+    .notNull()
+    .defaultNow(),
+  ends_at: timestamp("ends_at", { withTimezone: true }),
+  active: boolean("active").notNull().default(true),
+  created_by: uuid("created_by"),
+  created_at: timestamp("created_at", { withTimezone: true })
+    .notNull()
+    .defaultNow(),
+  updated_at: timestamp("updated_at", { withTimezone: true })
+    .notNull()
+    .defaultNow(),
 });

@@ -17,6 +17,7 @@ import {
 } from "./core.ts";
 import { validity, expire, cards } from "./cards.ts";
 import { snapshot } from "./payroll.ts";
+import { enqueueNotification } from "./line.ts";
 async function session(c: Ctx, sid: string) {
   return c.s.one(
     `select a.*,coalesce(a.points_cost_override,p.points_cost,k.points_cost) cost,k.category,
@@ -26,11 +27,20 @@ async function session(c: Ctx, sid: string) {
     sid,
   );
 }
-async function reserve(c: Ctx, a: any, student: string, preview = false) {
+async function reserve(
+  c: Ctx,
+  a: any,
+  student: string,
+  preview = false,
+  promoted = false,
+) {
   const { s } = c;
   if (a.booked_count >= a.capacity) fail("FULL");
   ensure(a.starts_at > new Date(), "STARTED");
-  await s.one("select id from students where id=$1 for update", student);
+  const stu = await s.one(
+    "select id,user_id from students where id=$1 for update",
+    student,
+  );
   ensure(
     !(await s.maybe(
       "select from bookings where student_id=$1 and status='CONFIRMED' and tstzrange(starts_at,ends_at)&&tstzrange($2,$3)",
@@ -133,6 +143,16 @@ async function reserve(c: Ctx, a: any, student: string, preview = false) {
     a.id,
     student,
   );
+  await enqueueNotification(s, {
+    user_id: stu.user_id,
+    event_type: promoted ? "WAITLIST_PROMOTED" : "BOOKING_CONFIRMED",
+    dedupe_key: (promoted ? "waitlist_promoted:" : "booking_confirmed:") + b.id,
+    title: promoted ? "候補遞補成功通知" : "課程預約成功通知",
+    body: promoted
+      ? `您已成功候補遞補課程，上課時間：${new Date(a.starts_at).toISOString()}`
+      : `您已成功預約課程，上課時間：${new Date(a.starts_at).toISOString()}`,
+    meta: { booking_id: b.id, session_id: a.id, starts_at: a.starts_at },
+  });
   return { ...b, allocations };
 }
 async function settle(c: Ctx, b: any, status: string) {
@@ -197,7 +217,7 @@ async function promote(c: Ctx, a: any) {
   for (const w of queue) {
     await c.s.rows("savepoint try_wait");
     try {
-      await reserve(c, a, w.student_id);
+      await reserve(c, a, w.student_id, false, true);
       return;
     } catch (e) {
       if (!(
@@ -214,16 +234,26 @@ async function promote(c: Ctx, a: any) {
   }
 }
 // The caller holds the same session row lock used for reservations and attendance.
-async function cancelSession(c:Ctx,a:any,automatic:boolean){
+export async function cancelSession(c:Ctx,a:any,automatic:boolean){
  const {s}=c;
  if(await s.maybe("select from attendance_records x join bookings b on x.booking_id=b.id where b.session_id=$1",a.id)){
   if(automatic)return null;
   fail("CONFLICT",409,"ATTENDANCE_EXISTS");
  }
  await openDate(s,a.starts_at);
- const confirmed=await s.rows("select * from bookings where session_id=$1 and status='CONFIRMED' order by student_id for update",a.id);
+ const confirmed=await s.rows("select b.*,st.user_id from bookings b join students st on st.id=b.student_id where b.session_id=$1 and b.status='CONFIRMED' order by b.student_id for update of b",a.id);
  ensure(confirmed.length===a.booked_count,"BOOKING_COUNT_MISMATCH");
  for(const b of confirmed)await settle(c,b,"CANCELLED");
+ for(const b of confirmed){
+  await enqueueNotification(s,{
+   user_id:b.user_id,
+   event_type:automatic?"SESSION_AUTO_CANCELLED":"SESSION_CANCELLED",
+   dedupe_key:(automatic?"session_auto_cancelled:":"session_cancelled:")+a.id+":"+b.id,
+   title:automatic?"未達開班人數自動停課通知":"課程停課通知",
+   body:automatic?"該場次因未達最低開班人數已自動停課，扣除點數已全額原路退還。":"該場次已停課，扣除點數已全額原路退還。",
+   meta:{session_id:a.id,booking_id:b.id},
+  });
+ }
  await s.rows("update waitlist_entries set status='CANCELLED' where session_id=$1 and status='WAITING'",a.id);
  return s.one("update class_sessions set status='CANCELLED',booked_count=0 where id=$1 and status='PUBLISHED' returning *",a.id);
 }
@@ -311,6 +341,17 @@ export function bookings(route: Route) {
       b,
       new Date() <= b.free_cancel_until ? "CANCELLED" : "LATE_CANCEL",
     );
+    await enqueueNotification(s, {
+      user_id: u.id,
+      event_type: "BOOKING_CANCELLED",
+      dedupe_key: "booking_cancelled:" + out.id,
+      title: out.status === "LATE_CANCEL" ? "遲取消預約通知" : "預約已取消通知",
+      body:
+        out.status === "LATE_CANCEL"
+          ? "您已於免費取消期限後取消預約，依規定不退還點數。"
+          : "您已取消預約，點數已原路退還至原課卡。",
+      meta: { booking_id: out.id, session_id: a.id, status: out.status },
+    });
     await s.rows(
       "update class_sessions set booked_count=booked_count-1 where id=$1",
       a.id,

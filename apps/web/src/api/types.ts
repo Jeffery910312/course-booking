@@ -3,7 +3,8 @@ import type { AllocationDTO, BankMatch, CouponSnapshot, OrderDTO, PreviewDTO } f
 export interface Card {
   id: string
   student_id: string
-  plan_snapshot: { name?: string }
+  plan_snapshot: { name?: string; transferred_from?: string }
+  origin_transfer_id?: string | null
   balance_points: string
   reserved_points: string
   original_points: string
@@ -24,9 +25,24 @@ export interface LedgerEntry {
   available_value_delta_minor: string
   reserved_value_delta_minor: string
   allocation_id: string | null
+  transfer_group_id?: string | null
   previous_hash: string | null
   entry_hash: string
   created_at?: string
+}
+export interface CardTransfer {
+  id: string
+  transfer_group_id: string
+  kind: 'ROLLOVER' | 'TRANSFER'
+  from_card_id: string
+  to_card_id: string
+  from_student_id: string
+  to_student_id: string
+  points: string
+  amount_minor: string
+  actor_id: string
+  reason: string
+  created_at: string
 }
 export interface AutoCancelSettings {
   min_attendees?: number
@@ -128,6 +144,7 @@ export interface Statement {
   id: string
   run_id: string
   teacher_id: string
+  teacher_name?: string
   revision: number
   net_minor: string
   status?: string
@@ -144,3 +161,218 @@ export interface HealthRun {
 }
 export type Row = Record<string, unknown> & { id: string }
 export interface Room { id: string; name: string; capacity: number; active?: boolean; status?: string }
+
+export type SeriesConflictReason = 'PAST_SESSION' | 'TIME_OFF' | 'UNAVAILABLE' | 'TEACHER_CONFLICT' | 'ROOM_CONFLICT'
+export interface SessionSeries extends AutoCancelSettings {
+  id: string
+  course_id: string
+  scheduled_teacher_id: string
+  room_id: string | null
+  capacity: number
+  points_cost_override: string | null
+  cancel_hours: number
+  weekdays: number[]
+  start_minute: number
+  duration_minutes: number
+  start_date: string
+  end_date: string
+  active: boolean
+  created_at: string
+  course_name: string
+  teacher_name: string
+  room_name: string | null
+  total_sessions: number
+  active_sessions: number
+}
+export interface SeriesPreview {
+  total_candidates: number
+  valid: { date: string; starts_at: string; ends_at: string }[]
+  conflicts: { date: string; starts_at: string; ends_at: string; reason: SeriesConflictReason }[]
+}
+export interface SeriesCreateResult {
+  series: Row
+  created_count: number
+  created_ids: string[]
+  skipped: { date: string; reason: SeriesConflictReason }[]
+}
+
+export interface ErpTrialBalanceAccount {
+  account: string
+  name: string
+  category: 'ASSET' | 'LIABILITY' | 'EQUITY' | 'REVENUE' | 'EXPENSE'
+  normal_side: 'DEBIT' | 'CREDIT'
+  opening_debit_minor: string
+  opening_credit_minor: string
+  period_debit_minor: string
+  period_credit_minor: string
+  closing_debit_minor: string
+  closing_credit_minor: string
+}
+export interface ErpTrialBalance {
+  from: string
+  to: string
+  accounts: ErpTrialBalanceAccount[]
+  totals: {
+    opening_debit_minor: string
+    opening_credit_minor: string
+    period_debit_minor: string
+    period_credit_minor: string
+    closing_debit_minor: string
+    closing_credit_minor: string
+  }
+  balanced: boolean
+}
+export interface ErpIncomeStatement {
+  from: string
+  to: string
+  recognized_revenue_minor: string
+  attended_revenue_minor: string
+  no_show_revenue_minor: string
+  late_cancel_revenue_minor: string
+  other_revenue_minor: string
+  teacher_session_cost_minor: string
+  teacher_base_and_adj_minor: string
+  total_payroll_cost_minor: string
+  gross_profit_minor: string
+  gross_margin_bps: number
+  cash_flow_memo: {
+    gross_sales_subtotal_minor: string
+    coupon_discount_minor: string
+    net_cash_in_minor: string
+    cash_in_minor: string
+    bank_in_minor: string
+    payroll_paid_out_minor: string
+  }
+}
+export interface ErpDeferredRollforward {
+  from: string
+  to: string
+  taipei_today: string
+  as_of_today: boolean
+  opening_available_minor: string
+  opening_reserved_minor: string
+  opening_total_minor: string
+  additions_sales_minor: string
+  additions_opening_migration_minor: string
+  deductions_revenue_minor: string
+  deductions_expiry_hold_minor: string
+  other_adjustments_minor: string
+  internal_transfers_volume_minor: string
+  closing_available_minor: string
+  closing_reserved_minor: string
+  closing_total_minor: string
+  live_cards_total_minor: string | null
+  variance_minor: string | null
+}
+export interface ErpAgingBucket {
+  bucket: 'EXPIRED' | 'DUE_30' | 'DUE_31_90' | 'DUE_91_180' | 'DUE_OVER_180' | 'UNACTIVATED'
+  label: string
+  card_count: number
+  available_points: string
+  reserved_points: string
+  available_value_minor: string
+  reserved_value_minor: string
+  total_value_minor: string
+  share_bps: number
+}
+export interface ErpAging {
+  as_of_date: string
+  buckets: ErpAgingBucket[]
+  totals: {
+    card_count: number
+    available_points: string
+    reserved_points: string
+    available_value_minor: string
+    reserved_value_minor: string
+    total_value_minor: string
+    share_bps: number
+  }
+}
+export interface ErpLedgerEntry {
+  entry_id: string
+  posting_date: string
+  created_at: string
+  kind: string
+  source_id: string
+  account: string
+  account_name: string
+  debit_minor: string
+  credit_minor: string
+  running_balance_minor: string | null
+}
+export interface ErpLedger {
+  from: string
+  to: string
+  account: string | null
+  account_name: string | null
+  normal_side: 'DEBIT' | 'CREDIT' | null
+  kind: string | null
+  limit: number
+  truncated: boolean
+  opening_balance_minor: string | null
+  entries: ErpLedgerEntry[]
+}
+
+export interface LineConfig {
+  login_enabled: boolean
+  liff_enabled: boolean
+  messaging_enabled: boolean
+  liff_id: string | null
+}
+export interface MyLineStatus extends Omit<LineConfig, 'liff_id'> {
+  linked: boolean
+  provider: 'LINE'
+  display_name: string | null
+  picture_url: string | null
+  linked_at: string | null
+}
+export interface AdminLineStatus extends LineConfig {
+  linked_users_count: number
+  notifications: {
+    PENDING: number
+    SENT: number
+    SKIPPED_UNLINKED: number
+    FAILED: number
+    total: number
+  }
+}
+export interface NotificationOutboxItem {
+  id: string
+  user_id: string
+  email: string
+  channel: string
+  event_type: string
+  dedupe_key: string
+  payload: { title?: string; body?: string; meta?: Record<string, unknown> }
+  status: 'PENDING' | 'SENT' | 'SKIPPED_UNLINKED' | 'FAILED'
+  attempts: number
+  sent_at: string | null
+  last_error: string | null
+  created_at: string
+}
+export interface NotificationDispatchResult {
+  scanned: { class_24h: number; class_2h: number; card_7d: number; card_3d: number; total: number }
+  configured: boolean
+  processed: number
+  sent: number
+  skipped_unlinked: number
+  failed: number
+  retried: number
+}
+export type AnnouncementAudience = 'ALL' | 'STUDENTS' | 'TEACHERS'
+export type AnnouncementLevel = 'INFO' | 'WARNING' | 'PROMO'
+export interface Announcement {
+  id: string
+  title: string
+  body: string
+  audience: AnnouncementAudience
+  level: AnnouncementLevel
+  pinned: boolean
+  starts_at: string
+  ends_at: string | null
+  active: boolean
+  created_by?: string | null
+  created_by_email?: string | null
+  created_at: string
+  updated_at?: string
+}

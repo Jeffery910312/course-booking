@@ -7,6 +7,7 @@ import type { OrderPreviewDTO } from '@booking/shared'
 import { get, RequestError, write } from '../api/client'
 import type { Booking, Card, CardPlan, LedgerEntry, Order, Preview, Room, Session, Waitlist } from '../api/types'
 import Account from '../components/Account.vue'
+import AnnouncementBoard from '../components/AnnouncementBoard.vue'
 import Badge from '../components/Badge.vue'
 import CalendarBoard from '../components/CalendarBoard.vue'
 import Empty from '../components/Empty.vue'
@@ -219,6 +220,7 @@ function submitProof(order: Order) {
       <div><span class="eyebrow">學生空間</span><h1>{{ titles[page] ?? '我的學習' }}</h1></div>
       <button class="secondary small" :disabled="load.busy.value || busy" @click="refresh">重新整理</button>
     </header>
+    <AnnouncementBoard />
     <Feedback :busy="load.busy.value" :error="load.error.value" />
     <Feedback v-if="!preview && !cancelBooking && !chosenPlan && !proof" :busy="busy" :error="error" :notice="notice" />
 

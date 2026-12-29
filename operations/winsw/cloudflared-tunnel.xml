@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<service>
+  <id>cloudflared-tunnel</id>
+  <name>Course Booking Cloudflare Tunnel</name>
+  <description>Cloudflare HTTPS connector for the Course Booking origin</description>
+  <executable>%BASE%\cloudflared.exe</executable>
+  <!-- Set the published application origin to http://127.0.0.1:3000 in Cloudflare. -->
+  <!-- Keep the real token in the ACL-protected file outside Git. Never commit it. -->
+  <arguments>tunnel --no-autoupdate run --token-file "C:\ProgramData\CourseBooking\cloudflared-token.txt"</arguments>
+  <workingdirectory>%BASE%</workingdirectory>
+  <serviceaccount>
+    <!-- WinSW v2 reads domain/user. WinSW v3 reads username. -->
+    <domain>NT AUTHORITY</domain>
+    <user>LocalService</user>
+    <username>NT AUTHORITY\LocalService</username>
+  </serviceaccount>
+  <startmode>Automatic</startmode>
+  <delayedAutoStart>true</delayedAutoStart>
+  <depend>course-booking-api</depend>
+  <onfailure action="restart" delay="15 sec" />
+  <onfailure action="restart" delay="60 sec" />
+  <onfailure action="restart" delay="120 sec" />
+  <onfailure action="none" />
+  <resetfailure>1 hour</resetfailure>
+  <logpath>%BASE%\logs\tunnel</logpath>
+  <log mode="roll-by-size-time">
+    <sizeThreshold>10240</sizeThreshold>
+    <pattern>yyyyMMdd</pattern>
+    <autoRollAtTime>00:00:00</autoRollAtTime>
+    <zipOlderThanNumDays>7</zipOlderThanNumDays>
+  </log>
+</service>

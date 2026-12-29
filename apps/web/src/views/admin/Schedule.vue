@@ -1,7 +1,7 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, reactive, ref } from 'vue'
 import { get, write } from '../../api/client'
-import type { Room, Row, Session } from '../../api/types'
+import type { Room, Row, SeriesCreateResult, SeriesPreview, Session, SessionSeries } from '../../api/types'
 import Badge from '../../components/Badge.vue'
 import CalendarBoard from '../../components/CalendarBoard.vue'
 import Command from '../../components/Command.vue'
@@ -10,24 +10,52 @@ import Feedback from '../../components/Feedback.vue'
 import Modal from '../../components/Modal.vue'
 import ResourceEditor from '../../components/ResourceEditor.vue'
 import { useCommand } from '../../lib/commands'
-import { matchesRoom, roomName, roomOptions, type CalendarSlot } from '../../lib/calendar'
-import { dateTime, localInput, points } from '../../lib/format'
+import { matchesRoom, minuteLabel, roomName, roomOptions, type CalendarSlot } from '../../lib/calendar'
+import { dateTime, decimalToMinor, localInput, points, statusLabel, today } from '../../lib/format'
 import { dateTimeField, decimal, integer, option, options, reason, select, textField, type Field, type FormState } from '../../lib/forms'
 import { useAction } from '../../lib/state'
 
 const sections = [
-  { key: 'sessions', label: '開課場次' }, { key: 'courses', label: '課程' }, { key: 'rooms', label: '教室' },
+  { key: 'sessions', label: '開課場次' }, { key: 'series', label: '週期排程' }, { key: 'courses', label: '課程' }, { key: 'rooms', label: '教室' },
   { key: 'availability', label: '老師排班' }, { key: 'time-offs', label: '老師請假' }, { key: 'price-rules', label: '個別點數規則' },
 ]
+const weekdayNames = ['日', '一', '二', '三', '四', '五', '六']
 const tab = ref('sessions')
 const teachers = ref<Row[]>([])
 const courses = ref<Row[]>([])
 const rooms = ref<(Room & Row)[]>([])
 const sessions = ref<(Session & Row)[]>([])
+const seriesList = ref<SessionSeries[]>([])
 const leaves = ref<(Row & { teacher_id: string; starts_at: string; ends_at: string })[]>([])
 const teacherFilter = ref('')
 const roomFilter = ref('')
 const detailId = ref('')
+const seriesOpen = ref(false)
+const seriesPreview = ref<SeriesPreview>()
+const seriesAction = useAction()
+function addDays(isoDate: string, days: number) {
+  const [y, m, d] = isoDate.split('-').map(Number)
+  return new Date(Date.UTC(y, m - 1, d + days)).toISOString().slice(0, 10)
+}
+const seriesForm = reactive({
+  course_id: '',
+  scheduled_teacher_id: '',
+  room_id: '',
+  capacity: '8',
+  points_cost_override: '',
+  cancel_hours: '12',
+  weekdays: [1, 3] as number[],
+  start_time: '19:00',
+  duration_minutes: '60',
+  start_date: today(),
+  end_date: addDays(today(), 28),
+  min_attendees: '',
+  auto_cancel_mode: '',
+  auto_cancel_hours: '',
+  auto_cancel_days_before: '',
+  auto_cancel_minute: '',
+  conflict_policy: 'SKIP' as 'SKIP' | 'FAIL',
+})
 const activeRooms = computed(() => rooms.value.filter(room => room.active !== false && room.status !== 'INACTIVE'))
 const roomChoices = computed(() => roomOptions(sessions.value, rooms.value))
 const roomColumns = computed(() => activeRooms.value.filter(room => !roomFilter.value || room.id === roomFilter.value))
@@ -40,11 +68,23 @@ const timeOffs = computed(() => leaves.value.filter(item => item.active !== fals
 const detail = computed(() => schedule.value.find(item => item.id === detailId.value))
 const colorFor = (item: Session) => courses.value.find(course => course.id === item.course_id)?.type as string | undefined
 const isSubstitute = (item: Session) => item.actual_teacher_id && item.actual_teacher_id !== item.scheduled_teacher_id ? '代課' : undefined
+const seriesCancelMode = computed(() =>
+  seriesForm.auto_cancel_mode || String(courses.value.find(course => course.id === seriesForm.course_id)?.auto_cancel_mode ?? 'NONE'),
+)
+const seriesRows = computed(() => seriesList.value.map(item => ({
+  ...item,
+  room_label: item.room_name ?? '未指定',
+  weekdays_label: item.weekdays.map(day => '週' + (weekdayNames[day] ?? day)).join('、'),
+  time_label: minuteLabel(item.start_minute) + '（' + item.duration_minutes + ' 分）',
+  range_label: item.start_date + ' ～ ' + item.end_date,
+  progress_label: item.active_sessions + ' / ' + item.total_sessions,
+  status: item.active ? 'ACTIVE' : 'INACTIVE',
+})))
 const { busy, error, notice, run } = useAction()
 const { command, confirm, post } = useCommand()
 function reloadOptions() {
   return run(async () => {
-    const jobs = [
+    const jobs: Promise<unknown>[] = [
       get<Row[]>('/admin/teachers').then(value => { teachers.value = value }),
       get<Row[]>('/admin/courses').then(value => { courses.value = value }),
       get<(Room & Row)[]>('/admin/rooms').then(value => { rooms.value = value }),
@@ -52,6 +92,9 @@ function reloadOptions() {
     if (tab.value === 'sessions') {
       jobs.push(get<typeof sessions.value>('/admin/sessions').then(value => { sessions.value = value }))
       jobs.push(get<typeof leaves.value>('/admin/time-offs').then(value => { leaves.value = value }))
+    }
+    if (tab.value === 'series') {
+      jobs.push(get<SessionSeries[]>('/admin/session-series').then(value => { seriesList.value = value }))
     }
     const failed = (await Promise.allSettled(jobs)).find(result => result.status === 'rejected')
     if (failed?.status === 'rejected') throw failed.reason
@@ -107,7 +150,138 @@ const configs = computed<Record<string, { fields: Field[]; columns: Record<strin
 })
 function changeTab(key: string) {
   tab.value = key
-  if (key === 'sessions' || key === 'price-rules') void reloadOptions()
+  if (key === 'sessions' || key === 'series' || key === 'price-rules') void reloadOptions()
+}
+function openSeriesModal() {
+  const firstCourse = courses.value.find(item => item.active !== false)
+  const firstTeacher = teachers.value.find(item => item.status === 'ACTIVE') ?? teachers.value[0]
+  const selectedRoom = activeRooms.value.find(item => item.id === roomFilter.value) ?? activeRooms.value[0]
+  const courseCap = Number(firstCourse?.capacity ?? 8)
+  seriesForm.course_id = firstCourse?.id ?? ''
+  seriesForm.scheduled_teacher_id = teacherFilter.value || firstTeacher?.id || ''
+  seriesForm.room_id = selectedRoom?.id ?? ''
+  seriesForm.capacity = String(selectedRoom ? Math.min(courseCap, selectedRoom.capacity) : courseCap)
+  seriesForm.points_cost_override = ''
+  seriesForm.cancel_hours = '12'
+  seriesForm.weekdays = [1, 3]
+  seriesForm.start_time = '19:00'
+  seriesForm.duration_minutes = String(firstCourse?.duration_minutes ?? 60)
+  seriesForm.start_date = today()
+  seriesForm.end_date = addDays(today(), 28)
+  seriesForm.min_attendees = ''
+  seriesForm.auto_cancel_mode = ''
+  seriesForm.auto_cancel_hours = ''
+  seriesForm.auto_cancel_days_before = ''
+  seriesForm.auto_cancel_minute = ''
+  seriesForm.conflict_policy = 'SKIP'
+  seriesPreview.value = undefined
+  seriesAction.error.value = ''
+  seriesOpen.value = true
+}
+function onSeriesCourseChange() {
+  seriesPreview.value = undefined
+  const course = courses.value.find(item => item.id === seriesForm.course_id)
+  if (!course) return
+  seriesForm.duration_minutes = String(course.duration_minutes ?? 60)
+  const selectedRoom = rooms.value.find(item => item.id === seriesForm.room_id)
+  const cap = Number(course.capacity ?? 8)
+  seriesForm.capacity = String(selectedRoom ? Math.min(cap, selectedRoom.capacity) : cap)
+}
+function toggleWeekday(day: number) {
+  seriesPreview.value = undefined
+  seriesForm.weekdays = seriesForm.weekdays.includes(day)
+    ? seriesForm.weekdays.filter(item => item !== day)
+    : [...seriesForm.weekdays, day].sort((a, b) => a - b)
+}
+function parseMinute(time: string, label: string) {
+  if (!/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(time)) throw new Error('請輸入有效的' + label + '（HH:MM）。')
+  const [h, m] = time.split(':').map(Number)
+  return h * 60 + m
+}
+function buildSeriesPayload() {
+  if (!seriesForm.course_id) throw new Error('請選擇課程。')
+  if (!seriesForm.scheduled_teacher_id) throw new Error('請選擇老師。')
+  if (!seriesForm.weekdays.length) throw new Error('請至少選擇一個重複星期。')
+  if (!seriesForm.start_date || !seriesForm.end_date || seriesForm.start_date > seriesForm.end_date) {
+    throw new Error('請確認開始日期不晚於結束日期。')
+  }
+  const capacity = Number(seriesForm.capacity)
+  if (!Number.isInteger(capacity) || capacity < 1 || capacity > 10000) throw new Error('名額須為正整數。')
+  const selectedRoom = rooms.value.find(room => room.id === seriesForm.room_id)
+  if (selectedRoom && capacity > selectedRoom.capacity) {
+    throw new Error('容量不得超過' + selectedRoom.name + '的 ' + selectedRoom.capacity + ' 席上限。')
+  }
+  const duration = Number(seriesForm.duration_minutes)
+  if (!Number.isInteger(duration) || duration < 1 || duration > 1440) throw new Error('課程時長須為 1 至 1440 分鐘。')
+  const cancelHours = seriesForm.cancel_hours.trim() === '' ? 12 : Number(seriesForm.cancel_hours)
+  if (!Number.isInteger(cancelHours) || cancelHours < 0 || cancelHours > 720) throw new Error('免費取消時數須為 0 至 720 小時。')
+  const payload: Record<string, unknown> = {
+    course_id: seriesForm.course_id,
+    scheduled_teacher_id: seriesForm.scheduled_teacher_id,
+    room_id: seriesForm.room_id || null,
+    capacity,
+    points_cost_override: seriesForm.points_cost_override.trim() ? decimalToMinor(seriesForm.points_cost_override) : null,
+    cancel_hours: cancelHours,
+    weekdays: [...seriesForm.weekdays].sort((a, b) => a - b),
+    start_minute: parseMinute(seriesForm.start_time, '開始時間'),
+    duration_minutes: duration,
+    start_date: seriesForm.start_date,
+    end_date: seriesForm.end_date,
+    conflict_policy: seriesForm.conflict_policy,
+  }
+  if (seriesForm.min_attendees.trim() !== '') {
+    const min = Number(seriesForm.min_attendees)
+    if (!Number.isInteger(min) || min < 0 || min > 10000) throw new Error('開班最低人數格式不正確。')
+    payload.min_attendees = min
+  }
+  if (seriesForm.auto_cancel_mode) payload.auto_cancel_mode = seriesForm.auto_cancel_mode
+  if (seriesForm.auto_cancel_hours.trim() !== '') {
+    const hrs = Number(seriesForm.auto_cancel_hours)
+    if (!Number.isInteger(hrs) || hrs < 1) throw new Error('開課前幾小時須為正整數。')
+    payload.auto_cancel_hours = hrs
+  }
+  if (seriesForm.auto_cancel_days_before.trim() !== '') {
+    const days = Number(seriesForm.auto_cancel_days_before)
+    if (!Number.isInteger(days) || days < 0 || days > 30) throw new Error('提前天數須為 0 至 30。')
+    payload.auto_cancel_days_before = days
+  }
+  if (seriesForm.auto_cancel_minute.trim() !== '') {
+    payload.auto_cancel_minute = parseMinute(seriesForm.auto_cancel_minute, '固定檢核時間')
+  }
+  return payload
+}
+function runSeriesPreview() {
+  return seriesAction.run(async () => {
+    seriesPreview.value = await write<SeriesPreview>('/admin/session-series/preview', buildSeriesPayload())
+  })
+}
+function submitSeries() {
+  return seriesAction.run(async () => {
+    const result = await write<SeriesCreateResult>('/admin/session-series', buildSeriesPayload())
+    seriesOpen.value = false
+    await reloadOptions()
+    if (tab.value === 'sessions') {
+      seriesList.value = await get<SessionSeries[]>('/admin/session-series')
+    }
+    notice.value = '已建立週期排程，共開課 ' + result.created_count + ' 場' +
+      (result.skipped.length ? '（略過衝突 ' + result.skipped.length + ' 場）。' : '。')
+  })
+}
+function cancelSeriesFuture(item: SessionSeries) {
+  post<{ series_id: string; cancelled_count: number; cancelled_ids: string[] }>(
+    '/admin/session-series/' + item.id + '/cancel-future',
+    {
+      title: '停用週期並取消未來場次',
+      description: '將停用「' + item.course_name + '」週期規則，並取消所有尚未開課且未點名之未來場次（已確認預約將全額退點）。',
+      fields: [reason],
+      destructive: true,
+      button: '確認停用並停課',
+    },
+    async result => {
+      await reloadOptions()
+      notice.value = '已停用週期排程，並取消 ' + result.cancelled_count + ' 場未來場次。'
+    },
+  )
 }
 function editSession(item?: Session, slot?: CalendarSlot) {
   let manualCapacity = !!item
@@ -173,6 +347,7 @@ function autoCancel() {
     <template #filters>
       <label class="calendar-filter"><span>篩選老師</span><select v-model="teacherFilter"><option value="">所有老師</option><option v-for="teacher in teachers" :key="teacher.id" :value="teacher.id">{{ teacher.name }}</option></select></label>
       <label class="calendar-filter"><span>篩選教室</span><select v-model="roomFilter"><option value="">所有教室</option><option v-for="room in roomChoices" :key="room.id" :value="room.id">{{ room.name }}</option></select></label>
+      <button type="button" class="primary small" :disabled="busy" @click="openSeriesModal">＋ 週期開課</button>
       <button type="button" class="secondary small" :disabled="busy" @click="reloadOptions">重新整理</button>
       <button type="button" class="secondary small" :disabled="busy" @click="autoCancel">執行人數不足檢查</button>
     </template>
@@ -182,7 +357,97 @@ function autoCancel() {
       </DataTable>
     </template>
   </CalendarBoard>
+  <section v-else-if="tab === 'series'" class="panel stack">
+    <div class="section-head">
+      <h2>週期排程清單</h2>
+      <div class="actions">
+        <button type="button" class="secondary small" :disabled="busy" @click="reloadOptions">重新整理</button>
+        <button type="button" class="primary small" :disabled="busy" @click="openSeriesModal">＋ 週期開課</button>
+      </div>
+    </div>
+    <DataTable :rows="seriesRows" :columns="{ course_name: '課程', teacher_name: '老師', room_label: '教室', weekdays_label: '重複星期', time_label: '時間與時長', range_label: '日期區間', progress_label: '未來／總場次', status: '狀態' }" empty="目前沒有週期排程">
+      <template #actions="{ row }">
+        <button v-if="(row as SessionSeries).active" type="button" class="danger small" @click="cancelSeriesFuture(row as SessionSeries)">停用並取消未來場次</button>
+      </template>
+    </DataTable>
+  </section>
   <ResourceEditor v-else :key="tab" :title="sections.find(item => item.key === tab)?.label ?? ''" :path="'/admin/' + tab" :fields="configs[tab].fields" :columns="configs[tab].columns" removable :removal-text="tab === 'price-rules' ? '刪除' : '停用'" />
+  <Modal v-if="seriesOpen" title="週期批量開課" :locked="seriesAction.busy.value" @close="seriesOpen = false">
+    <form class="stack" @submit.prevent="seriesPreview ? submitSeries() : runSeriesPreview()">
+      <div class="form-grid">
+        <label>課程
+          <select v-model="seriesForm.course_id" :disabled="seriesAction.busy.value" required @change="onSeriesCourseChange">
+            <option value="">請選擇課程</option>
+            <option v-for="course in courses.filter(item => item.active !== false)" :key="course.id" :value="course.id">{{ course.name }}</option>
+          </select>
+        </label>
+        <label>排課老師
+          <select v-model="seriesForm.scheduled_teacher_id" :disabled="seriesAction.busy.value" required @change="seriesPreview = undefined">
+            <option value="">請選擇老師</option>
+            <option v-for="teacher in teachers" :key="teacher.id" :value="teacher.id">{{ teacher.name }}</option>
+          </select>
+        </label>
+        <label>教室<span class="optional">選填</span>
+          <select v-model="seriesForm.room_id" :disabled="seriesAction.busy.value" @change="seriesPreview = undefined">
+            <option value="">未指定</option>
+            <option v-for="room in activeRooms" :key="room.id" :value="room.id">{{ room.name }}（{{ room.capacity }} 席）</option>
+          </select>
+        </label>
+        <label>名額<input v-model="seriesForm.capacity" type="number" min="1" max="10000" required :disabled="seriesAction.busy.value" @input="seriesPreview = undefined" /></label>
+        <label>點數覆寫（點）<span class="optional">選填</span><input v-model="seriesForm.points_cost_override" type="text" inputmode="decimal" placeholder="留白沿用課程或價目" :disabled="seriesAction.busy.value" @input="seriesPreview = undefined" /></label>
+        <label>免費取消（課前小時）<input v-model="seriesForm.cancel_hours" type="number" min="0" max="720" required :disabled="seriesAction.busy.value" @input="seriesPreview = undefined" /></label>
+        <label class="full-width">每週重複星期
+          <div class="chip-group">
+            <button v-for="(label, day) in weekdayNames" :key="day" type="button" class="chip" :class="{ selected: seriesForm.weekdays.includes(day) }" :aria-pressed="seriesForm.weekdays.includes(day)" :disabled="seriesAction.busy.value" @click="toggleWeekday(day)">週{{ label }}</button>
+          </div>
+        </label>
+        <label>開始時間（台北）<input v-model="seriesForm.start_time" type="time" required :disabled="seriesAction.busy.value" @input="seriesPreview = undefined" /></label>
+        <label>課程時長（分鐘）<input v-model="seriesForm.duration_minutes" type="number" min="1" max="1440" required :disabled="seriesAction.busy.value" @input="seriesPreview = undefined" /></label>
+        <label>開始日期<input v-model="seriesForm.start_date" type="date" required :disabled="seriesAction.busy.value" @input="seriesPreview = undefined" /></label>
+        <label>結束日期<input v-model="seriesForm.end_date" type="date" required :disabled="seriesAction.busy.value" @input="seriesPreview = undefined" /></label>
+        <label>開班最低人數<span class="optional">選填</span><input v-model="seriesForm.min_attendees" type="number" min="0" max="10000" placeholder="留白沿用課程" :disabled="seriesAction.busy.value" @input="seriesPreview = undefined" /></label>
+        <label>自動停課模式<span class="optional">選填</span>
+          <select v-model="seriesForm.auto_cancel_mode" :disabled="seriesAction.busy.value" @change="seriesPreview = undefined">
+            <option value="">沿用課程設定</option>
+            <option value="NONE">不自動停課</option>
+            <option value="HOURS_BEFORE">開課前 N 小時</option>
+            <option value="FIXED_TIME">固定時段</option>
+          </select>
+        </label>
+        <label v-if="seriesCancelMode === 'HOURS_BEFORE'">開課前幾小時<input v-model="seriesForm.auto_cancel_hours" type="number" min="1" placeholder="留白沿用課程" :disabled="seriesAction.busy.value" @input="seriesPreview = undefined" /></label>
+        <label v-if="seriesCancelMode === 'FIXED_TIME'">提前天數（0–30）<input v-model="seriesForm.auto_cancel_days_before" type="number" min="0" max="30" placeholder="留白沿用課程" :disabled="seriesAction.busy.value" @input="seriesPreview = undefined" /></label>
+        <label v-if="seriesCancelMode === 'FIXED_TIME'">固定檢核時間（台北）<input v-model="seriesForm.auto_cancel_minute" type="time" :disabled="seriesAction.busy.value" @input="seriesPreview = undefined" /></label>
+      </div>
+      <div v-if="seriesPreview" class="stack">
+        <div class="metrics">
+          <div><small class="quiet">總候選場次</small><strong>{{ seriesPreview.total_candidates }} 場</strong></div>
+          <div><small class="quiet">可開課場次</small><strong>{{ seriesPreview.valid.length }} 場</strong></div>
+          <div><small class="quiet">衝突場次</small><strong>{{ seriesPreview.conflicts.length }} 場</strong></div>
+        </div>
+        <div v-if="seriesPreview.conflicts.length" class="message warning stack">
+          <strong>衝突清單（共 {{ seriesPreview.conflicts.length }} 筆）</strong>
+          <ul class="allocation-list">
+            <li v-for="item in seriesPreview.conflicts" :key="item.starts_at + item.reason" class="section-head">
+              <span>{{ item.date }} · {{ dateTime(item.starts_at) }}</span>
+              <Badge :value="item.reason" />
+            </li>
+          </ul>
+        </div>
+        <label>衝突處理策略
+          <select v-model="seriesForm.conflict_policy" :disabled="seriesAction.busy.value">
+            <option value="SKIP">略過衝突並建立可開課場次（SKIP）</option>
+            <option value="FAIL">有任一衝突即中止（FAIL）</option>
+          </select>
+        </label>
+      </div>
+      <Feedback :busy="seriesAction.busy.value" :error="seriesAction.error.value" />
+      <div class="actions end">
+        <button type="button" class="secondary" :disabled="seriesAction.busy.value" @click="seriesOpen = false">關閉</button>
+        <button type="button" class="secondary" :disabled="seriesAction.busy.value" @click="runSeriesPreview">預覽與衝突檢查</button>
+        <button v-if="seriesPreview" type="submit" class="primary" :disabled="seriesAction.busy.value || !seriesPreview.valid.length">確認批量開課（{{ seriesPreview.valid.length }} 場）</button>
+      </div>
+    </form>
+  </Modal>
   <Modal v-if="detail" title="場次詳情" @close="detailId = ''">
     <div class="section-head"><h3>{{ detail.name }}</h3><Badge :value="detail.status" /></div>
     <dl class="details">

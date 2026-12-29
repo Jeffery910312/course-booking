@@ -12,11 +12,21 @@ import {
 } from "./core.ts";
 import { expire } from "./cards.ts";
 import { autoCancel } from "./bookings.ts";
+import { scanScheduledNotifications } from "./line.ts";
 // All checks run under one PostgreSQL snapshot. Amounts never pass through JS Number.
 const rules = {
   CARD_BALANCE: `select c.id from student_cards c left join card_ledger l on l.card_id=c.id group by c.id
 having c.balance_points<>coalesce(sum(l.available_points_delta),0) or c.reserved_points<>coalesce(sum(l.reserved_points_delta),0)
-or c.available_value_minor<>coalesce(sum(l.available_value_delta_minor),0) or c.reserved_value_minor<>coalesce(sum(l.reserved_value_delta_minor),0)`,
+or c.available_value_minor<>coalesce(sum(l.available_value_delta_minor),0) or c.reserved_value_minor<>coalesce(sum(l.reserved_value_delta_minor),0)
+union select t.id from card_transfers t left join card_ledger l on l.transfer_group_id=t.id
+group by t.id having count(l.id)<>2
+or count(*) filter(where l.card_id=t.from_card_id and l.event_type=t.kind||'_OUT'
+  and l.available_points_delta=-t.points and l.available_value_delta_minor=-t.amount_minor)<>1
+or count(*) filter(where l.card_id=t.to_card_id and l.event_type=t.kind||'_IN'
+  and l.available_points_delta=t.points and l.available_value_delta_minor=t.amount_minor)<>1
+or bool_or(l.reserved_points_delta<>0 or l.reserved_value_delta_minor<>0 or l.actor_id<>t.actor_id or l.reason<>t.reason)
+union select c.id from student_cards c where (c.status='ROLLED_OVER')<>
+  exists(select from card_transfers t where t.kind='ROLLOVER' and t.from_card_id=c.id)`,
   BOOKING: `select b.id from bookings b left join booking_card_allocations a on a.booking_id=b.id group by b.id having b.points_charged<>coalesce(sum(a.points),0) or b.value_charged_minor<>coalesce(sum(a.amount_minor),0)
 union select a.id from booking_card_allocations a join bookings b on b.id=a.booking_id join student_cards c on c.id=a.card_id left join card_ledger l on l.allocation_id=a.id
 group by a.id,b.id,c.id having c.student_id<>b.student_id or count(*) filter(where l.event_type in ('BOOKING_DEBIT','MIGRATION_OPENING_RESERVED'))<>1
@@ -38,7 +48,16 @@ or (p.method='BANK')<>(b.id is not null) or b.amount_minor<>p.amount_minor or b.
 or (c.id is not null and not exists(select from card_ledger where card_id=c.id and event_type='PURCHASE_CREDIT' and available_value_delta_minor=p.amount_minor))
 or (p.id is not null and not exists(select from journal_entries e join journal_lines l on l.entry_id=e.id where e.kind='SALE' and e.source_id=p.id and l.account=p.method and l.debit_minor=p.amount_minor))
 or (select coalesce(sum(amount_minor),0) from refunds where payment_id=p.id)>p.amount_minor
-union select cp.id from coupons cp where cp.redeemed_count<>(select count(*) from coupon_redemptions cr where cr.coupon_id=cp.id)`,
+union select cp.id from coupons cp where cp.redeemed_count<>(select count(*) from coupon_redemptions cr where cr.coupon_id=cp.id)
+union select t.id from card_transfers t join student_cards f on f.id=t.from_card_id
+join student_cards d on d.id=t.to_card_id left join card_value_lots v on v.card_id=d.id
+where (t.kind='ROLLOVER')<>(f.student_id=d.student_id)
+or (t.kind='TRANSFER' and (d.origin_transfer_id is distinct from t.id or d.order_item_id is not null
+  or d.original_points<>t.points or d.paid_amount_minor<>t.amount_minor
+  or d.plan_snapshot->>'transferred_from' is distinct from f.id::text
+  or v.unit_price_den is distinct from t.points or v.unit_price_num is distinct from t.amount_minor))
+or exists(select from journal_entries e where e.source_id=t.id)
+or exists(select from card_ledger l join journal_entries e on e.source_id=l.id where l.transfer_group_id=t.id)`,
   PAYROLL: `select a.id from class_sessions a left join session_pay_snapshots p on p.session_id=a.id
 where (a.status='COMPLETED')<>(p.id is not null) or a.actual_teacher_id<>p.teacher_id
 union select p.id from session_pay_snapshots p join class_sessions a on a.id=p.session_id join payroll_runs r on (a.starts_at at time zone 'Asia/Taipei')::date>=r.period_start and (a.starts_at at time zone 'Asia/Taipei')::date<r.period_end
@@ -156,6 +175,7 @@ export async function nightly() {
           epoch: epoch(),
         });
       await autoCancel(ctx);
+      await scanScheduledNotifications(s);
     },
     true,
     false,

@@ -1,4 +1,4 @@
-# Course Booking v0.1 後端 API 合約
+# Course Booking v0.2 後端 API 合約
 
 本版單一營運組織，單筆訂單一張卡。所有路徑以 `/api/v1` 開頭，健康檢查除外。前端部署使用同源相對路徑。Vite 開發時將 /api 與 /health proxy 到 http://127.0.0.1:3000。API 偵測到 apps/web/dist/index.html 時同埠提供 SPA，前端更新後重啟後端。
 
@@ -90,6 +90,15 @@ const result = await fetch('/api/v1/bookings', {
 
 POST /admin/sessions/:id/substitute（A）傳 actual_teacher_id,reason → 更新場次。POST /admin/sessions/:id/cancel（F）傳 reason → 停課場次，已確認預約全退，已有點名拒絕。POST /admin/sessions/auto-cancel（F）傳 {} → {cancelled,session_ids}，針對已過 auto_cancel_at 且人數不足 min_attendees 之場次執行自動停課與原路全額退點（每分鐘背景工作亦自動執行）。教師沒有設定任何固定排班時視為可排，仍會檢查請假及重疊。
 
+### 週期性課程排程（Recurring Class Series）
+
+|方法及路徑|權限|輸入 → 回應|
+|---|---|---|
+|GET /admin/session-series|A|週期列表，含 session_series 欄位加 course_name,teacher_name,room_name,total_sessions,active_sessions|
+|POST /admin/session-series/preview|A|course_id,scheduled_teacher_id,room_id?,capacity,points_cost_override?,cancel_hours?,weekdays（0–6 陣列）,start_minute（0–1439）,duration_minutes（1–1440）,start_date,end_date（最長 180 天、最多 60 場，超過回 400 INVALID）,自動停課選填欄位 → {total_candidates,valid:[{date,starts_at,ends_at}],conflicts:[{date,starts_at,ends_at,reason}]}，reason 為 PAST_SESSION / TIME_OFF / UNAVAILABLE / TEACHER_CONFLICT / ROOM_CONFLICT|
+|POST /admin/session-series|A|同上加 conflict_policy?（SKIP 預設 / FAIL）→ {series,created_count,created_ids,skipped:[{date,reason}]}；FAIL 有衝突或 0 筆可建回 409 CONFLICT|
+|POST /admin/session-series/:id/cancel-future|F|{reason} → 將 series.active=false 並逐場鎖定取消未來未點名場次且原路全額退點，回 {series_id,cancelled_count,cancelled_ids}|
+
 ## 訂單、銀行 CSV、課卡
 
 |方法及路徑|權限|輸入 → 回應|
@@ -108,11 +117,22 @@ POST /admin/sessions/:id/substitute（A）傳 actual_teacher_id,reason → 更�
 |POST /admin/bank/settle-green|F|entry_ids（1–200 筆 UUID 陣列）→ 發卡結果陣列，交易內重新核對，全批成功或回滾|
 |POST /admin/bank/:id/match|F|order_id,reason → 單筆發卡結果，要求已申報匯款、收款帳戶及金額相同|
 |GET /me/cards、GET /admin/cards|S / A|卡片列含 student_id,plan_snapshot,balance_points,reserved_points,available_value_minor,reserved_value_minor,original_points,paid_amount_minor,valid_from,activate_by,expires_at,status|
-|GET /me/cards/:id/ledger|S|流水列含 sequence_no,event_type,available_points_delta,reserved_points_delta,available_value_delta_minor,reserved_value_delta_minor,allocation_id,previous_hash,entry_hash|
+|GET /me/cards/:id/ledger|S|流水列含 sequence_no,event_type,available_points_delta,reserved_points_delta,available_value_delta_minor,reserved_value_delta_minor,allocation_id,transfer_group_id,previous_hash,entry_hash|
+|POST /admin/cards/rollover|F|{from_card_id,to_card_id,reason} → {transfer_id,from_card_id,to_card_id,points,amount_minor}，同學員整卡結轉|
+|POST /admin/cards/transfer|F|{from_card_id,to_student_id,points,reason} → {transfer_id,from_card_id,to_card_id,to_student_id,points,amount_minor}，轉讓可用點數並新建受讓卡|
+|GET /admin/cards/transfers|A|全部移轉，依建立時間由新至舊。回傳 [{id,transfer_group_id,kind,from_card_id,to_card_id,from_student_id,to_student_id,points,amount_minor,actor_id,reason,created_at}]|
 |POST /admin/cards/expire|F|{} → {expired}，每分鐘背景工作也執行|
 |POST /admin/cards/:id/extend|F|expires_at,reason,restore?（預設 false）→ 新卡狀態。已過期要恢復剩餘點值需 restore=true|
 |POST /admin/cards/:id/adjustments|F|points（正負整數字串）,reason → 流水。補點為無額外收款的權益，扣點按當前價值分攤|
 |POST /admin/ledger/:id/reverse|F|reason → 沖正流水。只允許有效卡最後一筆人工調整|
+
+### 續購結轉與學員轉讓
+
+兩種操作都要求課卡為 ACTIVE 且到期時間晚於操作當下。reason 去除首尾空白後須為 1–240 字元。寫入須帶管理員二次驗證、CSRF 與冪等鍵。移轉紀錄的 id 和兩筆流水的 transfer_group_id 均為回應的 transfer_id。每筆移轉只異動兩卡的可用餘額，全系統 AVAILABLE 淨變動為零，RESERVED 保持原額，無新訂單、收款或收入分錄。
+
+* 結轉（ROLLOVER）要求同一學員的兩張不同卡。來源卡須有可用點數且 reserved_points 為零。全部剩餘點數與分值經 ROLLOVER_OUT / ROLLOVER_IN 併入目標卡，來源卡改為 ROLLED_OVER，保留原購買紀錄和流水。目標卡沿用自身方案及到期日，後續預約按合併後的可用總值分攤。
+* 轉讓（TRANSFER）要求另一位帳號為 ACTIVE 的學員。points 為 1–18 位正整數字串，"100" 表示 1 點。按「可用分值 × 轉讓點數 ÷ 可用點數」整數向下取整，餘分留在原卡，轉完可用點數時移出全部可用分值。TRANSFER_OUT / TRANSFER_IN 不影響待核銷或原卡退點。受讓卡的 order_item_id 為 null，origin_transfer_id 指向本次移轉，沿用原卡起訖日與方案，plan_snapshot.transferred_from 記錄來源卡。paid_amount_minor 表示承接的分值。
+* 找不到卡或有效受讓學員回 404。卡片狀態、歸屬或結轉條件不符回 409 CONFLICT，轉讓超過可用點數回 409 INSUFFICIENT_POINTS。CARD_BALANCE 核對每組雙邊點數、分值及流水歸屬，ORDER_BANK 核對受讓卡的發卡來源、價值批次與分錄。
 
 銀行設定 BANK_CODE 三碼、BANK_ACCOUNT 最多 16 碼。TWQR 用 UTF-8 編碼回傳字串，不改大小寫或自行編碼分隔符。金額 D1 用分，售價只接受整元。銀行可能收取跨行手續費，不應用 QR 畫面或學生申報作付款證明。正式收款前以真實銀行 App 核對帳號、金額、支援性。
 
@@ -182,6 +202,42 @@ allocations[] 含 card_id,points,amount_minor,remaining_points,activate,valid_fr
 |GET /health/live、/health/ready、/health/writer（無版本前綴）|公開|{ok:boolean}，就緒／可寫失敗為 503|
 
 六項 summary 鍵為 CARD_BALANCE、BOOKING、DEFERRED、ORDER_BANK、PAYROLL、HASH_CHAIN，值為異常筆數。每日台北 02:00 後首次排程做快照核驗，失敗留資料庫紀錄與伺服器錯誤提示。對帳採自啟用日起累計分錄，預收負債為 AVAILABLE + RESERVED，轉移期初由 OPENING 帶入，已過期移至 EXPIRY_HOLD，不自動當作可認列收入。內部核驗無法證明銀行 CSV 真實性。
+
+### ERP 五大財務報表（詳見 `docs/erp-reports-contract.md`）
+
+|方法及路徑|權限|輸入 → 回應|
+|---|---|---|
+|GET /admin/erp/trial-balance|A|query `from?,to?` → 試算表 `{from,to,accounts[],totals,balanced}`|
+|GET /admin/erp/income-statement|A|query `from?,to?` → 損益與毛利表（含 `cash_flow_memo`）|
+|GET /admin/erp/deferred-rollforward|A|query `from?,to?` → 預收款調節表（含 `internal_transfers_volume_minor`、`live_cards_total_minor`、`variance_minor`）|
+|GET /admin/erp/aging|A|query `from?,to?` → 台北今日 6 級到期帳齡分析 `{as_of_date,buckets[],totals}`|
+|GET /admin/erp/ledger|A|query `from?,to?,account?,kind?,limit?`（預設 200 上限 1000）→ 明細分類帳與累計餘額|
+
+## LINE 整合與通知佇列
+
+環境變數：`LINE_LOGIN_CHANNEL_ID`、`LINE_LOGIN_CHANNEL_SECRET`、`LINE_LIFF_ID`、`LINE_MESSAGING_CHANNEL_TOKEN`、`APP_PUBLIC_URL`（預設 `http://localhost:3000`）。
+
+|方法及路徑|權限|輸入 → 回應|
+|---|---|---|
+|GET /auth/line/config|公開|{} → `{login_enabled,liff_enabled,messaging_enabled,liff_id}`|
+|GET /auth/line/start|公開 / U（link 模式）|query `mode?`（`login` 預設 / `link`）、`redirect?`（`0` / `1`）→ 設定簽章 `line_oauth` Cookie，回 `{authorize_url}` 或 302 導向 LINE；未設定回 503 `LINE_NOT_CONFIGURED`|
+|GET /auth/line/callback|公開|LINE OAuth 回呼（驗簽與 state，失敗回 400 `INVALID_STATE`）；`mode=link` 綁定（撞綁回 409）；`mode=login` 僅允許已綁定且 ACTIVE 帳號登入（未綁定回 401 `LINE_NOT_LINKED` 或瀏覽器導向 `/?line=unlinked`），成功設 `sid` Cookie（`?format=json` 回 `{user,csrf_token,csrfToken}`，否則 302 `/?line=login_ok`）|
+|POST /auth/line/liff|公開（link 需登入+CSRF）|`{id_token,mode?}` → 驗證 LINE `id_token`，`link` 綁定（撞綁 409），`login` 核發 `sid` Cookie 與 `{user,csrf_token,csrfToken}`（未綁定 401 `LINE_NOT_LINKED`）|
+|GET /me/line|U|{} → `{linked,provider:'LINE',display_name,picture_url,linked_at,login_enabled,liff_enabled,messaging_enabled}`|
+|DELETE /me/line|U|{} → 解除本人 LINE 綁定 `{unlinked:true}`|
+|GET /admin/line/status|A|{} → LINE 啟用狀態、已綁定人數 `linked_users_count` 與各狀態通知計數 `notifications`|
+|GET /admin/notifications|A|query `status?,limit?`（預設 50 上限 200）→ 通知佇列列（含使用者 `email`）|
+|POST /admin/notifications/dispatch|A|`{limit?}` → 掃描 24h/2h 上課提醒與 7d/3d 課卡到期並於 DB transaction 外派送 LINE Push（帶 `X-Line-Retry-Key`），未設定 token 時保留 `PENDING` 回 `{configured:false,...}`|
+
+## 公告系統
+
+|方法及路徑|權限|輸入 → 回應|
+|---|---|---|
+|GET /announcements|U|目前有效且符合排程視窗之公告，依角色隔離受眾（ADMIN 看全部、TEACHER 看 ALL/TEACHERS、STUDENT 看 ALL/STUDENTS），依 `pinned DESC, created_at DESC` 排序|
+|GET /admin/announcements|A|全部公告（含停用／排程中／已過期）與 `created_by_email`|
+|POST /admin/announcements|A|`{title,body,audience?,level?,pinned?,starts_at?,ends_at?,active?,broadcast_line?}` → `{announcement,queued_notifications}`；`broadcast_line=true` 時對目標受眾已綁定 LINE 之啟用帳號寫入 outbox|
+|PATCH /admin/announcements/:id|A|部分更新上述欄位與 `updated_at` → 更新後公告列|
+|DELETE /admin/announcements/:id|A|{} → `{deleted:true,id}`（留存 `audit_logs`）|
 
 ## Omcean 原型
 

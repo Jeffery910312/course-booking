@@ -12,6 +12,8 @@ const pages = {
   orders: { title: '訂單與網銀對帳', view: defineAsyncComponent(() => import('./admin/Orders.vue')) },
   payroll: { title: '老師計薪與月結', view: defineAsyncComponent(() => import('./admin/Payroll.vue')) },
   accounting: { title: '帳務安全中心', view: defineAsyncComponent(() => import('./admin/Accounting.vue')) },
+  erp: { title: 'ERP 財務報表中心', view: defineAsyncComponent(() => import('./admin/ErpReports.vue')) },
+  engagement: { title: '教室公告與 LINE 整合', view: defineAsyncComponent(() => import('./admin/Engagement.vue')) },
   migration: { title: 'Omcean CSV 轉移', view: defineAsyncComponent(() => import('./admin/Migration.vue')) },
   account: { title: '', view: Account },
 }

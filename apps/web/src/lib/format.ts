@@ -16,6 +16,12 @@ function amount(value: string | bigint): string {
 
 export const money = (value: string | bigint) => 'NT$' + amount(value)
 export const points = (value: string | bigint) => amount(value) + ' 點'
+export function bpsPercent(bps: number): string {
+  const value = BigInt(Math.trunc(bps))
+  const sign = value < 0n ? '-' : ''
+  const abs = value < 0n ? -value : value
+  return `${sign}${abs / 100n}.${(abs % 100n).toString().padStart(2, '0')}%`
+}
 export const sum = <T>(items: T[], pick: (item: T) => string) =>
   items.reduce((total, item) => total + BigInt(pick(item)), 0n)
 
@@ -47,5 +53,24 @@ export const labels: Record<string, string> = {
   HOURLY: '時薪', BASE_PLUS_HEAD: '底額＋人頭', PER_POINT: '按點', REVENUE_SHARE: '營收分潤',
   ADMIN: '管理員', TEACHER: '老師', STUDENT: '學生', REVERSAL: '沖正', ADJUSTMENT: '人工調整',
   EXPIRY_HOLD: '逾期待處理', AVAILABLE: '可用', RESERVED: '待核銷', OPENING: '期初轉入',
+  ROLLED_OVER: '已結轉', ROLLOVER_OUT: '結轉轉出', ROLLOVER_IN: '結轉轉入',
+  TRANSFER_OUT: '轉讓轉出', TRANSFER_IN: '轉讓轉入', ROLLOVER: '續購結轉', TRANSFER: '學員轉讓',
+  PAST_SESSION: '已過期', TIME_OFF: '老師請假', UNAVAILABLE: '非可排時段',
+  TEACHER_CONFLICT: '老師撞課', ROOM_CONFLICT: '教室撞課',
+  ASSET: '資產', LIABILITY: '負債', EQUITY: '權益', REVENUE: '收入', EXPENSE: '費用',
+  DEBIT: '借方', CREDIT: '貸方',
+  SALE: '售卡收款', BOOK: '預約扣點', EXPIRY: '課卡逾期', RESTORE: '展延復原',
+  ADJUST: '點數調整', ADJUST_REVERSAL: '調整沖正', IMPORT: '期初匯入',
+  IMPORT_RESERVED: '期初保留匯入', ROLLBACK: '匯入回滾', SALARY: '薪資核定',
+  SALARY_PAID: '薪資發放', MIGRATION: '系統轉移',
+  ALL: '全員', STUDENTS: '學生', TEACHERS: '老師',
+  INFO: '一般公告', WARNING: '重要提醒', PROMO: '優惠活動',
+  SENT: '已送出', SKIPPED_UNLINKED: '未綁定略過', FAILED: '發送失敗',
+  BOOKING_CONFIRMED: '預約成立', BOOKING_CANCELLED: '取消預約',
+  WAITLIST_PROMOTED: '候補遞補', SESSION_CANCELLED: '場次停課',
+  SESSION_AUTO_CANCELLED: '人數不足停課', ORDER_FULFILLED: '訂單開卡',
+  CLASS_REMINDER_24H: '課前 24 小時提醒', CLASS_REMINDER_2H: '課前 2 小時提醒',
+  CARD_EXPIRING_7D: '課卡 7 天到期提醒', CARD_EXPIRING_3D: '課卡 3 天到期提醒',
+  ANNOUNCEMENT: '教室公告',
 }
 export const statusLabel = (value: string) => labels[value] ?? value

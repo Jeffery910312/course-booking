@@ -19,7 +19,7 @@ export async function migrate() {
     await c.query(
       "create table if not exists booking_schema_versions(name text primary key,digest text not null)",
     );
-    for (const name of ["001", "002", "003", "004", "005", "006", "007"]) {
+    for (const name of ["001", "002", "003", "004", "005", "006", "007", "008", "009", "010"]) {
       const sql = readFileSync(
         new URL("../migrations/" + name + ".sql", import.meta.url),
         "utf8",

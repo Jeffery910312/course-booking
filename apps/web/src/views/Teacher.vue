@@ -5,6 +5,7 @@ import { CalendarDays, ClipboardCheck, Wallet } from 'lucide-vue-next'
 import { get, write } from '../api/client'
 import type { Attendance, Estimate, Room, Session, Statement as PayStatement } from '../api/types'
 import Account from '../components/Account.vue'
+import AnnouncementBoard from '../components/AnnouncementBoard.vue'
 import Badge from '../components/Badge.vue'
 import CalendarBoard from '../components/CalendarBoard.vue'
 import Empty from '../components/Empty.vue'
@@ -132,8 +133,11 @@ function complete() {
     await refresh()
   })
 }
-function showStatement(id: string) {
-  return run(async () => { statement.value = await get<PayStatement>('/teachers/me/payroll/statements/' + id) })
+function showStatement(summary: PayStatement) {
+  return run(async () => {
+    const entry = await get<PayStatement>('/teachers/me/payroll/statements/' + summary.id)
+    statement.value = { ...entry, period_start: entry.period_start ?? summary.period_start, period_end: entry.period_end ?? summary.period_end }
+  })
 }
 </script>
 
@@ -141,6 +145,7 @@ function showStatement(id: string) {
   <Account v-if="page === 'account'" />
   <template v-else>
     <header class="page-head"><div><span class="eyebrow">教師空間</span><h1>{{ titles[page] }}</h1></div><button class="secondary small" :disabled="load.busy.value || busy || roster.busy.value" @click="refresh">重新整理</button></header>
+    <AnnouncementBoard />
     <Feedback :busy="load.busy.value" :error="load.error.value" />
     <Feedback v-if="!completeConfirm" :busy="busy" :error="error" :notice="notice" />
 
@@ -222,11 +227,11 @@ function showStatement(id: string) {
       </section>
       <section class="panel stack"><h2>歷史薪資單</h2>
         <Empty v-if="!statements.length && !load.busy.value" text="目前沒有已核定或已發放薪資單" />
-        <article v-for="item in statements" :key="item.id" class="session-row"><Wallet :size="21" /><div><h3>{{ item.period_start?.slice(0, 7) ?? '薪資單 #' + shortId(item.id) }}</h3><p>{{ money(item.net_minor) }}</p></div><div class="row-end"><Badge v-if="item.status" :value="item.status" /><button class="secondary small" :disabled="busy" @click="showStatement(item.id)">查看明細</button></div></article>
+        <article v-for="item in statements" :key="item.id" class="session-row"><Wallet :size="21" /><div><h3>{{ item.period_start?.slice(0, 7) ?? '薪資單 #' + shortId(item.id) }}</h3><p>{{ money(item.net_minor) }}</p></div><div class="row-end"><Badge v-if="item.status" :value="item.status" /><button class="secondary small" :disabled="busy" @click="showStatement(item)">查看明細</button></div></article>
       </section>
     </template>
 
-    <Modal v-if="statement" title="薪資單明細" @close="statement = undefined"><Statement :statement="statement" /></Modal>
+    <Modal v-if="statement" title="薪資單明細" @close="statement = undefined"><Statement :statement="statement" :teacher-account="user?.email" /></Modal>
     <Modal v-if="completeConfirm" title="確認完課" :locked="busy" @close="completeConfirm = false">
       <p>確認後將核銷課程點數，並鎖定這堂課的計薪快照。</p>
       <Feedback :busy="busy" :error="error" />

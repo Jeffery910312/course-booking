@@ -20,8 +20,12 @@ const messages: Record<string, string> = {
   INTERNAL: '伺服器暫時無法處理。若剛送出操作，請使用相同資料重試。',
   NETWORK: '連線中斷或逾時。若剛送出操作，請使用相同資料重試。',
   CANCELLED: '已取消密碼驗證。',
+  LINE_NOT_LINKED: '此 LINE 帳號尚未綁定本系統，請先以 Email 登入後於「我的帳戶」綁定 LINE。',
+  LINE_NOT_CONFIGURED: '系統尚未完成 LINE 登入設定，請聯絡管理員。',
+  INVALID_STATE: 'LINE 驗證狀態已逾時或無效，請重新操作。',
 }
 const details: Record<string, string> = {
+  LINE_ALREADY_LINKED: '此 LINE 帳號已綁定至其他系統帳號。',
   COUPON_INACTIVE: '優惠碼不存在或已停用。',
   COUPON_TIME: '優惠碼目前不在有效期間。',
   COUPON_PLAN: '此優惠碼不適用於所選課卡。',

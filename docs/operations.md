@@ -1,0 +1,103 @@
+# v0.2 Windows 維運手冊
+
+## 中華電信浮動 IP 上線
+
+1. 在 Windows 主機安裝 Node.js 24 並執行 `npm.cmd ci`、`npm.cmd run web:build`。在專案根目錄的 `.env` 設定 `HOST=127.0.0.1`、`PORT=3000`。正式收費環境使用外部／雲端 PostgreSQL、`NODE_ENV=production`、`SECURE_COOKIE=true` 及固定的 `APP_PUBLIC_URL=https://booking.example.com`，並使用正式帳號與銀行資料。內嵌模式應保留給本機部署驗證，現有啟動器在 `NODE_ENV=production` 時要求 `DATABASE_URL`。
+2. 首次部署先用具 DDL 權限的帳號執行 `npm.cmd run migrate`，啟動時使用應用程式帳號。`start` 只啟動服務，需預先完成 migration。若先驗證內嵌模式，請在服務停止時以一般帳號執行 migration，產生 `.local-pg-data` 和 `.local-pg-key`。保持 `NODE_ID`、`LEASE_EPOCH` 與資料庫租約一致。
+3. 在 Cloudflare 加入自有網域並確認 DNS 已生效。從 Cloudflare Dashboard 的 **Networking → Tunnels** 建立 remotely managed Tunnel，選 Windows 取得 token。到該 Tunnel 的 **Routes → Add route → Published application**，填入 `booking.example.com`，服務網址填 `http://127.0.0.1:3000`。此路由由 Cloudflare 管理。[Cloudflare Dashboard 設定](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/get-started/create-remote-tunnel/)
+4. 安裝 `cloudflared.exe`。先用手機行動網路測試固定 HTTPS 網址、登入和預約，再把 Tunnel 裝成服務。光世代浮動 IP 由主機出站連線處理，路由器保留零 Port Forwarding，Windows 防火牆保留既有入站限制。若有出站限制，依官方清單放行 Cloudflare TCP／UDP 7844 與必要 DNS 查詢。[Cloudflare Tunnel 設定](https://developers.cloudflare.com/tunnel/get-started/) · [防火牆需求](https://developers.cloudflare.com/tunnel/configuration/)
+
+暫時試用時，請用測試資料啟動本機網站，再從 PowerShell 執行下列指令。手機開啟終端機列出的 `https://*.trycloudflare.com`，結束測試按 Ctrl+C。[Cloudflare Quick Tunnels](https://developers.cloudflare.com/tunnel/get-started/quick-tunnels/)
+
+```powershell
+.\operations\start-local-tunnel.ps1 -Quick
+```
+
+正式 Tunnel 可先在前景驗證。將 token 由受保護的來源載入目前工作階段的 `CLOUDFLARED_TOKEN`，再執行 `.\operations\start-local-tunnel.ps1`。腳本也接受 `-Token`，可傳入已讀取的變數。完成前景驗證後先按 Ctrl+C，再啟動常駐服務。
+
+## 開機常駐與斷電復原
+
+1. 從 WinSW 發行頁取得對應 Windows 架構的 v2.12 或 v3。用兩份同一版本的 WinSW 執行檔，分別命名為 `course-booking-api.exe` 與 `cloudflared-tunnel.exe`。在受管理員保護的部署目錄（如 `C:\ProgramData\CourseBooking\services`）放置這兩個檔案、同名 XML 及 `cloudflared.exe` 2025.4.0 或更新版本。API XML 的 Node 路徑預設為 `C:\Program Files\nodejs\node.exe`，若安裝位置不同，修改部署副本。
+2. 在 `C:\ProgramData\CourseBooking\cloudflared-token.txt` 放入一行 Tunnel token。先限制該目錄與檔案的 ACL，只允許管理員和 SYSTEM 管理，並授予 `NT AUTHORITY\LocalService` 檔案讀取權。避免將 token 貼入命令列、XML 或 Git。更換 token 後更新檔案並重啟 Tunnel。
+3. 授予 LocalService 專案程式碼、`node_modules`、`apps/web/dist` 的讀取／執行權和 `.env` 的讀取權。使用內嵌庫時，另授予 `.local-pg-key` 讀取權及既有 `.local-pg-data` 下所有檔案與目錄的修改權。預先建立部署目錄下的 `logs\api`、`logs\tunnel`，只在日誌子目錄授予服務修改權。保護程式碼、XML、資料憑證和備份的 ACL，限制一般使用者存取。
+4. 停止手動啟動的 API／Tunnel，確認 3000 與內嵌庫所用埠已釋放。使用系統管理員 PowerShell 安裝服務。[WinSW v2 XML](https://github.com/winsw/winsw/blob/v2.12.0/doc/xmlConfigFile.md) · [WinSW v3 XML](https://github.com/winsw/winsw/blob/v3/docs/xml-config-file.md) · [Cloudflare Token File](https://developers.cloudflare.com/tunnel/reference/run-parameters/)
+
+```powershell
+Set-Location C:\ProgramData\CourseBooking\services
+.\course-booking-api.exe install
+.\cloudflared-tunnel.exe install
+.\course-booking-api.exe start
+Invoke-RestMethod http://127.0.0.1:3000/health/ready
+Invoke-RestMethod http://127.0.0.1:3000/health/writer
+.\cloudflared-tunnel.exe start
+Get-Service course-booking-api, cloudflared-tunnel
+Invoke-RestMethod https://booking.example.com/health/ready
+```
+
+兩個服務都以 LocalService 延遲自動啟動，連續失敗時分別等候 15、60、120 秒重啟，第四次停止自動重試。檢查 Windows 事件檢視器及部署目錄的 `logs`，排除問題後手動啟動。日誌會依大小和日期輪替，舊檔會壓縮。例行檢查磁碟用量及歸檔。維護時先停 Tunnel 再停 API。要移除服務，在停止後以同名執行檔執行 `uninstall`。
+
+主機、光纖數據機與路由器都接上 UPS。設定 UPS 電量不足時有序關機，在 BIOS／UEFI 設定市電復原後自動開機，並實測一次換電與重新開機。常駐主機在接電時關閉睡眠與休眠，可保留螢幕自動關閉。以系統管理員 PowerShell 執行下列指令。[Windows powercfg](https://learn.microsoft.com/en-us/windows-hardware/design/device-experiences/powercfg-command-line-options)
+
+```powershell
+powercfg.exe /change standby-timeout-ac 0
+powercfg.exe /hibernate off
+```
+
+## 每日備份與每月還原演練
+
+1. 安裝與來源同主版本的 PostgreSQL 用戶端工具，把 `pg_dump.exe` 和 `pg_restore.exe` 所在的 `bin` 加到排程帳號可用的 PATH。腳本優先查 PATH，再找 Windows x64 內嵌套件的 `native\bin`。若套件只帶伺服器執行檔，需另裝用戶端工具。[PostgreSQL Windows 下載](https://www.postgresql.org/download/windows/)
+2. 以排程帳號提供 `BACKUP_PASSPHRASE`。可使用專供該帳號讀取、由 NTFS ACL 保護的外部環境檔，以下以 `C:\ProgramData\CourseBooking\backup.env` 為例。產生高熵密語，在異地密碼庫另存一份。備份連向 `DATABASE_URL`，未設定時使用 `.local-pg-key` 及 `PG_DEV_PORT`（預設 55432）連到已啟動的內嵌庫。外部庫可在排程環境檔提供專用唯讀備份帳號的 URL，確認能讀取整庫所需資料。預設輸出至 `.local-backups/` 並保留 30 組，可用 `BACKUP_DIR` 和 `BACKUP_KEEP` 覆寫。
+3. 在 Windows **工作排程器 → 建立工作** 中，設定每日離峰時間（如 02:00），以專用低權限帳號執行，並選「不論使用者登入與否均執行」。**程式**填 `C:\Program Files\nodejs\node.exe`，**引數**填 `--env-file=C:\ProgramData\CourseBooking\backup.env scripts/backup-pg.mjs`，**起始位置**填 `D:\MyProgram\course-booking`。啟用錯過後補跑、失敗後重試，並設定工作正在執行時不啟動新執行個體。確認帳號可寫備份目錄。
+4. 先在工作排程器手動執行一次，核對 Last Run Result 為 `0x0`，且出現時間相符的 `*.dump.enc` 與 `*.dump.enc.json`。成對複製至異地儲存，並限制存取。排程和複製流程都要監控失敗與最新可用備份的時間。備份與憑證都須排除於 Git 提交範圍。
+
+每月從異地下載一組備份到受限目錄。以下先核對 SHA-256 與 AES-256-GCM，再加上 `--restore` 做完整演練。完成兩個指令後分別檢查結束碼為 0，保留備份時間、執行時間、列數和結果。請使用由本系統產生且來源可信的備份。
+
+```powershell
+Set-Location D:\MyProgram\course-booking
+$manifest = 'C:\RestoreDrill\<實際備份檔名>.dump.enc.json'
+node --env-file=C:\ProgramData\CourseBooking\backup.env scripts/restore-verify.mjs $manifest
+node --env-file=C:\ProgramData\CourseBooking\backup.env scripts/restore-verify.mjs --restore $manifest
+```
+
+`--restore` 在系統暫存目錄建立新 PostgreSQL 叢集，綁定獨立 loopback 埠，核對使用者、預約、訂單、付款、課卡、課卡流水、分錄及寫入租約等表的列數。解密暫存檔和叢集會在結束時清理，演練主機的暫存磁碟應啟用 BitLocker 且保留足夠空間。若程序遭強制終止，先確認該次 `booking-restore-*` 臨時叢集已停止，再清理殘留目錄。演練所用內嵌庫為 PostgreSQL 18。若來源較新或用了內嵌套件沒有的擴充，還原演練需另備與來源相容的隔離環境。邏輯備份以單一資料庫為單位，另行保管角色／權限、部署設定和資料庫服務商的時間點還原資訊。[pg_dump](https://www.postgresql.org/docs/18/app-pgdump.html) · [pg_restore](https://www.postgresql.org/docs/18/app-pgrestore.html)
+
+## 切換外部或雲端 PostgreSQL
+
+1. 先建立專用目標資料庫、移轉管理帳號、API 最小權限帳號及備份帳號。確認目標版本相容、支援 `btree_gist`、`sha256` 與 `xid8`，並可驗證 TLS 憑證。先用隔離資料庫完成移轉演練。
+2. 維護時暫停對外流量，依下節凍結來源寫入。現有資料庫使用停寫後的最後一致快照，確認備份和列數，再由 DBA 使用相容 PostgreSQL 工具，把資料匯入空的目標資料庫。演練腳本的 `--restore` 會還原到臨時庫，正式移轉由 DBA 使用已核對的匯出檔操作。若使用未加密的移轉匯出檔，僅存於受限、加密磁碟並於移轉完成後清理。來源是內嵌庫時可先維持 API／PostgreSQL 運行直到匯出完成，再停 API。
+3. 核對關鍵表列數及帳務健檢。用移轉管理帳號連到目標執行 `npm.cmd run migrate`，完成權限配置後，在 API 的 `.env` 設定目標 `DATABASE_URL`，例如 `postgresql://booking_app:<密碼>@db.example.com:5432/booking?sslmode=verify-full&sslrootcert=C%3A%2FDatabase%2Froot.crt`。密碼有保留字元時須做 URL 編碼。正式使用 `NODE_ENV=production`，並同步調整備份排程的連線與權限。
+4. 在目標資料庫升級租約 epoch、啟動 API 並驗證 `/health/ready` 與 `/health/writer`，再恢復 Tunnel、以授權帳號做功能驗證。保留來源停寫。如果新庫已接受寫入，回切前須先同步新增資料並重新核對。
+
+## 雙站 Write Lease 交接
+
+兩站使用不同 `NODE_ID`，每次交接只允許一站寫入。同一資料庫以 `write_leases` 的 `scope='business'` 為準。若兩站各有一份資料庫，須先隔離舊站並驗證複寫追上最後提交，或以停寫後的一致快照重建目標。故障時若無法證實舊站已停止寫入，或無法確認目標資料的同步位置，保持維護狀態並由 DBA 判定。
+
+1. 隔離舊站的入口與其他可寫用戶端。在來源資料庫用以下交易凍結租約。鎖定鍵與 API 交易相同，會等正在寫入的交易結束。把範例的 `site-a` 和 `1` 換成現場值，確認 `UPDATE` 恰好影響一列才提交。
+
+```sql
+BEGIN;
+SELECT pg_advisory_xact_lock(40101);
+UPDATE write_leases
+SET state = 'FROZEN', lease_until = clock_timestamp()
+WHERE scope = 'business' AND holder_node_id = 'site-a'
+  AND epoch = 1 AND state = 'ACTIVE'
+RETURNING holder_node_id, epoch, state;
+-- 確認回傳一列後執行 COMMIT，否則執行 ROLLBACK。
+```
+
+2. 驗證舊站 `/health/writer` 回傳 503。若兩站使用不同資料庫，完成最後同步，確認目標租約同為 `FROZEN`，並保留舊站的網路及服務隔離。先設定備援站的 `NODE_ID=site-b`、`LEASE_EPOCH=2`，讓其連線到預定寫入的資料庫。
+3. 在目標資料庫依下方範例交接。使用前一次 epoch 加一的值。先把啟動命令備妥，提交後立即啟動備援 API，在 45 秒租期內讓它開始續租。若逾期，保持入口停用，先確認租約歸屬與服務狀態再由維運人員處理。
+
+```sql
+BEGIN;
+SELECT pg_advisory_xact_lock(40101);
+UPDATE write_leases
+SET holder_node_id = 'site-b', epoch = epoch + 1,
+    state = 'ACTIVE', lease_until = clock_timestamp() + interval '45 seconds'
+WHERE scope = 'business' AND holder_node_id = 'site-a'
+  AND epoch = 1 AND state = 'FROZEN'
+RETURNING holder_node_id, epoch, state, lease_until;
+-- 確認回傳一列且 epoch = 2 後執行 COMMIT，否則執行 ROLLBACK。
+```
+
+4. 在備援站確認 `/health/ready`、`/health/writer` 均為 200，等至少兩個 10 秒續租週期並確認 `lease_until` 持續向前。只將正式 Cloudflare hostname 導到新站的 Tunnel，並確認舊站的 connector 不再承接該 hostname。回切時同樣凍結、同步與升級 epoch。

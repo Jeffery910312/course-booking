@@ -1,0 +1,386 @@
+# v0.2 業界 ERP 財務報表 API 合約（ERP Financial Reports Contract）
+
+本文件定義 `apps/api/src/erpReports.ts` 匯出之 `erpReports(route)` 5 支唯讀財務報表端點，供前端管理後台與財務核對工具直接對接。
+
+## 共通規範
+
+- **Base Path**：`/api/v1`
+- **權限**：全部端點皆需 `ADMIN` 角色（Cookie `sid` 認證，唯讀 `GET`，無需 CSRF / Re-auth / Idempotency-Key）。
+- **金額與點數格式**：
+  - 所有金額欄位（`*_minor`）與點數欄位（`*_points`）皆為 **整數字串（`IntegerString`，十進位整數，單位：新台幣分／百分之一點）**，全流程使用 PostgreSQL `bigint`/`numeric` 與 TypeScript `BigInt`，絕不經過 JS `Number` 浮點運算。
+  - 例如：`"100000"` 代表 NT$ 1,000.00；`"100"` 點代表 `1.00` 點。
+  - 基點欄位（`gross_margin_bps`、`share_bps`）為 JSON 整數 `number`（`10000` = `100.00%`，以 `BigInt` 整數除法計算後輸出）。
+- **日期區間參數（Query Params）**：
+  - `from?: YYYY-MM-DD`（台北日曆日期；省略或空字串時預設為 **台北本月 1 日**）
+  - `to?: YYYY-MM-DD`（台北日曆日期；省略或空字串時預設為 **台北今日**）
+  - 驗證規則：必滿足 `from <= to`，否則回傳 HTTP `400` `{ "error": "INVALID", "message": "..." }`。
+  - 傳入未定義的未知 Query 參數將因 `z.strictObject` 回傳 HTTP `400`。
+
+### 會計科目對照表（Chart of Accounts）
+
+| 科目代碼 (`account`) | 繁中名稱 (`name`) | 類別 (`category`) | 正常餘額方向 (`normal_side`) |
+|---|---|---|---|
+| `CASH` | 現金 | `ASSET` | `DEBIT` |
+| `BANK` | 銀行存款 | `ASSET` | `DEBIT` |
+| `AVAILABLE` | 預收課程款（可用） | `LIABILITY` | `CREDIT` |
+| `RESERVED` | 預收課程款（預約保留） | `LIABILITY` | `CREDIT` |
+| `EXPIRY_HOLD` | 逾期預收暫估負債 | `LIABILITY` | `CREDIT` |
+| `PAYABLE` | 應付薪資 | `LIABILITY` | `CREDIT` |
+| `OPENING` | 期初開帳結轉 | `EQUITY` | `CREDIT` |
+| `REVENUE` | 課程認列收入 | `REVENUE` | `CREDIT` |
+| `ADJUSTMENT` | 點數調整損益 | `REVENUE` | `CREDIT` |
+| `PAYROLL` | 師資薪資費用 | `EXPENSE` | `DEBIT` |
+
+---
+
+## 1. 試算表（Trial Balance）
+
+`GET /api/v1/admin/erp/trial-balance`
+
+### Query Parameters
+
+| 參數 | 型別 | 必填 | 說明 |
+|---|---|---|---|
+| `from` | `YYYY-MM-DD` | 否 | 起始過帳日（含），預設台北本月 1 日 |
+| `to` | `YYYY-MM-DD` | 否 | 截止過帳日（含），預設台北今日 |
+
+### 計算邏輯
+
+- 資料來源：`journal_entries` (`posting_date <= to`) JOIN `journal_lines`，依 `account` 分組並按標準會計科目順序排序。
+- 期初餘額（`posting_date < from`）：借貸相抵後淨額歸入 `opening_debit_minor` 或 `opening_credit_minor`。
+- 本期發生額（`from <= posting_date <= to`）：期間借方加總 `period_debit_minor` 與貸方加總 `period_credit_minor`。
+- 期末餘額（`posting_date <= to`）：累計借貸相抵後淨額歸入 `closing_debit_minor` 或 `closing_credit_minor`。
+- `balanced`：期初借=期初貸、本期借=本期貸、期末借=期末貸 **三組皆完全相等** 時為 `true`。
+
+### Response `200 OK`
+
+```json
+{
+  "from": "2026-12-01",
+  "to": "2026-12-29",
+  "accounts": [
+    {
+      "account": "CASH",
+      "name": "現金",
+      "category": "ASSET",
+      "normal_side": "DEBIT",
+      "opening_debit_minor": "0",
+      "opening_credit_minor": "0",
+      "period_debit_minor": "300000",
+      "period_credit_minor": "0",
+      "closing_debit_minor": "300000",
+      "closing_credit_minor": "0"
+    },
+    {
+      "account": "AVAILABLE",
+      "name": "預收課程款（可用）",
+      "category": "LIABILITY",
+      "normal_side": "CREDIT",
+      "opening_debit_minor": "0",
+      "opening_credit_minor": "0",
+      "period_debit_minor": "50000",
+      "period_credit_minor": "300000",
+      "closing_debit_minor": "0",
+      "closing_credit_minor": "250000"
+    }
+  ],
+  "totals": {
+    "opening_debit_minor": "0",
+    "opening_credit_minor": "0",
+    "period_debit_minor": "350000",
+    "period_credit_minor": "350000",
+    "closing_debit_minor": "300000",
+    "closing_credit_minor": "300000"
+  },
+  "balanced": true
+}
+```
+
+---
+
+## 2. 損益與毛利表（Income Statement / P&L）
+
+`GET /api/v1/admin/erp/income-statement`
+
+### Query Parameters
+
+| 參數 | 型別 | 必填 | 說明 |
+|---|---|---|---|
+| `from` | `YYYY-MM-DD` | 否 | 期間起日（含），預設台北本月 1 日 |
+| `to` | `YYYY-MM-DD` | 否 | 期間迄日（含），預設台北今日 |
+
+### 計算邏輯
+
+- `recognized_revenue_minor`：期間內 `REVENUE` 科目淨貸方（`credit_minor - debit_minor`）。
+  - 細分：`attended_revenue_minor`（`kind = 'ATTENDED'`）、`no_show_revenue_minor`（`kind = 'NO_SHOW'`）、`late_cancel_revenue_minor`（`kind = 'LATE_CANCEL'`）、`other_revenue_minor`（其餘類型，維持加總恆等）。
+- `teacher_session_cost_minor`：已完課場次（`class_sessions.status = 'COMPLETED'`）且台北開始日期 `(starts_at at time zone 'Asia/Taipei')::date` 落於 `[from, to]` 之 `session_pay_snapshots.amount_minor` 加總。
+- `teacher_base_and_adj_minor`：已核定或已發放（`payroll_runs.status in ('CONFIRMED', 'PAID')`）且薪資期間 `[period_start, period_end)` 與 `[from, to]` 重疊（`period_start <= to AND period_end > from`）之最新修訂（`st.revision = r.revision`）薪資單中，`item_type in ('BASE', 'BASE_SALARY', 'ADJUSTMENT')` 項目加總。
+- `total_payroll_cost_minor` = `teacher_session_cost_minor + teacher_base_and_adj_minor`。
+- `gross_profit_minor` = `recognized_revenue_minor - total_payroll_cost_minor`。
+- `gross_margin_bps`：若 `recognized_revenue_minor === 0n` 則為 `0`，否則為 `(gross_profit_minor * 10000n) / recognized_revenue_minor`。
+- `cash_flow_memo`：
+  - 期間內已開卡訂單（`orders.status = 'FULFILLED'`，依對應 `SALE` 傳票 `posting_date`，無傳票時回退 `payments.created_at` 台北日期）之原價（`gross_sales_subtotal_minor`）、折價券折讓（`coupon_discount_minor`）、實收總額（`net_cash_in_minor`）、現金（`cash_in_minor`）、銀行轉帳（`bank_in_minor`）。
+  - `payroll_paid_out_minor`：期間內實際發薪流出（`payroll_payments`，依對應 `SALARY_PAID` 傳票 `posting_date`，無傳票時回退 `paid_at` 台北日期）。
+
+### Response `200 OK`
+
+```json
+{
+  "from": "2026-12-01",
+  "to": "2026-12-29",
+  "recognized_revenue_minor": "250000",
+  "attended_revenue_minor": "200000",
+  "no_show_revenue_minor": "30000",
+  "late_cancel_revenue_minor": "20000",
+  "other_revenue_minor": "0",
+  "teacher_session_cost_minor": "80000",
+  "teacher_base_and_adj_minor": "20000",
+  "total_payroll_cost_minor": "100000",
+  "gross_profit_minor": "150000",
+  "gross_margin_bps": 6000,
+  "cash_flow_memo": {
+    "gross_sales_subtotal_minor": "350000",
+    "coupon_discount_minor": "50000",
+    "net_cash_in_minor": "300000",
+    "cash_in_minor": "100000",
+    "bank_in_minor": "200000",
+    "payroll_paid_out_minor": "100000"
+  }
+}
+```
+
+---
+
+## 3. 預收款／遞延收入調節表（Deferred Revenue Rollforward）
+
+`GET /api/v1/admin/erp/deferred-rollforward`
+
+### Query Parameters
+
+| 參數 | 型別 | 必填 | 說明 |
+|---|---|---|---|
+| `from` | `YYYY-MM-DD` | 否 | 期間起日（含），預設台北本月 1 日 |
+| `to` | `YYYY-MM-DD` | 否 | 期間迄日（含），預設台北今日 |
+
+### 會計恆等式
+
+針對 `AVAILABLE + RESERVED` 預收負債（貸方餘額為正，`credit_minor - debit_minor`）：
+
+```text
+closing_total_minor
+  = opening_total_minor
+  + additions_sales_minor
+  + additions_opening_migration_minor
+  - deductions_revenue_minor
+  - deductions_expiry_hold_minor
+  + other_adjustments_minor
+```
+
+- `additions_sales_minor`：`kind = 'SALE'` 淨貸方。
+- `additions_opening_migration_minor`：`kind in ('IMPORT', 'IMPORT_RESERVED', 'ROLLBACK', 'OPENING', 'MIGRATION')` 淨貸方。
+- `deductions_revenue_minor`：`kind in ('ATTENDED', 'NO_SHOW', 'LATE_CANCEL')` 淨借方（正數表示認列轉收入減少預收負債）。
+- `deductions_expiry_hold_minor`：`kind in ('EXPIRY', 'RESTORE')` 淨借方（逾期移出減去展延復原回補之淨額）。
+- `other_adjustments_minor`：其餘所有傳票（如 `ADJUST`、`ADJUST_REVERSAL`；註：`BOOK`、`CANCELLED` 於 `AVAILABLE + RESERVED` 合計淨影響恆為 `0`）。
+- `internal_transfers_volume_minor`：期間內 `card_transfers`（`ROLLOVER` / `TRANSFER`）移轉金額加總備查，對預收款總負債淨影響恆為 `"0"`。
+- **即時帳實相符驗證**：當 `to >= taipei_today`（`as_of_today: true`）時，計算目前 `student_cards` 未作廢卡片（`status <> 'VOIDED'`）之 `available_value_minor + reserved_value_minor` 總和填入 `live_cards_total_minor`，並計算 `variance_minor = closing_total_minor - live_cards_total_minor`（帳實相符時為 `"0"`）；若查詢歷史區間（`to < taipei_today`）則兩欄皆為 `null`。
+
+### Response `200 OK`
+
+```json
+{
+  "from": "2026-12-01",
+  "to": "2026-12-29",
+  "taipei_today": "2026-12-29",
+  "as_of_today": true,
+  "opening_available_minor": "100000",
+  "opening_reserved_minor": "20000",
+  "opening_total_minor": "120000",
+  "additions_sales_minor": "300000",
+  "additions_opening_migration_minor": "0",
+  "deductions_revenue_minor": "150000",
+  "deductions_expiry_hold_minor": "10000",
+  "other_adjustments_minor": "0",
+  "internal_transfers_volume_minor": "40000",
+  "closing_available_minor": "210000",
+  "closing_reserved_minor": "50000",
+  "closing_total_minor": "260000",
+  "live_cards_total_minor": "260000",
+  "variance_minor": "0"
+}
+```
+
+---
+
+## 4. 預收款到期帳齡分析表（Deferred Revenue Aging）
+
+`GET /api/v1/admin/erp/aging`
+
+### Query Parameters
+
+無必填參數（快照一律以 **台北今日** 為基準；若附帶 `from` / `to` 仍會驗證日期格式與 `from <= to`）。
+
+### 分組規則
+
+針對目前 `student_cards` 中 `status <> 'VOIDED'` 且 `balance_points > 0 OR reserved_points > 0 OR available_value_minor > 0 OR reserved_value_minor > 0` 的卡片，以台北今日 `as_of_date` 依序歸入 6 組（固定回傳全部 6 組）：
+
+| `bucket` | `label` | 判定條件 |
+|---|---|---|
+| `EXPIRED` | 已逾期 | `status = 'EXPIRED'`，或 `PENDING_ACTIVATION` 且 `activate_by` 台北日期 `< as_of_date`，或 `expires_at` 台北日期 `< as_of_date` |
+| `DUE_30` | 30 天內到期 | 剩餘天數 `0..30` 天 |
+| `DUE_31_90` | 31–90 天到期 | 剩餘天數 `31..90` 天 |
+| `DUE_91_180` | 91–180 天到期 | 剩餘天數 `91..180` 天 |
+| `DUE_OVER_180` | 180 天以上到期 | 剩餘天數 `> 180` 天（或無效期上限） |
+| `UNACTIVATED` | 尚未開卡 | `status = 'PENDING_ACTIVATION'` 且尚未超過開卡期限 |
+
+### Response `200 OK`
+
+```json
+{
+  "as_of_date": "2026-12-29",
+  "buckets": [
+    {
+      "bucket": "EXPIRED",
+      "label": "已逾期",
+      "card_count": 0,
+      "available_points": "0",
+      "reserved_points": "0",
+      "available_value_minor": "0",
+      "reserved_value_minor": "0",
+      "total_value_minor": "0",
+      "share_bps": 0
+    },
+    {
+      "bucket": "DUE_30",
+      "label": "30 天內到期",
+      "card_count": 2,
+      "available_points": "500",
+      "reserved_points": "100",
+      "available_value_minor": "50000",
+      "reserved_value_minor": "10000",
+      "total_value_minor": "60000",
+      "share_bps": 2307
+    },
+    {
+      "bucket": "DUE_31_90",
+      "label": "31–90 天到期",
+      "card_count": 3,
+      "available_points": "1000",
+      "reserved_points": "200",
+      "available_value_minor": "100000",
+      "reserved_value_minor": "20000",
+      "total_value_minor": "120000",
+      "share_bps": 4615
+    },
+    {
+      "bucket": "DUE_91_180",
+      "label": "91–180 天到期",
+      "card_count": 1,
+      "available_points": "400",
+      "reserved_points": "0",
+      "available_value_minor": "40000",
+      "reserved_value_minor": "0",
+      "total_value_minor": "40000",
+      "share_bps": 1538
+    },
+    {
+      "bucket": "DUE_OVER_180",
+      "label": "180 天以上到期",
+      "card_count": 0,
+      "available_points": "0",
+      "reserved_points": "0",
+      "available_value_minor": "0",
+      "reserved_value_minor": "0",
+      "total_value_minor": "0",
+      "share_bps": 0
+    },
+    {
+      "bucket": "UNACTIVATED",
+      "label": "尚未開卡",
+      "card_count": 1,
+      "available_points": "400",
+      "reserved_points": "0",
+      "available_value_minor": "40000",
+      "reserved_value_minor": "0",
+      "total_value_minor": "40000",
+      "share_bps": 1538
+    }
+  ],
+  "totals": {
+    "card_count": 7,
+    "available_points": "2300",
+    "reserved_points": "300",
+    "available_value_minor": "230000",
+    "reserved_value_minor": "30000",
+    "total_value_minor": "260000",
+    "share_bps": 10000
+  }
+}
+```
+
+---
+
+## 5. 明細分類帳與傳票查詢（General Ledger）
+
+`GET /api/v1/admin/erp/ledger`
+
+### Query Parameters
+
+| 參數 | 型別 | 必填 | 說明 |
+|---|---|---|---|
+| `from` | `YYYY-MM-DD` | 否 | 起始過帳日（含），預設台北本月 1 日 |
+| `to` | `YYYY-MM-DD` | 否 | 截止過帳日（含），預設台北今日 |
+| `account` | `string` | 否 | 篩選特定會計科目代碼（不分大小寫，自動轉大寫，如 `AVAILABLE`） |
+| `kind` | `string` | 否 | 篩選特定傳票類型（如 `SALE`, `BOOK`, `CANCELLED`, `ATTENDED`, `NO_SHOW`, `LATE_CANCEL`, `EXPIRY`, `RESTORE`, `ADJUST`, `ADJUST_REVERSAL`, `IMPORT`, `IMPORT_RESERVED`, `ROLLBACK`, `SALARY`, `SALARY_PAID`） |
+| `limit` | `integer` (`1..1000`) | 否 | 最多回傳筆數，預設 `200`，上限 `1000` |
+
+### 餘額計算規則
+
+- **有指定 `account`**：
+  - 依該科目正常餘額方向（`DEBIT` 科目以 `debit_minor - credit_minor` 為正；`CREDIT` 科目以 `credit_minor - debit_minor` 為正）計算：
+    - `opening_balance_minor`：`posting_date < from` 之該科目期初餘額。
+    - 每筆分錄的 `running_balance_minor`：依時間順序（`posting_date ASC, created_at ASC, entry_id ASC, debit_minor DESC, line_id ASC`）累計至該筆分錄後之該科目真實餘額。
+- **未指定 `account`**：
+  - `account`、`account_name`、`normal_side`、`opening_balance_minor` 與各筆 `running_balance_minor` 皆為 `null`，回傳區間內所有符合條件之傳票分錄（依時間升冪、同傳票借方在先）。
+- `truncated`：當符合條件筆數超過 `limit` 時為 `true`，否則為 `false`。
+
+### Response `200 OK`（指定 `account=AVAILABLE` 範例）
+
+```json
+{
+  "from": "2026-12-01",
+  "to": "2026-12-29",
+  "account": "AVAILABLE",
+  "account_name": "預收課程款（可用）",
+  "normal_side": "CREDIT",
+  "kind": null,
+  "limit": 200,
+  "truncated": false,
+  "opening_balance_minor": "100000",
+  "entries": [
+    {
+      "entry_id": "11111111-1111-4111-8111-111111111111",
+      "posting_date": "2026-12-02",
+      "created_at": "2026-12-02T03:15:00.000Z",
+      "kind": "SALE",
+      "source_id": "22222222-2222-4222-8222-222222222222",
+      "account": "AVAILABLE",
+      "account_name": "預收課程款（可用）",
+      "debit_minor": "0",
+      "credit_minor": "300000",
+      "running_balance_minor": "400000"
+    },
+    {
+      "entry_id": "33333333-3333-4333-8333-333333333333",
+      "posting_date": "2026-12-05",
+      "created_at": "2026-12-05T08:00:00.000Z",
+      "kind": "BOOK",
+      "source_id": "44444444-4444-4444-8444-444444444444",
+      "account": "AVAILABLE",
+      "account_name": "預收課程款（可用）",
+      "debit_minor": "50000",
+      "credit_minor": "0",
+      "running_balance_minor": "350000"
+    }
+  ]
+}
+```

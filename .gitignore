@@ -1,9 +1,12 @@
 node_modules/
 .env
 .local-pg*
+.local-backups/
 *.log
 dist/
 dist-pages/
 coverage/
 .test-pg*/
 *.tsbuildinfo
+operations/winsw/logs/
+operations/winsw/*.exe

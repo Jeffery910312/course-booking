@@ -1,6 +1,6 @@
 import {
-  Activity, BookOpen, Calendar, CalendarCheck, CircleUserRound, ClipboardCheck,
-  CreditCard, FileUp, LayoutDashboard, ListChecks, Search, Users, Wallet,
+  Activity, Bell, BookOpen, Calendar, CalendarCheck, CircleUserRound, ClipboardCheck,
+  CreditCard, FileSpreadsheet, FileUp, LayoutDashboard, ListChecks, Search, Users, Wallet,
 } from 'lucide-vue-next'
 
 export const navigation = {
@@ -26,6 +26,8 @@ export const navigation = {
     { key: 'orders', path: '/admin/orders', name: '訂單與對帳', icon: ListChecks },
     { key: 'payroll', path: '/admin/payroll', name: '計薪與月結', icon: Wallet },
     { key: 'accounting', path: '/admin/accounting', name: '帳務安全', icon: Activity },
+    { key: 'erp', path: '/admin/erp', name: 'ERP 報表', icon: FileSpreadsheet },
+    { key: 'engagement', path: '/admin/engagement', name: '公告與 LINE', icon: Bell },
     { key: 'migration', path: '/admin/migration', name: 'Omcean 轉移', icon: FileUp },
     { key: 'account', path: '/admin/account', name: '我的帳戶', icon: CircleUserRound },
   ],

@@ -9,8 +9,8 @@ import {
   calculateCouponDiscount,
 } from "@booking/shared";
 import { build } from "../apps/api/src/server.ts";
-import { renew } from "../apps/api/src/core.ts";
-import { nightly } from "../apps/api/src/accounting.ts";
+import { renew, Sql } from "../apps/api/src/core.ts";
+import { check, nightly } from "../apps/api/src/accounting.ts";
 if (process.env.ISOLATED_TEST !== "1") throw Error("Use npm.cmd test");
 const app = await build(),
   pw = "Test-local-5678";
@@ -110,8 +110,361 @@ async function slot(hours: number, cost = "100", capacity = 1) {
 const health = async () => {
   const r = await call(admin, "/admin/reconciliation-runs", {});
   expect(r.issues).toEqual([]);
+  expect(r.result).toBe("PASS");
   expect(Object.keys(r.summary)).toHaveLength(6);
 };
+
+async function newStudent() {
+  const u = await one(
+    "insert into users(email) values($1) returning id",
+    randomUUID() + "@example.test",
+  );
+  await q(
+    "insert into user_roles(user_id,role_id) select $1,id from roles where code='STUDENT'",
+    u.id,
+  );
+  const { id } = await one(
+    "insert into students(user_id,name) values($1,'member') returning id",
+    u.id,
+  );
+  const cookie = randomUUID(),
+    csrf = randomUUID();
+  await q(
+    "insert into auth_sessions(user_id,token_hash,csrf,expires_at) values($1,encode(sha256(convert_to($2,'UTF8')),'hex'),$3,now()+interval '1 hour')",
+    u.id,
+    cookie,
+    csrf,
+  );
+  return { id, headers: { cookie: "sid=" + cookie, "x-csrf-token": csrf } };
+}
+const cardById = (id: string) =>
+  one("select * from student_cards where id=$1", id);
+const totals = () =>
+  one(`select sum(available_value_minor) available, sum(reserved_value_minor) reserved,
+  (select count(*) from payments) payments, (select count(*) from journal_entries) journals,
+  (select coalesce(sum(credit_minor-debit_minor),0) from journal_lines where account='REVENUE') revenue
+  from student_cards`);
+const rollover = "/admin/cards/rollover",
+  transfer = "/admin/cards/transfer";
+
+it("rollover requires a settled source and preserves the last cent, history and target expiry", async () => {
+  const { headers } = await newStudent();
+  const from = await buy(
+    await plan("300", "10000", { valid_days: 10 }),
+    headers,
+  );
+  const to = await buy(await plan("300", "20000"), headers);
+  const target = await cardById(to);
+  const body = { from_card_id: from, to_card_id: to, reason: "續購" };
+  const booking = await call(headers, "/bookings", {
+    session_id: (await slot(5)).id,
+  });
+  expect(booking.value_charged_minor).toBe("3333");
+  expect((await call(admin, rollover, body, undefined, 409)).message).toBe(
+    "RESERVED_POINTS",
+  );
+  expect(
+    await one("select from card_transfers where from_card_id=$1", from),
+  ).toBeUndefined();
+  expect(
+    (await call(headers, "/bookings/" + booking.id + "/cancel", {})).status,
+  ).toBe("LATE_CANCEL");
+  const before = await totals(),
+    key = randomUUID();
+  const result = await call(admin, rollover, body, key);
+  expect(result).toEqual({
+    transfer_id: expect.any(String),
+    from_card_id: from,
+    to_card_id: to,
+    points: "200",
+    amount_minor: "6667",
+  });
+  expect(await call(admin, rollover, body, key)).toEqual(result);
+  await call(admin, rollover, body, undefined, 409);
+  expect(await totals()).toEqual(before);
+  expect(await cardById(from)).toMatchObject({
+    status: "ROLLED_OVER",
+    balance_points: "0",
+    available_value_minor: "0",
+    original_points: "300",
+    paid_amount_minor: "10000",
+  });
+  expect(await cardById(to)).toMatchObject({
+    status: "ACTIVE",
+    balance_points: "500",
+    available_value_minor: "26667",
+    expires_at: target.expires_at,
+    paid_amount_minor: "20000",
+  });
+  const next = await call(headers, "/bookings", {
+    session_id: (await slot(95)).id,
+  });
+  expect(next.allocations).toMatchObject([
+    { card_id: to, amount_minor: "5333" },
+  ]);
+  const history = await call(headers, "/me/cards/" + from + "/ledger");
+  expect(history.map((l: any) => l.event_type)).toEqual([
+    "PURCHASE_CREDIT",
+    "BOOKING_DEBIT",
+    "LATE_CANCEL_SETTLE",
+    "ROLLOVER_OUT",
+  ]);
+  expect(history.at(-1).transfer_group_id).toBe(result.transfer_id);
+  // Hash the original purchase with the pre-008 row layout.
+  expect(
+    (
+      await one(
+        `select entry_hash=encode(sha256(convert_to(
+    (to_jsonb(l)-'transfer_group_id'-'entry_hash')::text,'UTF8')),'hex') compatible
+    from card_ledger l where id=$1`,
+        history[0].id,
+      )
+    ).compatible,
+  ).toBe(true);
+  await health();
+}, 60000);
+
+it("transfer splits only available value, keeps the original refund path and funds recipient bookings", async () => {
+  const a = await newStudent(),
+    b = await newStudent();
+  const from = await buy(await plan(), a.headers);
+  const reserved = await call(a.headers, "/bookings", {
+    session_id: (await slot(100)).id,
+  });
+  const source = await cardById(from);
+  const body = {
+    from_card_id: from,
+    to_student_id: b.id,
+    points: "100",
+    reason: "學員轉讓",
+  };
+  await call(admin, transfer, { ...body, points: "201" }, undefined, 409);
+  const before = await totals(),
+    key = randomUUID();
+  const r = await call(admin, transfer, body, key);
+  expect(await call(admin, transfer, body, key)).toEqual(r);
+  expect(r).toMatchObject({
+    from_card_id: from,
+    to_student_id: b.id,
+    points: "100",
+    amount_minor: "3333",
+  });
+  expect(await totals()).toEqual(before);
+  expect(await cardById(from)).toMatchObject({
+    balance_points: "100",
+    available_value_minor: "3334",
+    reserved_points: "100",
+    reserved_value_minor: "3333",
+  });
+  expect(await cardById(r.to_card_id)).toMatchObject({
+    student_id: b.id,
+    status: "ACTIVE",
+    order_item_id: null,
+    batch_id: null,
+    origin_transfer_id: r.transfer_id,
+    balance_points: "100",
+    original_points: "100",
+    paid_amount_minor: "3333",
+    available_value_minor: "3333",
+    valid_from: source.valid_from,
+    expires_at: source.expires_at,
+    plan_snapshot: { ...source.plan_snapshot, transferred_from: from },
+  });
+  expect(
+    await q(
+      `select card_id,event_type,available_points_delta,available_value_delta_minor
+    from card_ledger where transfer_group_id=$1 order by event_type`,
+      r.transfer_id,
+    ),
+  ).toEqual([
+    {
+      card_id: r.to_card_id,
+      event_type: "TRANSFER_IN",
+      available_points_delta: "100",
+      available_value_delta_minor: "3333",
+    },
+    {
+      card_id: from,
+      event_type: "TRANSFER_OUT",
+      available_points_delta: "-100",
+      available_value_delta_minor: "-3333",
+    },
+  ]);
+  const booking = await call(b.headers, "/bookings", {
+    session_id: (await slot(105)).id,
+  });
+  expect(booking.allocations).toMatchObject([
+    { card_id: r.to_card_id, amount_minor: "3333" },
+  ]);
+  await call(a.headers, "/bookings/" + reserved.id + "/cancel", {});
+  expect(await cardById(from)).toMatchObject({
+    balance_points: "200",
+    available_value_minor: "6667",
+    reserved_points: "0",
+  });
+  await health();
+}, 60000);
+
+it("transfer audit is admin-only, append-only and reconciled even when system totals still balance", async () => {
+  const a = await newStudent(),
+    b = await newStudent();
+  const from = await buy(await plan(), a.headers);
+  const body = {
+    from_card_id: from,
+    to_student_id: b.id,
+    points: "200",
+    reason: "稽核",
+  };
+  const r = await call(admin, transfer, body);
+  await call(student, transfer + "s", undefined, undefined, 403);
+  expect(await call(admin, transfer + "s")).toContainEqual(
+    expect.objectContaining({
+      id: r.transfer_id,
+      transfer_group_id: r.transfer_id,
+      kind: "TRANSFER",
+      actor_id: (await call(admin, "/me")).user.id,
+      reason: body.reason,
+      from_student_id: a.id,
+      to_student_id: b.id,
+      from_card_id: from,
+      to_card_id: r.to_card_id,
+    }),
+  );
+  await expect(
+    q("update card_transfers set reason='x' where id=$1", r.transfer_id),
+  ).rejects.toThrow("append only");
+  await expect(
+    q("delete from card_transfers where id=$1", r.transfer_id),
+  ).rejects.toThrow("append only");
+  // Simulate corrupt metadata inside a rollback-only transaction in the isolated DB.
+  const client = await pool.connect();
+  try {
+    await client.query("begin");
+    await client.query("alter table card_transfers disable trigger immutable");
+    await client.query(
+      "update card_transfers set amount_minor=amount_minor+1 where id=$1",
+      [r.transfer_id],
+    );
+    const report = await check(new Sql(client));
+    expect(report.summary).toMatchObject({
+      CARD_BALANCE: 1,
+      ORDER_BANK: 1,
+      DEFERRED: 0,
+    });
+    expect(report.issues.map((i: { entity_id: string }) => i.entity_id)).toEqual([
+      r.transfer_id,
+      r.transfer_id,
+    ]);
+  } finally {
+    await client.query("rollback");
+    client.release();
+  }
+  await health();
+}, 60000);
+
+it("card moves require reauth, valid ownership, an active recipient and unexpired cards", async () => {
+  const a = await newStudent(),
+    b = await newStudent();
+  const planId = await plan();
+  const from = await buy(planId, a.headers),
+    other = await buy(planId, b.headers);
+  const to = await buy(planId, a.headers);
+  const roll = { from_card_id: from, to_card_id: to, reason: "續購" };
+  const move = {
+    from_card_id: from,
+    to_student_id: b.id,
+    points: "100",
+    reason: "轉讓",
+  };
+  const noPassword = {
+    cookie: admin.cookie,
+    "x-csrf-token": admin["x-csrf-token"],
+  };
+  for (const [path, body] of [
+    [rollover, roll],
+    [transfer, move],
+  ] as const) {
+    expect((await call(noPassword, path, body, undefined, 403)).error).toBe(
+      "REAUTH",
+    );
+    await call(student, path, body, undefined, 403);
+  }
+  await call(admin, rollover, { ...roll, to_card_id: from }, undefined, 409);
+  await call(admin, rollover, { ...roll, to_card_id: other }, undefined, 409);
+  await call(
+    admin,
+    transfer,
+    { ...move, to_student_id: a.id.toUpperCase() },
+    undefined,
+    409,
+  );
+  await call(admin, transfer, { ...move, points: "0" }, undefined, 400);
+  const pending = await call(admin, "/admin/students", {
+    name: "待認領",
+    email: randomUUID() + "@example.test",
+  });
+  await call(
+    admin,
+    transfer,
+    { ...move, to_student_id: pending.id },
+    undefined,
+    404,
+  );
+  await q(
+    "update student_cards set expires_at=now()-interval '1 second', valid_from=now()-interval '1 day' where id=$1",
+    to,
+  );
+  await call(admin, rollover, roll, undefined, 409);
+  await call(admin, transfer, { ...move, from_card_id: to }, undefined, 409);
+  expect(
+    await q(
+      "select id from card_transfers where from_card_id in ($1,$2)",
+      from,
+      to,
+    ),
+  ).toEqual([]);
+  expect((await cardById(from)).balance_points).toBe("300");
+  await health();
+}, 60000);
+
+it("concurrent transfers cannot spend the same last points twice", async () => {
+  const a = await newStudent(),
+    b = await newStudent();
+  const from = await buy(await plan(), a.headers);
+  const before = await totals();
+  const results = await Promise.all(
+    [1, 2].map(() =>
+      app.inject({
+        method: "POST",
+        url: "/api/v1" + transfer,
+        headers: { ...admin, "idempotency-key": randomUUID() },
+        payload: {
+          from_card_id: from,
+          to_student_id: b.id,
+          points: "300",
+          reason: "全部轉讓",
+        },
+      }),
+    ),
+  );
+  expect(results.map((r) => r.statusCode).sort()).toEqual([200, 409]);
+  expect(results.find((r) => r.statusCode === 409)?.json().error).toBe(
+    "INSUFFICIENT_POINTS",
+  );
+  expect(await cardById(from)).toMatchObject({
+    balance_points: "0",
+    available_value_minor: "0",
+  });
+  expect(
+    await q(
+      "select balance_points,available_value_minor from student_cards where student_id=$1",
+      b.id,
+    ),
+  ).toEqual([{ balance_points: "300", available_value_minor: "10000" }]);
+  expect(await totals()).toEqual(before);
+  await health();
+}, 60000);
+
 it("integer units, TWQR, remainders", () => {
   expect(formatUnits(units("0.5"))).toBe("0.50");
   expect([
@@ -163,24 +516,7 @@ it("20 concurrent students for one seat, FIFO promotion, stale epoch and CSRF pr
     a = await slot(36);
   const people: H[] = [];
   for (let i = 0; i < 20; i++) {
-    const u = await one(
-      "insert into users(email) values($1) returning id",
-      "u" + i + "@example.test",
-    );
-    await q(
-      "insert into user_roles(user_id,role_id) select $1,id from roles where code='STUDENT'",
-      u.id,
-    );
-    await q("insert into students(user_id,name) values($1,'member')", u.id);
-    const cookie = randomUUID(),
-      csrf = randomUUID();
-    await q(
-      "insert into auth_sessions(user_id,token_hash,csrf,expires_at) values($1,encode(sha256(convert_to($2,'UTF8')),'hex'),$3,now()+interval '1 hour')",
-      u.id,
-      cookie,
-      csrf,
-    );
-    const h = { cookie: "sid=" + cookie, "x-csrf-token": csrf };
+    const { headers: h } = await newStudent();
     people.push(h);
     // One set of signed admin credentials per batch is not assumed. Issue via normal cash path.
     await buy(plan_id, h);
@@ -642,24 +978,7 @@ it("coupons: fixed/percent whole-TWD math, discounted TWQR & bank settlement, co
   });
   const racers: H[] = [];
   for (let i = 0; i < 6; i++) {
-    const u = await one(
-      "insert into users(email) values($1) returning id",
-      "racer" + i + "@example.test",
-    );
-    await q(
-      "insert into user_roles(user_id,role_id) select $1,id from roles where code='STUDENT'",
-      u.id,
-    );
-    await q("insert into students(user_id,name) values($1,'racer')", u.id);
-    const cookie = randomUUID(),
-      csrf = randomUUID();
-    await q(
-      "insert into auth_sessions(user_id,token_hash,csrf,expires_at) values($1,encode(sha256(convert_to($2,'UTF8')),'hex'),$3,now()+interval '1 hour')",
-      u.id,
-      cookie,
-      csrf,
-    );
-    racers.push({ cookie: "sid=" + cookie, "x-csrf-token": csrf });
+    racers.push((await newStudent()).headers);
   }
   const raced = await Promise.all(
     racers.map((h) =>
@@ -757,7 +1076,10 @@ it("auto-cancel under min_attendees: HOURS_BEFORE & FIXED_TIME Taipei cutoff, fu
   expect(res.session_ids).toContain(underSess.id);
   expect(res.session_ids).not.toContain(metSess.id);
   expect(
-    (await one("select status,booked_count from class_sessions where id=$1", underSess.id)),
+    await one(
+      "select status,booked_count from class_sessions where id=$1",
+      underSess.id,
+    ),
   ).toEqual({ status: "CANCELLED", booked_count: 0 });
   expect(
     (await one("select status from bookings where id=$1", bUnder.id)).status,

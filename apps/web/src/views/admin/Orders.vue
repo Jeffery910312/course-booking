@@ -9,7 +9,7 @@ import DataTable from '../../components/DataTable.vue'
 import Empty from '../../components/Empty.vue'
 import Feedback from '../../components/Feedback.vue'
 import { useCommand } from '../../lib/commands'
-import { blankCsv, prepareCsv } from '../../lib/csv'
+import { bankPresets, blankCsv, prepareCsv } from '../../lib/csv'
 import { dateTime, money, shortId } from '../../lib/format'
 import { reason, select, textField } from '../../lib/forms'
 import { useAction } from '../../lib/state'
@@ -19,8 +19,17 @@ const orders = ref<Order[]>([])
 const matches = ref<Match[]>([])
 const selection = ref<string[]>([])
 const draft = ref(blankCsv())
+const presetId = ref('')
+const preset = computed(() => bankPresets.find(item => item.id === presetId.value))
 const demo = import.meta.env.VITE_DEMO_MODE === 'true'
-async function fillSample() { draft.value = { ...blankCsv(), csv: await previewCsv('bank') } }
+function applyPreset() {
+  if (preset.value) draft.value = { ...draft.value, mapping: { ...preset.value.mapping }, convertYuan: preset.value.convertYuan }
+}
+async function fillSample() {
+  draft.value = { ...blankCsv(), csv: await previewCsv('bank') }
+  presetId.value = 'standard'
+  applyPreset()
+}
 const fields = [
   { key: 'tx_date', name: '入帳日期' }, { key: 'amount_minor', name: '存入金額' },
   { key: 'last5', name: '末五碼', optional: true }, { key: 'reference', name: '銀行交易流水號' },
@@ -52,7 +61,7 @@ async function refresh() {
 onMounted(refresh)
 function importBank() {
   return run(async () => {
-    const result = await write<{ inserted: number; duplicates: number }>('/admin/bank/import', prepareCsv(draft.value, fields, true))
+    const result = await write<{ inserted: number; duplicates: number }>('/admin/bank/import', prepareCsv(draft.value, fields, true, preset.value))
     notice.value = '匯入 ' + result.inserted + ' 筆，略過重複 ' + result.duplicates + ' 筆。'
     tab.value = 'matches'
     await refresh()
@@ -103,6 +112,13 @@ function manual(match: Match) {
   <section v-else-if="tab === 'import'" class="panel stack">
     <div class="section-head"><h2>匯入網銀收入明細</h2><button v-if="demo" type="button" class="secondary small" :disabled="busy" @click="fillSample">填入示範 CSV</button></div>
     <p class="quiet">日期使用 YYYY-MM-DD，預設金額為整數分。末五碼可空，請保留前導零。交易流水號須為銀行的穩定識別碼。單份最多 5,000 筆及 4 MiB。</p>
+    <label>套用銀行預設範本
+      <select v-model="presetId" :disabled="busy" @change="applyPreset">
+        <option value="" disabled>選擇範本</option>
+        <option v-for="bank in bankPresets" :key="bank.id" :value="bank.id">{{ bank.name }}</option>
+      </select>
+    </label>
+    <p class="quiet">範本會填入欄位對應，可依實際網銀表頭微調。金額若以新台幣元匯出（如 8,000 或 8000），勾選自動轉分後會去除逗號，再用 <code>units()</code> 以純整數運算轉為 800000 分。CSV 中含逗號的金額須加雙引號，例如 <code>"8,000"</code>。</p>
     <form class="stack" @submit.prevent="importBank"><CsvInput v-model="draft" :fields="fields" :disabled="busy" bank /><div><button class="primary" :disabled="busy" type="submit">驗證身分並匯入</button></div></form>
   </section>
   <template v-else>

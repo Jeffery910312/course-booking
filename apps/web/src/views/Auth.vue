@@ -1,10 +1,11 @@
 <script setup lang="ts">
-import { ref } from 'vue'
+import { computed, onMounted, ref } from 'vue'
 import { RouterLink, useRoute, useRouter } from 'vue-router'
 import { ArrowRight } from 'lucide-vue-next'
-import { write } from '../api/client'
+import { get, write } from '../api/client'
+import type { LineConfig } from '../api/types'
 import Feedback from '../components/Feedback.vue'
-import { authIssue, defaultPath, login, useAction } from '../lib/state'
+import { authIssue, defaultPath, login, loginWithLine, useAction } from '../lib/state'
 
 const route = useRoute()
 const demoMode = import.meta.env.VITE_DEMO_MODE === 'true'
@@ -14,11 +15,49 @@ const password = ref('')
 const code = ref('')
 const confirmPassword = ref('')
 const mode = ref<'request' | 'verify'>('request')
+const lineConfig = ref<LineConfig>()
 const { busy, error, notice, run } = useAction()
+
+const lineParam = computed(() => {
+  const fromRoute = typeof route.query.line === 'string' ? route.query.line : ''
+  if (fromRoute) return fromRoute
+  return new URLSearchParams(window.location.search).get('line') ?? ''
+})
+const lineBanner = computed<{ tone: 'success' | 'warning' | 'error'; text: string } | null>(() => {
+  switch (lineParam.value) {
+    case 'login_ok': return { tone: 'success', text: '已完成 LINE 登入驗證。' }
+    case 'linked': return { tone: 'success', text: '已完成 LINE 帳號綁定。' }
+    case 'unlinked': return { tone: 'warning', text: '此 LINE 帳號尚未綁定本系統，請先以 Email 登入後於「我的帳戶」頁面綁定 LINE。' }
+    case 'error': return { tone: 'error', text: 'LINE 登入或綁定驗證未完成，請再試一次。' }
+    default: return null
+  }
+})
+const showLineLogin = computed(() => demoMode || Boolean(lineConfig.value?.login_enabled))
+
+onMounted(async () => {
+  if (route.path !== '/login') return
+  try {
+    lineConfig.value = await get<LineConfig>('/auth/line/config')
+  } catch {
+    lineConfig.value = undefined
+  }
+})
 
 function demo(role: string) {
   email.value = role + '@demo.test'
   password.value = 'Local-demo-2026!'
+}
+
+function startLineLogin() {
+  return run(async () => {
+    if (demoMode) {
+      await loginWithLine('demo-line-login')
+      await router.replace(defaultPath())
+      return
+    }
+    const { authorize_url } = await get<{ authorize_url: string }>('/auth/line/start?mode=login')
+    window.location.assign(authorize_url)
+  })
 }
 
 function submit() {
@@ -50,12 +89,16 @@ function submit() {
       <h1>歡迎回到日常教室</h1>
       <p class="quiet">登入以查看課程、預約與教室營運資訊。</p>
       <p v-if="route.query.claimed === '1'" class="message success">已完成帳號認領，請使用新密碼登入。</p>
+      <p v-if="lineBanner" class="message" :class="lineBanner.tone">{{ lineBanner.text }}</p>
       <p v-if="authIssue" class="message warning">{{ authIssue }}</p>
       <form class="stack" @submit.prevent="submit">
         <label>電子郵件<input v-model="email" type="email" autocomplete="username" required placeholder="name@example.com" /></label>
         <label>密碼<input v-model="password" type="password" maxlength="256" autocomplete="current-password" required /></label>
         <button class="primary" type="submit" :disabled="busy">登入 <ArrowRight :size="18" /></button>
       </form>
+      <button v-if="showLineLogin" type="button" class="line-btn" :disabled="busy" @click="startLineLogin">
+        使用 LINE 帳號登入
+      </button>
       <Feedback :busy="busy" :error="error" :notice="notice" />
       <div v-if="$route.path === '/login'" class="demo">
         <span class="quiet">開發示範帳號快填</span>

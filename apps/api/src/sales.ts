@@ -19,6 +19,7 @@ import {
   type Sql,
 } from "./core.ts";
 import { validity } from "./cards.ts";
+import { enqueueNotification } from "./line.ts";
 export const csv = z.strictObject({
   csv: z.string().min(1),
   mapping: z.record(z.string(), str).default({}),
@@ -57,7 +58,7 @@ async function settle(
 ) {
   const { s } = c;
   const o = await s.one(
-    "select o.*,i.plan_snapshot p,i.id item_id from orders o join order_items i on i.order_id=o.id where o.id=$1 for update of o",
+    "select o.*,st.user_id,i.plan_snapshot p,i.id item_id from orders o join students st on st.id=o.student_id join order_items i on i.order_id=o.id where o.id=$1 for update of o",
     order,
   );
   ensure(o.status !== "FULFILLED", "ALREADY_PAID");
@@ -120,6 +121,14 @@ async function settle(
     BigInt(o.total_minor),
   );
   await s.rows("update orders set status='FULFILLED' where id=$1", order);
+  await enqueueNotification(s, {
+    user_id: o.user_id,
+    event_type: "ORDER_FULFILLED",
+    dedupe_key: "order_fulfilled:" + o.id,
+    title: "購卡開卡完成通知",
+    body: `您的方案「${p.name}」已完成付款核帳並發放課卡。`,
+    meta: { order_id: o.id, card_id: card.id, payment_id: payment.id },
+  });
   return { order_id: order, card_id: card.id, payment_id: payment.id };
 }
 async function matches(s: Sql) {
