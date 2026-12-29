@@ -6,6 +6,7 @@ import Command from '../../components/Command.vue'
 import DataTable from '../../components/DataTable.vue'
 import Feedback from '../../components/Feedback.vue'
 import ResourceEditor from '../../components/ResourceEditor.vue'
+import Coupons from './Coupons.vue'
 import { useCommand } from '../../lib/commands'
 import { dateTimeField, decimal, integer, option, reason, select, textField, type Field, type FormState } from '../../lib/forms'
 import { useAction } from '../../lib/state'
@@ -66,8 +67,9 @@ function reverse(id = '') {
 }
 </script>
 <template>
-  <div class="tabs"><button :class="{ active: tab === 'plans' }" @click="tab = 'plans'">課卡方案</button><button :class="{ active: tab === 'cards' }" @click="tab = 'cards'; refresh()">學生課卡</button></div>
+  <div class="tabs"><button :class="{ active: tab === 'plans' }" @click="tab = 'plans'">課卡方案</button><button :class="{ active: tab === 'cards' }" @click="tab = 'cards'; refresh()">學生課卡</button><button :class="{ active: tab === 'coupons' }" @click="tab = 'coupons'">折價券</button></div>
   <ResourceEditor v-if="tab === 'plans'" title="課卡方案" path="/admin/card-plans" :fields="planFields" :columns="{ name: '方案', price_minor: '售價', grant_points: '點數', activation_mode: '啟用方式', valid_days: '效期天數', valid_months: '效期月數', active: '啟用' }" removable />
+  <Coupons v-else-if="tab === 'coupons'" />
   <section v-else class="panel stack">
     <div class="section-head"><h2>全站學生課卡</h2><div class="actions"><button class="secondary small" :disabled="busy" @click="refresh">重新整理</button><button class="secondary small" @click="reverse()">沖正調整</button><button class="primary small" @click="expire">到期結清</button></div></div>
     <label>搜尋學生或課卡<input v-model="search" type="search" placeholder="姓名、電子郵件、方案或課卡 UUID" /></label>

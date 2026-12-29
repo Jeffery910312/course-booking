@@ -11,6 +11,7 @@ import {
   type Ctx,
 } from "./core.ts";
 import { expire } from "./cards.ts";
+import { autoCancel } from "./bookings.ts";
 // All checks run under one PostgreSQL snapshot. Amounts never pass through JS Number.
 const rules = {
   CARD_BALANCE: `select c.id from student_cards c left join card_ledger l on l.card_id=c.id group by c.id
@@ -28,13 +29,16 @@ j as (select coalesce(sum(credit_minor-debit_minor) filter(where account='AVAILA
 select 'deferred' id,total.available::text cards_available,total.reserved::text cards_reserved,j.available::text book_available,j.reserved::text book_reserved from total,j where total.available<>j.available or total.reserved<>j.reserved
 union all select b.id::text,null,null,null,null from bookings b where b.status in ('ATTENDED','NO_SHOW','LATE_CANCEL') and b.value_charged_minor<>coalesce((select sum(credit_minor) from journal_lines l join journal_entries e on e.id=l.entry_id where e.source_id=b.id and l.account='REVENUE'),0)
 union all select e.id::text,null,null,null,null from journal_entries e left join journal_lines l on e.id=l.entry_id group by e.id having sum(debit_minor) is distinct from sum(credit_minor) or count(l.id)<2`,
-  ORDER_BANK: `select o.id from orders o left join order_items i on i.order_id=o.id left join payments p on p.order_id=o.id left join student_cards c on c.order_item_id=i.id left join bank_statement_entries b on b.matched_payment_id=p.id
-where i.id is null or (o.status='FULFILLED')<>(p.id is not null) or (p.id is null)<>(c.id is null)
+  ORDER_BANK: `select o.id from orders o left join order_items i on i.order_id=o.id left join payments p on p.order_id=o.id left join student_cards c on c.order_item_id=i.id left join bank_statement_entries b on b.matched_payment_id=p.id left join coupon_redemptions cr on cr.order_id=o.id
+where i.id is null or o.total_minor<>o.subtotal_minor-o.discount_minor
+or (o.coupon_id is not null)<>(cr.id is not null) or (cr.id is not null and (cr.coupon_id<>o.coupon_id or cr.student_id<>o.student_id or cr.discount_minor<>o.discount_minor))
+or (o.status='FULFILLED')<>(p.id is not null) or (p.id is null)<>(c.id is null)
 or p.amount_minor<>o.total_minor or c.student_id<>o.student_id or c.paid_amount_minor<>p.amount_minor
 or (p.method='BANK')<>(b.id is not null) or b.amount_minor<>p.amount_minor or b.bank_account_id<>o.bank_account_id
 or (c.id is not null and not exists(select from card_ledger where card_id=c.id and event_type='PURCHASE_CREDIT' and available_value_delta_minor=p.amount_minor))
 or (p.id is not null and not exists(select from journal_entries e join journal_lines l on l.entry_id=e.id where e.kind='SALE' and e.source_id=p.id and l.account=p.method and l.debit_minor=p.amount_minor))
-or (select coalesce(sum(amount_minor),0) from refunds where payment_id=p.id)>p.amount_minor`,
+or (select coalesce(sum(amount_minor),0) from refunds where payment_id=p.id)>p.amount_minor
+union select cp.id from coupons cp where cp.redeemed_count<>(select count(*) from coupon_redemptions cr where cr.coupon_id=cp.id)`,
   PAYROLL: `select a.id from class_sessions a left join session_pay_snapshots p on p.session_id=a.id
 where (a.status='COMPLETED')<>(p.id is not null) or a.actual_teacher_id<>p.teacher_id
 union select p.id from session_pay_snapshots p join class_sessions a on a.id=p.session_id join payroll_runs r on (a.starts_at at time zone 'Asia/Taipei')::date>=r.period_start and (a.starts_at at time zone 'Asia/Taipei')::date<r.period_end
@@ -140,7 +144,8 @@ export async function nightly() {
       const actor = await s.one(
         "select id from users where email='system@internal.invalid'",
       );
-      const n = await expire({ s, u: actor } as Ctx);
+      const ctx = { s, u: actor } as Ctx;
+      const n = await expire(ctx);
       if (n.expired)
         await s.insert("audit_logs", {
           actor_id: actor.id,
@@ -150,6 +155,13 @@ export async function nightly() {
           detail: n,
           epoch: epoch(),
         });
+      await autoCancel(ctx);
+    },
+    true,
+    false,
+  );
+  await tx(
+    async (s) => {
       if (
         await s.maybe(
           "insert into job_runs(job_key) values('check-'||(now() at time zone 'Asia/Taipei'-interval '2 hours')::date) on conflict do nothing returning id",

@@ -3,33 +3,48 @@ import { computed, onMounted, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { CalendarDays, ClipboardCheck, Wallet } from 'lucide-vue-next'
 import { get, write } from '../api/client'
-import type { Attendance, Estimate, Session, Statement as PayStatement } from '../api/types'
+import type { Attendance, Estimate, Room, Session, Statement as PayStatement } from '../api/types'
 import Account from '../components/Account.vue'
 import Badge from '../components/Badge.vue'
+import CalendarBoard from '../components/CalendarBoard.vue'
 import Empty from '../components/Empty.vue'
 import Feedback from '../components/Feedback.vue'
 import Modal from '../components/Modal.vue'
 import Statement from '../components/Statement.vue'
 import { dateTime, money, points, shortId, sum, today } from '../lib/format'
+import { matchesRoom, roomName, roomOptions } from '../lib/calendar'
+import { autoCancelNotice } from '../lib/autoCancel'
 import { useAction, user } from '../lib/state'
 
 const route = useRoute()
+type TeacherSession = Omit<Session, 'points_cost'> & { points_cost?: string }
 const router = useRouter()
 const page = computed(() => String(route.params.page || 'schedule'))
 const titles: Record<string, string> = { schedule: '我的課表', attendance: '點名與完課', stats: '授課統計', pay: '我的薪資' }
-const schedule = ref<Session[]>([])
+const schedule = ref<TeacherSession[]>([])
+const rooms = ref<Room[]>([])
+const roomFilter = ref('')
+const courseMap = ref(new Map<string, { id: string; name: string; type: string }>())
+const roomChoices = computed(() => roomOptions(schedule.value, rooms.value))
+const scheduleDetail = ref<TeacherSession>()
 const estimate = ref<Estimate[]>([])
 const actualAttendance = ref<Record<string, number>>({})
 const statements = ref<PayStatement[]>([])
 const users = ref<Attendance[]>([])
 const choices = ref<Record<string, Attendance['status']>>({})
-const selected = ref<Session>()
+const selected = ref<TeacherSession>()
 const statement = ref<PayStatement>()
 const completeConfirm = ref(false)
 const load = useAction()
 const roster = useAction()
 const { busy, error, notice, run } = useAction()
-const isActual = (item: Session) => (item.actual_teacher_id ?? item.scheduled_teacher_id) === user.value?.teacher_id
+const isActual = (item: TeacherSession) => (item.actual_teacher_id ?? item.scheduled_teacher_id) === user.value?.teacher_id
+const scheduleLabel = (item: TeacherSession) => !isActual(item) ? '已改派' : item.scheduled_teacher_id === user.value?.teacher_id ? '本人原排班' : '代課'
+const visibleSchedule = computed(() => schedule.value.filter(item => matchesRoom(item, roomFilter.value)))
+function goToAttendance(item: TeacherSession) {
+  scheduleDetail.value = undefined
+  void router.push({ path: '/teacher/attendance', query: { session: item.id } })
+}
 const attendanceSessions = computed(() => schedule.value.filter(item => isActual(item) && item.status !== 'CANCELLED'))
 const pending = computed(() => users.value.filter(item => item.status === 'CONFIRMED'))
 const records = computed(() => pending.value.flatMap(item => {
@@ -57,8 +72,21 @@ async function loadActualAttendance() {
 }
 
 async function loadSchedule() {
-  schedule.value = (await get<Session[]>('/teachers/me/schedule'))
-    .sort((a, b) => Date.parse(a.starts_at) - Date.parse(b.starts_at))
+  const [mine, directory, courses, published] = await Promise.all([
+    get<(TeacherSession & { points_cost_override?: string })[]>('/teachers/me/schedule'),
+    get<Room[]>('/rooms').catch(() => []),
+    get<{ id: string; name: string; type: string }[]>('/courses').catch(() => []),
+    get<Session[]>('/sessions').catch(() => []),
+  ])
+  rooms.value = directory
+  courseMap.value = new Map(courses.map(course => [course.id, course]))
+  const publicSessions = new Map(published.map(item => [item.id, item]))
+  schedule.value = mine.map(item => {
+    const current = publicSessions.get(item.id)
+    return { ...item, name: item.name || current?.name || courseMap.value.get(item.course_id)?.name || '場次 #' + shortId(item.id),
+      points_cost: item.points_cost ?? current?.points_cost ?? item.points_cost_override,
+      room_name: roomName({ ...item, room_name: item.room_name || current?.room_name }, directory) }
+  }).sort((a, b) => Date.parse(a.starts_at) - Date.parse(b.starts_at))
 }
 async function refresh() {
   await load.run(async () => {
@@ -77,7 +105,7 @@ async function refresh() {
   })
 }
 onMounted(refresh)
-function openRoster(session: Session) {
+function openRoster(session: TeacherSession) {
   selected.value = session
   users.value = []
   choices.value = {}
@@ -117,16 +145,30 @@ function showStatement(id: string) {
     <Feedback v-if="!completeConfirm" :busy="busy" :error="error" :notice="notice" />
 
     <template v-if="page === 'schedule'">
-      <section class="panel stack">
-        <Empty v-if="!schedule.length && !load.busy.value" text="目前沒有排課或實際授課場次" />
-        <article v-for="item in schedule" :key="item.id" class="session-row">
+      <CalendarBoard :items="visibleSchedule" :label-for="scheduleLabel" :color-for="item => courseMap.get(item.course_id)?.type" @select="scheduleDetail = $event">
+        <template #filters>
+          <label class="calendar-filter"><span>篩選教室</span><select v-model="roomFilter"><option value="">所有教室</option><option v-for="room in roomChoices" :key="room.id" :value="room.id">{{ room.name }}</option></select></label>
+        </template>
+        <template #list>
+        <Empty v-if="!visibleSchedule.length && !load.busy.value" text="目前沒有排課或實際授課場次" />
+        <article v-for="item in visibleSchedule" :key="item.id" class="session-row">
           <CalendarDays :size="23" />
           <div><h3>{{ item.name || '場次 #' + shortId(item.id) }}</h3><p>{{ dateTime(item.starts_at) }} 至 {{ dateTime(item.ends_at) }}</p>
-            <small>{{ item.scheduled_teacher_id === user?.teacher_id ? '本人原排班' : '代課' }}{{ isActual(item) ? ' · 本人授課' : ' · 已改派' }}</small>
+            <small>{{ scheduleLabel(item) }} · {{ item.room_name }}</small>
+            <p v-if="autoCancelNotice(item)" class="message warning">{{ autoCancelNotice(item) }}</p>
           </div>
-          <div class="row-end"><Badge :value="item.status" /><button v-if="isActual(item) && item.status !== 'CANCELLED'" class="secondary small" @click="router.push({ path: '/teacher/attendance', query: { session: item.id } })">查看名單</button></div>
+          <div class="row-end"><Badge :value="item.status" /><button class="secondary small" @click="scheduleDetail = item">場次詳情</button></div>
         </article>
-      </section>
+        </template>
+      </CalendarBoard>
+      <Modal v-if="scheduleDetail" title="場次摘要" @close="scheduleDetail = undefined">
+        <div class="section-head"><h3>{{ scheduleDetail.name }}</h3><Badge :value="scheduleDetail.status" /></div>
+        <p>{{ dateTime(scheduleDetail.starts_at) }} – {{ dateTime(scheduleDetail.ends_at) }}</p>
+        <p>{{ scheduleLabel(scheduleDetail) }} · {{ scheduleDetail.room_name }}</p>
+        <p v-if="autoCancelNotice(scheduleDetail)" class="message warning">{{ autoCancelNotice(scheduleDetail) }}</p>
+        <p v-if="scheduleDetail.points_cost != null">{{ points(scheduleDetail.points_cost) }}</p>
+        <div v-if="isActual(scheduleDetail) && scheduleDetail.status !== 'CANCELLED'" class="actions end"><button type="button" class="primary" @click="goToAttendance(scheduleDetail)">點名與完課</button></div>
+      </Modal>
     </template>
 
     <template v-else-if="page === 'attendance'">

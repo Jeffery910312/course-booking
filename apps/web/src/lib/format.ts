@@ -35,7 +35,7 @@ export const shortId = (value: string) => value.slice(0, 8)
 export const labels: Record<string, string> = {
   ACTIVE: '有效', INACTIVE: '停用', PENDING_CLAIM: '待認領', ARCHIVED: '已封存', EXPIRED: '已到期',
   UNACTIVATED: '待啟用', DEPLETED: '已用完', VOID: '作廢', VOIDED: '作廢', PENDING: '待處理',
-  OPEN: '開放', SCHEDULED: '已排課', CLOSED: '已關帳', COMPLETED: '已完課', CANCELLED: '已取消',
+  OPEN: '開放', PUBLISHED: '開放', SCHEDULED: '已排課', CLOSED: '已關帳', COMPLETED: '已完課', CANCELLED: '已取消',
   LATE_CANCEL: '逾期取消', CONFIRMED: '已確認', ATTENDED: '出席', NO_SHOW: '未到',
   WAITING: '候補中', PROMOTED: '已遞補', SKIPPED: '已跳過',
   PENDING_PAYMENT: '待付款', PENDING_REVIEW: '待核帳', FULFILLED: '已開卡',

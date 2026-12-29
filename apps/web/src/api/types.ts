@@ -1,4 +1,4 @@
-import type { AllocationDTO, BankMatch, OrderDTO, PreviewDTO } from '@booking/shared'
+import type { AllocationDTO, BankMatch, CouponSnapshot, OrderDTO, PreviewDTO } from '@booking/shared'
 
 export interface Card {
   id: string
@@ -28,13 +28,22 @@ export interface LedgerEntry {
   entry_hash: string
   created_at?: string
 }
-export interface Session {
+export interface AutoCancelSettings {
+  min_attendees?: number
+  auto_cancel_mode?: 'NONE' | 'HOURS_BEFORE' | 'FIXED_TIME'
+  auto_cancel_hours?: number | null
+  auto_cancel_days_before?: number | null
+  auto_cancel_minute?: number | null
+  auto_cancel_at?: string | null
+}
+export interface Session extends AutoCancelSettings {
   id: string
   name: string
   course_id: string
   scheduled_teacher_id: string
   actual_teacher_id: string
   room_id: string | null
+  room_name?: string | null
   starts_at: string
   ends_at: string
   capacity: number
@@ -70,6 +79,16 @@ export interface Order extends Partial<Pick<OrderDTO, 'twqr'>>, Omit<OrderDTO, '
   last5: string | null
   transfer_at: string | null
   created_at: string
+}
+export interface Coupon extends CouponSnapshot {
+  min_order_minor: string
+  card_plan_id: string | null
+  max_redemptions: number | null
+  redeemed_count: number
+  per_student_limit: number
+  starts_at: string | null
+  ends_at: string | null
+  active: boolean
 }
 export interface CardPlan {
   id: string
@@ -124,3 +143,4 @@ export interface HealthRun {
   created_at?: string
 }
 export type Row = Record<string, unknown> & { id: string }
+export interface Room { id: string; name: string; capacity: number; active?: boolean; status?: string }

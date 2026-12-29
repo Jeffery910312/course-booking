@@ -97,31 +97,37 @@ export async function tx<T>(
   repeat = false,
   exclusive = false,
 ) {
-  const c = await pool.connect(),
-    s = new Sql(c);
-  try {
-    await c.query(repeat ? "begin isolation level repeatable read" : "begin");
-    if (write) {
-      await s.rows(
-        exclusive
-          ? "select pg_advisory_xact_lock(40101)"
-          : "select pg_advisory_xact_lock_shared(40101)",
-      );
-      const l = await s.maybe(
-        "select 1 from write_leases where scope='business' and holder_node_id=$1 and epoch=$2 and state='ACTIVE' and lease_until>clock_timestamp() for share",
-        node(),
-        epoch(),
-      );
-      if (!l) fail("FENCED", 503);
+  for (let attempt = 0; ; attempt++) {
+    const c = await pool.connect(),
+      s = new Sql(c);
+    try {
+      await c.query(repeat ? "begin isolation level repeatable read" : "begin");
+      if (write) {
+        await s.rows(
+          exclusive
+            ? "select pg_advisory_xact_lock(40101)"
+            : "select pg_advisory_xact_lock_shared(40101)",
+        );
+        const l = await s.maybe(
+          "select 1 from write_leases where scope='business' and holder_node_id=$1 and epoch=$2 and state='ACTIVE' and lease_until>clock_timestamp() for share",
+          node(),
+          epoch(),
+        );
+        if (!l) fail("FENCED", 503);
+      }
+      const out = await fn(s);
+      await c.query("commit");
+      return out;
+    } catch (e: any) {
+      await c.query("rollback").catch(() => {});
+      if (repeat && e?.code === "40001" && attempt < 3) {
+        await new Promise((ok) => setTimeout(ok, 25 * (attempt + 1)));
+        continue;
+      }
+      throw e;
+    } finally {
+      c.release();
     }
-    const out = await fn(s);
-    await c.query("commit");
-    return out;
-  } catch (e) {
-    await c.query("rollback");
-    throw e;
-  } finally {
-    c.release();
   }
 }
 export async function renew() {

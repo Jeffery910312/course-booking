@@ -13,7 +13,15 @@ import {
   type Sql,
 } from "./core.ts";
 const count = z.int().min(1).max(10000);
+const cancellation={
+ min_attendees:z.int().min(0).max(10000).optional(),
+ auto_cancel_mode:z.enum(["NONE","HOURS_BEFORE","FIXED_TIME"]).optional(),
+ auto_cancel_hours:z.int().min(1).max(2147483647).nullable().optional(),
+ auto_cancel_days_before:z.int().min(0).max(30).nullable().optional(),
+ auto_cancel_minute:z.int().min(0).max(1439).nullable().optional(),
+};
 const session = z.strictObject({
+  ...cancellation,
   course_id: id,
   scheduled_teacher_id: id,
   room_id: id.nullable().optional(),
@@ -49,6 +57,7 @@ export function catalog(route: Route) {
       "courses",
       "courses",
       z.strictObject({
+        ...cancellation,
         name: str,
         category: str,
         type: z.enum(["GROUP", "WORKSHOP", "ONE_ON_ONE"]),
@@ -62,7 +71,7 @@ export function catalog(route: Route) {
       "rooms",
       "rooms",
       z.strictObject({ name: str, capacity: count, branch_id: id.optional() }),
-      false,
+      true,
     ],
     [
       "card-plans",
@@ -120,7 +129,7 @@ export function catalog(route: Route) {
       access = path === "card-plans" ? "FINANCE" : "ADMIN";
     const sessions = path === "sessions";
     const select = sessions
-      ? "select a.*,coalesce(a.points_cost_override,p.points_cost,c.points_cost) points_cost,c.name from class_sessions a join courses c on c.id=a.course_id left join course_price_rules p on p.course_id=a.course_id and p.teacher_id=a.scheduled_teacher_id"
+      ? "select a.*,coalesce(a.points_cost_override,p.points_cost,c.points_cost) points_cost,c.name,r.name room_name from class_sessions a join courses c on c.id=a.course_id left join rooms r on r.id=a.room_id left join course_price_rules p on p.course_id=a.course_id and p.teacher_id=a.scheduled_teacher_id"
       : "select a.* from " + table + " a";
     route("GET", base, "ADMIN", empty, async ({ s }) =>
       s.rows(select + " order by a.created_at"),
@@ -157,6 +166,8 @@ export function catalog(route: Route) {
               ref,
             );
             c.before = old;
+            if(path==="courses") for(const key of Object.keys(cancellation))
+              if(b[key]===undefined)b[key]=old[key];
             if (sessions)
               ensure(
                 old.status === "PUBLISHED" &&
@@ -172,6 +183,9 @@ export function catalog(route: Route) {
               "select * from courses where id=$1 and active",
               b.course_id,
             );
+            // Materialize defaults on save. PostgreSQL derives the Taipei deadline.
+            for(const key of Object.keys(cancellation))
+              if(b[key]===undefined)b[key]=co[key];
             ensure(co.type !== "ONE_ON_ONE" || b.capacity === 1);
             ensure(Date.parse(b.starts_at) > Date.now(), "PAST_SESSION");
             if (b.room_id)
@@ -302,7 +316,7 @@ export function catalog(route: Route) {
   }
   route("GET", "/teachers/me/schedule", "TEACHER", empty, async ({ s, u }) =>
     s.rows(
-      "select * from class_sessions where actual_teacher_id=$1 or scheduled_teacher_id=$1 order by starts_at",
+      "select a.*,c.name,r.name room_name from class_sessions a join courses c on c.id=a.course_id left join rooms r on r.id=a.room_id where a.actual_teacher_id=$1 or a.scheduled_teacher_id=$1 order by a.starts_at",
       u.teacher_id,
     ),
   );

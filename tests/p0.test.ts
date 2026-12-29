@@ -1,7 +1,13 @@
 import { beforeAll, afterAll, it, expect } from "vitest";
 import { randomUUID } from "node:crypto";
 import { pool } from "@booking/db";
-import { allocate, units, formatUnits, twqr } from "@booking/shared";
+import {
+  allocate,
+  units,
+  formatUnits,
+  twqr,
+  calculateCouponDiscount,
+} from "@booking/shared";
 import { build } from "../apps/api/src/server.ts";
 import { renew } from "../apps/api/src/core.ts";
 import { nightly } from "../apps/api/src/accounting.ts";
@@ -531,3 +537,246 @@ it("manual point adjustment reversed, not deleted, non-owner blocked", async () 
   ).toBe("10000");
   await health();
 }, 30000);
+
+it("coupons: fixed/percent whole-TWD math, discounted TWQR & bank settlement, concurrent limit race, guards", async () => {
+  expect(
+    calculateCouponDiscount(800000n, {
+      discount_type: "PERCENT_OFF",
+      discount_minor: "0",
+      discount_bps: 1500,
+      max_discount_minor: "100000",
+    }),
+  ).toEqual({ discountMinor: 100000n, totalMinor: 700000n });
+  expect(
+    calculateCouponDiscount(10000n, {
+      discount_type: "PERCENT_OFF",
+      discount_minor: "0",
+      discount_bps: 155,
+      max_discount_minor: null,
+    }),
+  ).toEqual({ discountMinor: 100n, totalMinor: 9900n });
+
+  const planId = await plan("2000", "800000");
+  const otherPlanId = await plan("500", "200000");
+  const pct = await call(admin, "/admin/coupons", {
+    code: "welcome15",
+    name: "新客 85 折封頂一千",
+    discount_type: "PERCENT_OFF",
+    discount_bps: 1500,
+    max_discount_minor: "100000",
+    min_order_minor: "500000",
+    card_plan_id: planId,
+    max_redemptions: 5,
+    per_student_limit: 1,
+    starts_at: iso(-2),
+    ends_at: iso(24),
+  });
+  expect(pct.code).toBe("WELCOME15");
+  await expect(
+    q("update coupons set discount_bps=5000 where id=$1", pct.id),
+  ).rejects.toThrow("append only");
+  await call(
+    student,
+    "/orders/preview",
+    { plan_id: otherPlanId, coupon_code: "WELCOME15" },
+    undefined,
+    409,
+  );
+  const pv = await call(student, "/orders/preview", {
+    plan_id: planId,
+    coupon_code: "welcome15",
+  });
+  expect(pv).toMatchObject({
+    subtotal_minor: "800000",
+    discount_minor: "100000",
+    total_minor: "700000",
+  });
+
+  const o = await call(student, "/orders", {
+    plan_id: planId,
+    coupon_code: "WELCOME15",
+  });
+  expect(o.total_minor).toBe("700000");
+  expect(o.discount_minor).toBe("100000");
+  expect(o.twqr).toContain("D1=700000");
+  // Second order by same student hits per_student_limit=1
+  await call(
+    student,
+    "/orders",
+    { plan_id: planId, coupon_code: "WELCOME15" },
+    undefined,
+    409,
+  );
+  // Settle via bank CSV at discounted net amount 700000
+  await call(student, "/orders/" + o.id + "/payment-proof", {
+    last5: "77777",
+    transfer_at: iso(0),
+  });
+  const d = new Date(Date.now() + 28800000).toISOString().slice(0, 10);
+  const imp = await call(admin, "/admin/bank/import", {
+    csv: "tx_date,amount_minor,last5,reference\n" + d + ",700000,77777,cp-tx-1",
+  });
+  const entry = imp.matches.find((m: any) => m.reference === "cp-tx-1");
+  expect(entry.classification).toBe("GREEN_EXACT");
+  const [settled] = await call(admin, "/admin/bank/settle-green", {
+    entry_ids: [entry.id],
+  });
+  expect(
+    await one(
+      "select paid_amount_minor,available_value_minor from student_cards where id=$1",
+      settled.card_id,
+    ),
+  ).toEqual({
+    paid_amount_minor: "700000",
+    available_value_minor: "700000",
+  });
+
+  // Concurrent race on max_redemptions=1 across 6 students
+  const scarce = await call(admin, "/admin/coupons", {
+    code: "ONLYONE",
+    name: "限量折 500",
+    discount_type: "FIXED_AMOUNT",
+    discount_minor: "50000",
+    max_redemptions: 1,
+    per_student_limit: 1,
+  });
+  const racers: H[] = [];
+  for (let i = 0; i < 6; i++) {
+    const u = await one(
+      "insert into users(email) values($1) returning id",
+      "racer" + i + "@example.test",
+    );
+    await q(
+      "insert into user_roles(user_id,role_id) select $1,id from roles where code='STUDENT'",
+      u.id,
+    );
+    await q("insert into students(user_id,name) values($1,'racer')", u.id);
+    const cookie = randomUUID(),
+      csrf = randomUUID();
+    await q(
+      "insert into auth_sessions(user_id,token_hash,csrf,expires_at) values($1,encode(sha256(convert_to($2,'UTF8')),'hex'),$3,now()+interval '1 hour')",
+      u.id,
+      cookie,
+      csrf,
+    );
+    racers.push({ cookie: "sid=" + cookie, "x-csrf-token": csrf });
+  }
+  const raced = await Promise.all(
+    racers.map((h) =>
+      app.inject({
+        method: "POST",
+        url: "/api/v1/orders",
+        headers: { ...h, "idempotency-key": randomUUID() },
+        payload: { plan_id: planId, coupon_code: "ONLYONE" },
+      }),
+    ),
+  );
+  expect(raced.filter((x) => x.statusCode === 200)).toHaveLength(1);
+  expect(raced.filter((x) => x.statusCode === 409)).toHaveLength(5);
+  expect(
+    (await one("select redeemed_count from coupons where id=$1", scarce.id))
+      .redeemed_count,
+  ).toBe(1);
+  // Deactivating coupon prevents further use
+  await call(admin, "/admin/coupons/" + pct.id, {}, undefined, 200, "DELETE");
+  await call(
+    racers[0],
+    "/orders/preview",
+    { plan_id: planId, coupon_code: "WELCOME15" },
+    undefined,
+    409,
+  );
+  await health();
+}, 60000);
+
+it("auto-cancel under min_attendees: HOURS_BEFORE & FIXED_TIME Taipei cutoff, full refund, met threshold preserved", async () => {
+  const fixedCourse = await call(admin, "/admin/courses", {
+    name: "自動開班檢核課",
+    category: "團體",
+    type: "GROUP",
+    duration_minutes: 60,
+    capacity: 10,
+    points_cost: "100",
+    min_attendees: 3,
+    auto_cancel_mode: "FIXED_TIME",
+    auto_cancel_days_before: 1,
+    auto_cancel_minute: 1260, // Taipei 21:00 day before
+  });
+  // Session at 2027-06-15 10:00+08:00 -> auto_cancel_at must be 2027-06-14 21:00+08:00 (13:00Z)
+  const fixedSess = await call(admin, "/admin/sessions", {
+    course_id: fixedCourse.id,
+    scheduled_teacher_id: tid,
+    starts_at: "2027-06-15T10:00:00+08:00",
+    ends_at: "2027-06-15T11:00:00+08:00",
+    capacity: 10,
+  });
+  expect(new Date(fixedSess.auto_cancel_at).toISOString()).toBe(
+    "2027-06-14T13:00:00.000Z",
+  );
+
+  // Under-enrolled HOURS_BEFORE session (min 2, 1 booked) -> should auto-cancel and refund
+  const underSess = await call(admin, "/admin/sessions", {
+    course_id: fixedCourse.id,
+    scheduled_teacher_id: tid,
+    starts_at: iso(80),
+    ends_at: iso(81),
+    capacity: 5,
+    points_cost_override: "100",
+    min_attendees: 2,
+    auto_cancel_mode: "HOURS_BEFORE",
+    auto_cancel_hours: 6,
+  });
+  // Met-threshold HOURS_BEFORE session (min 1, 1 booked) -> must NOT cancel
+  const metSess = await call(admin, "/admin/sessions", {
+    course_id: fixedCourse.id,
+    scheduled_teacher_id: tid,
+    starts_at: iso(84),
+    ends_at: iso(85),
+    capacity: 5,
+    points_cost_override: "100",
+    min_attendees: 1,
+    auto_cancel_mode: "HOURS_BEFORE",
+    auto_cancel_hours: 6,
+  });
+  await buy(await plan("200", "20000"));
+  const beforeAvail = (
+    await one(
+      "select coalesce(sum(available_value_minor),0) v from student_cards where student_id=$1",
+      sid,
+    )
+  ).v;
+  const bUnder = await call(student, "/bookings", { session_id: underSess.id });
+  const bMet = await call(student, "/bookings", { session_id: metSess.id });
+  // Simulate auto_cancel_at has passed by shifting auto_cancel_hours high enough so cutoff <= now()
+  await q(
+    "update class_sessions set auto_cancel_hours=100 where id in ($1,$2)",
+    underSess.id,
+    metSess.id,
+  );
+  const res = await call(admin, "/admin/sessions/auto-cancel", {});
+  expect(res.session_ids).toContain(underSess.id);
+  expect(res.session_ids).not.toContain(metSess.id);
+  expect(
+    (await one("select status,booked_count from class_sessions where id=$1", underSess.id)),
+  ).toEqual({ status: "CANCELLED", booked_count: 0 });
+  expect(
+    (await one("select status from bookings where id=$1", bUnder.id)).status,
+  ).toBe("CANCELLED");
+  expect(
+    (await one("select status from class_sessions where id=$1", metSess.id))
+      .status,
+  ).toBe("PUBLISHED");
+  expect(
+    (await one("select status from bookings where id=$1", bMet.id)).status,
+  ).toBe("CONFIRMED");
+  const afterAvail = (
+    await one(
+      "select coalesce(sum(available_value_minor),0) v from student_cards where student_id=$1",
+      sid,
+    )
+  ).v;
+  expect(BigInt(afterAvail)).toBe(
+    BigInt(beforeAvail) - BigInt(bMet.value_charged_minor),
+  );
+  await health();
+}, 60000);

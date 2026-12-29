@@ -21,6 +21,14 @@ const messages: Record<string, string> = {
   NETWORK: '連線中斷或逾時。若剛送出操作，請使用相同資料重試。',
   CANCELLED: '已取消密碼驗證。',
 }
+const details: Record<string, string> = {
+  COUPON_INACTIVE: '優惠碼不存在或已停用。',
+  COUPON_TIME: '優惠碼目前不在有效期間。',
+  COUPON_PLAN: '此優惠碼不適用於所選課卡。',
+  COUPON_MINIMUM: '尚未達到優惠碼最低消費。',
+  COUPON_EXHAUSTED: '優惠碼已達總限量。',
+  COUPON_STUDENT_LIMIT: '已達此優惠碼的每人使用上限。',
+}
 
 export class RequestError extends Error {
   readonly code: string
@@ -28,7 +36,7 @@ export class RequestError extends Error {
 
   constructor(code: string, status: number, detail?: string) {
     super((messages[code] ?? '無法完成請求。') +
-      (detail && detail !== code && ['INVALID', 'CONFLICT', 'NOT_FOUND', 'PERIOD_CLOSED'].includes(code) ? ' ' + detail : ''))
+      (detail && detail !== code && ['INVALID', 'CONFLICT', 'NOT_FOUND', 'PERIOD_CLOSED'].includes(code) ? ' ' + (details[detail] ?? detail) : ''))
     this.code = code
     this.status = status
   }

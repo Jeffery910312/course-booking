@@ -1,6 +1,6 @@
 import { shallowRef } from 'vue'
 import { write } from '../api/client'
-import type { Field } from './forms'
+import type { Field, FormState } from './forms'
 
 interface CommandOptions {
   title: string
@@ -9,6 +9,7 @@ interface CommandOptions {
   destructive?: boolean
   fields?: Field[]
   initial?: Record<string, unknown>
+  editField?: (key: string, values: FormState) => void
 }
 export function useCommand() {
   const command = shallowRef<(CommandOptions & { submit: (body: Record<string, unknown>) => Promise<void> })>()

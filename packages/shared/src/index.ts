@@ -72,8 +72,45 @@ export interface PreviewDTO {
   allocations: AllocationDTO[];
   free_cancel_until: string;
 }
+export interface CouponTerms {
+  discount_type:"FIXED_AMOUNT"|"PERCENT_OFF";
+  discount_minor:bigint|string;
+  discount_bps:number;
+  max_discount_minor?:bigint|string|null;
+}
+export function calculateCouponDiscount(subtotalMinor:bigint,coupon:CouponTerms) {
+ const fixed=BigInt(coupon.discount_minor),bps=BigInt(coupon.discount_bps);
+ const cap=coupon.max_discount_minor==null?null:BigInt(coupon.max_discount_minor);
+ if(subtotalMinor<TWD||subtotalMinor%TWD!==0n) throw new RangeError("INVALID_SUBTOTAL");
+ let discountMinor:bigint;
+ if(coupon.discount_type==="FIXED_AMOUNT" && bps===0n && cap===null) {
+   discountMinor=fixed;
+ }else if(coupon.discount_type==="PERCENT_OFF" && fixed===0n && bps>=1n && bps<=9900n){
+   const raw=subtotalMinor*bps/10000n;
+   discountMinor=raw/TWD*TWD;
+   if(cap!==null){
+     if(cap<=0n||cap%TWD!==0n)throw new RangeError("INVALID_CAP");
+     if(cap<discountMinor)discountMinor=cap;
+   }
+ }else throw new RangeError("INVALID_COUPON");
+ const totalMinor=subtotalMinor-discountMinor;
+ if(discountMinor<=0n||totalMinor<TWD||totalMinor%TWD!==0n)throw new RangeError("INVALID_DISCOUNT");
+ return {discountMinor,totalMinor};
+}
+export interface CouponSnapshot extends CouponTerms {
+ id:string; code:string; name:string; discount_minor:string; max_discount_minor:string|null;
+}
+export interface OrderPreviewDTO {
+ plan_id:string; subtotal_minor:string; discount_minor:string; total_minor:string;
+ coupon: CouponSnapshot|null;
+}
 export interface OrderDTO {
   id: string;
+  subtotal_minor:string;
+  discount_minor:string;
+  coupon_id:string|null;
+  coupon_code:string|null;
+  coupon_snapshot:CouponSnapshot|null;
   total_minor: string;
   status: string;
   twqr: string | null;

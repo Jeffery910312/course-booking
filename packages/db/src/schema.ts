@@ -109,7 +109,17 @@ export const teachers = pgTable("teachers", {
   specialties: text("specialties").notNull(),
   active: boolean("active").notNull(),
 });
+function autoCancelColumns() {
+ return {
+  min_attendees:integer("min_attendees").notNull().default(0),
+  auto_cancel_mode:text("auto_cancel_mode").notNull().default("NONE"),
+  auto_cancel_hours:integer("auto_cancel_hours"),
+  auto_cancel_days_before:integer("auto_cancel_days_before"),
+  auto_cancel_minute:integer("auto_cancel_minute"),
+ }
+}
 export const courses = pgTable("courses", {
+ ...autoCancelColumns(),
   id: uuid("id").defaultRandom().primaryKey(),
   created_at: timestamp("created_at", { withTimezone: true })
     .notNull()
@@ -172,6 +182,8 @@ export const rooms = pgTable("rooms", {
   active: boolean("active").notNull(),
 });
 export const class_sessions = pgTable("class_sessions", {
+ ...autoCancelColumns(),
+ auto_cancel_at:timestamp("auto_cancel_at",{withTimezone:true,precision:3}),
   id: uuid("id").defaultRandom().primaryKey(),
   created_at: timestamp("created_at", { withTimezone: true })
     .notNull()
@@ -205,7 +217,30 @@ export const card_plans = pgTable("card_plans", {
   fixed_until: timestamp("fixed_until", { withTimezone: true }),
   active: boolean("active").notNull(),
 });
+export const coupons=pgTable("coupons",{
+ id:uuid("id").defaultRandom().primaryKey(),
+ code:text("code").unique().notNull(),
+ name:text("name").notNull(),
+ discount_type:text("discount_type").notNull(),
+ discount_minor:bigint("discount_minor",{mode:"bigint"}).notNull().default(0n),
+ discount_bps:integer("discount_bps").notNull().default(0),
+ min_order_minor:bigint("min_order_minor",{mode:"bigint"}).notNull().default(0n),
+ max_discount_minor:bigint("max_discount_minor",{mode:"bigint"}),
+ card_plan_id:uuid("card_plan_id").references(()=>card_plans.id),
+ max_redemptions:integer("max_redemptions"),
+ redeemed_count:integer("redeemed_count").notNull().default(0),
+ per_student_limit:integer("per_student_limit").notNull().default(1),
+ starts_at:timestamp("starts_at",{withTimezone:true,precision:3}),
+ ends_at:timestamp("ends_at",{withTimezone:true,precision:3}),
+ active:boolean("active").notNull().default(true),
+ created_at:timestamp("created_at",{withTimezone:true,precision:3}).defaultNow().notNull(),
+})
 export const orders = pgTable("orders", {
+ subtotal_minor:bigint("subtotal_minor",{mode:"bigint"}).notNull(),
+ discount_minor:bigint("discount_minor",{mode:"bigint"}).notNull().default(0n),
+ coupon_id:uuid("coupon_id").references(()=>coupons.id),
+ coupon_code:text("coupon_code"),
+ coupon_snapshot:jsonb("coupon_snapshot"),
   id: uuid("id").defaultRandom().primaryKey(),
   created_at: timestamp("created_at", { withTimezone: true })
     .notNull()
@@ -217,6 +252,14 @@ export const orders = pgTable("orders", {
   last5: text("last5"),
   transfer_at: timestamp("transfer_at", { withTimezone: true }),
 });
+export const coupon_redemptions=pgTable("coupon_redemptions",{
+ id:uuid("id").defaultRandom().primaryKey(),
+ coupon_id:uuid("coupon_id").notNull().references(()=>coupons.id),
+ order_id:uuid("order_id").unique().notNull().references(()=>orders.id),
+ student_id:uuid("student_id").notNull().references(()=>students.id),
+ discount_minor:bigint("discount_minor",{mode:"bigint"}).notNull(),
+ created_at:timestamp("created_at",{withTimezone:true,precision:3}).defaultNow().notNull(),
+})
 export const order_items = pgTable("order_items", {
   id: uuid("id").defaultRandom().primaryKey(),
   created_at: timestamp("created_at", { withTimezone: true })

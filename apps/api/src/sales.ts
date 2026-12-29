@@ -1,4 +1,5 @@
 import { parse } from "csv-parse/sync";
+import {coupons,quote,orderInput} from "./coupons.ts";
 import { twqr } from "@booking/shared";
 import {
   z,
@@ -136,20 +137,19 @@ async function lockBank(s: Sql) {
 }
 const last = z.string().regex(/^\d{5}$/);
 export function sales(route: Route) {
+  coupons(route);
   route(
     "POST",
     "/orders",
     "STUDENT",
-    z.strictObject({ plan_id: id }),
-    async ({ s, u }, b) => {
-      const p = await s.one(
-          "select * from card_plans where id=$1 and active",
-          b.plan_id,
-        ),
-        a = bank();
+    orderInput,
+    async (c,b) => {
+      const {s,u}=c, {plan:p,pricing}=await quote(c,b,true),a=bank();
+      const {coupon,subtotal_minor,discount_minor,total_minor}=pricing;
       const o = await s.insert("orders", {
         student_id: u.student_id,
-        total_minor: p.price_minor,
+        subtotal_minor, discount_minor, total_minor,
+        coupon_id:coupon?.id,coupon_code:coupon?.code,coupon_snapshot:coupon,
         bank_account_id: a?.key,
       });
       await s.insert("order_items", {
@@ -157,6 +157,8 @@ export function sales(route: Route) {
         plan_id: p.id,
         plan_snapshot: p,
       });
+      // AFTER INSERT checks the immutable order snapshot and increments usage.
+      if(coupon) await s.insert("coupon_redemptions",{coupon_id:coupon.id,order_id:o.id,student_id:u.student_id,discount_minor});
       return {
         ...o,
         twqr: a ? twqr(a.code, a.account, BigInt(o.total_minor)) : null,

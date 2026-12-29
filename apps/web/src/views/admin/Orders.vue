@@ -93,7 +93,7 @@ function manual(match: Match) {
   <Feedback :busy="busy" :error="error" :notice="notice" />
   <section v-if="tab === 'orders'" class="panel stack">
     <div class="section-head"><h2>全站訂單</h2><button class="secondary small" :disabled="load.busy.value" @click="refresh">重新整理</button></div>
-    <DataTable :rows="orders" :columns="{ id: '訂單', student_id: '學生', status: '狀態', total_minor: '總額', last5: '末五碼', transfer_at: '轉帳時間', created_at: '建立時間' }">
+    <DataTable :rows="orders" :columns="{ id: '訂單', student_id: '學生', status: '狀態', subtotal_minor: '原價', discount_minor: '折抵', coupon_code: '優惠碼', total_minor: '實付', last5: '末五碼', transfer_at: '轉帳時間', created_at: '建立時間' }">
       <template #actions="{ row }">
         <button v-if="(row as Order).status === 'PENDING_PAYMENT' && !(row as Order).bank_account_id" class="primary small" @click="cash(row as Order)">收據核帳開卡</button>
         <span v-else-if="(row as Order).bank_account_id" class="quiet">銀行轉帳</span><span v-else class="quiet">現金</span>

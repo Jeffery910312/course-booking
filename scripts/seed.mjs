@@ -28,11 +28,22 @@ export async function seed() {
       organization_id: org.id,
       name: "本館",
     });
-    await s.insert("rooms", {
+    const roomA = await s.insert("rooms", {
       branch_id: branch.id,
-      name: "A 教室",
+      name: "大教室 A",
       capacity: 12,
     });
+    const roomB = await s.insert("rooms", {
+      branch_id: branch.id,
+      name: "小教室 B",
+      capacity: 8,
+    });
+    const roomPrivate = await s.insert("rooms", {
+      branch_id: branch.id,
+      name: "一對一私教房",
+      capacity: 1,
+    });
+    const seededRooms = [roomA.id, roomB.id, roomPrivate.id];
     let teacher;
     for (const [login, role, name] of people) {
       const user = await s.insert("users", {
@@ -61,13 +72,14 @@ export async function seed() {
         name,
         category: i === 2 ? "私人" : "團體",
         type: i === 2 ? "ONE_ON_ONE" : "GROUP",
-        capacity: i === 2 ? 1 : 10,
+        capacity: i === 2 ? 1 : i === 1 ? 8 : 10,
         duration_minutes: 60,
         points_cost: ["100", "200", "300"][i],
       });
       await s.rows(
-        "insert into class_sessions(course_id,scheduled_teacher_id,actual_teacher_id,capacity,starts_at,ends_at) values($1,$2,$2,$3,current_date+$4::int+time '10:00',current_date+$4::int+time '11:00')",
+        "insert into class_sessions(course_id,room_id,scheduled_teacher_id,actual_teacher_id,capacity,starts_at,ends_at) values($1,$2,$3,$3,$4,current_date+$5::int+time '10:00',current_date+$5::int+time '11:00')",
         course.id,
+        seededRooms[i],
         teacher,
         course.capacity,
         i + 3,

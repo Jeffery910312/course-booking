@@ -74,27 +74,32 @@ const result = await fetch('/api/v1/bookings', {
 |GET /admin/students、/admin/teachers|A|名冊含 id,user_id,name,email,phone,status|
 |POST /admin/students、/admin/teachers|A|email,name,phone? → {id,user_id,name,...}，待認領|
 |PATCH /admin/students/:id、/admin/teachers/:id|A|name,phone? → 名冊主檔列|
-|GET /teachers/me/schedule|T|原排班或實際排班場次列|
+|GET /teachers/me/schedule|T|原排班或實際排班場次列（含課程 name、room_id、room_name）|
 
-以下資源都有 GET /admin/{資源}（A）、POST /admin/{資源}、PATCH /admin/{資源}/:id。PATCH 使用完整表單，未提供的選填值會清空。除 sessions 外支援 DELETE /admin/{資源}/:id，回 {id}。價目規則刪除，其餘停用。courses、sessions、card-plans 同時支援 U 的 GET /{資源} 與 GET /{資源}/:id，僅列有效、未來開放資料。
+以下資源都有 GET /admin/{資源}（A）、POST /admin/{資源}、PATCH /admin/{資源}/:id。PATCH 使用完整表單，未提供的選填值會清空。除 sessions 外支援 DELETE /admin/{資源}/:id，回 {id}。價目規則刪除，其餘停用。courses、rooms、sessions、card-plans 同時支援 U 的 GET /{資源} 與 GET /{資源}/:id，僅列有效、未來開放資料。
 
 |資源|寫入權限|完整表單及回應主要欄位|
 |---|---|---|
-|courses|A|name,category,type (GROUP / ONE_ON_ONE / WORKSHOP),duration_minutes,capacity,points_cost；一對一容量 1|
+|courses|A|name,category,type (GROUP / ONE_ON_ONE / WORKSHOP),duration_minutes,capacity,points_cost,min_attendees?（預設 0）,auto_cancel_mode?（NONE / HOURS_BEFORE / FIXED_TIME）,auto_cancel_hours?,auto_cancel_days_before?（0–30）,auto_cancel_minute?（台北 0–1439）；一對一容量 1|
 |rooms|A|name,capacity,branch_id?|
 |availability|A|teacher_id,weekday (0 日至 6 六),start_minute,end_minute（台北當日 0–1440）|
 |time-offs|A|teacher_id,starts_at,ends_at,reason，已排課需先改派|
 |price-rules|A|teacher_id,course_id,points_cost|
-|sessions|A|course_id,scheduled_teacher_id,room_id?,starts_at,ends_at,capacity,points_cost_override?,cancel_hours? 預設 12。GET 另含 name,points_cost,booked_count,actual_teacher_id,status。有預約或候補後不能直接改時段|
+|sessions|A|course_id,scheduled_teacher_id,room_id?,starts_at,ends_at,capacity,points_cost_override?,cancel_hours? 預設 12；可覆寫 min_attendees,auto_cancel_mode,auto_cancel_hours,auto_cancel_days_before,auto_cancel_minute（省略時繼承課程設定）。GET 另含 name,room_name,points_cost,booked_count,actual_teacher_id,auto_cancel_at,status。有預約或候補後不能直接改時段|
 |card-plans|F|name,price_minor（整元）,grant_points,category?,activation_mode,valid_days? 或 valid_months?,activation_days?（30）,fixed_from?,fixed_until?。ON_PURCHASE / ON_FIRST_SESSION 須選天或月其中一種，FIXED_PERIOD 要給起訖時間|
 
-POST /admin/sessions/:id/substitute（A）傳 actual_teacher_id,reason → 更新場次。POST /admin/sessions/:id/cancel（F）傳 reason → 停課場次，已確認預約全退，已有點名拒絕。教師沒有設定任何固定排班時視為可排，仍會檢查請假及重疊。
+POST /admin/sessions/:id/substitute（A）傳 actual_teacher_id,reason → 更新場次。POST /admin/sessions/:id/cancel（F）傳 reason → 停課場次，已確認預約全退，已有點名拒絕。POST /admin/sessions/auto-cancel（F）傳 {} → {cancelled,session_ids}，針對已過 auto_cancel_at 且人數不足 min_attendees 之場次執行自動停課與原路全額退點（每分鐘背景工作亦自動執行）。教師沒有設定任何固定排班時視為可排，仍會檢查請假及重疊。
 
 ## 訂單、銀行 CSV、課卡
 
 |方法及路徑|權限|輸入 → 回應|
 |---|---|---|
-|POST /orders|S|plan_id → {id,student_id,total_minor,status,bank_account_id,twqr}，未配置銀行時 twqr=null，只可現金購買|
+|GET /admin/coupons|A|折價券列表含 id,code,name,discount_type,discount_minor,discount_bps,min_order_minor,max_discount_minor,card_plan_id,max_redemptions,redeemed_count,per_student_limit,starts_at,ends_at,active|
+|POST /admin/coupons|F|code（3–32 英數_-，自動轉大寫）,name,discount_type（FIXED_AMOUNT / PERCENT_OFF）,discount_minor?（整元分）,discount_bps?（1–9900）,min_order_minor?（整元分）,max_discount_minor?（整元分）,card_plan_id?,max_redemptions?,per_student_limit?（預設 1）,starts_at?,ends_at?,active? → 折價券列|
+|PATCH /admin/coupons/:id|F|可調整 name,max_redemptions,per_student_limit,starts_at,ends_at,active（折扣條件與 code 不可竄改）→ 更新列|
+|DELETE /admin/coupons/:id|F|{} → 停用折價券（active=false）|
+|POST /orders/preview|S|plan_id,coupon_code? → {plan_id,subtotal_minor,discount_minor,total_minor,coupon}（依整數基點向下取整元計算折後實付）|
+|POST /orders|S|plan_id,coupon_code? → {id,student_id,subtotal_minor,discount_minor,total_minor,coupon_id,coupon_code,coupon_snapshot,status,bank_account_id,twqr}，TWQR 與核銷對應折後實付 total_minor；未配置銀行時 twqr=null|
 |GET /me/orders、GET /admin/orders|S / A|訂單列含 last5,transfer_at，PENDING_PAYMENT → PENDING_REVIEW → FULFILLED|
 |POST /orders/:id/payment-proof|S|last5（五位字串）,transfer_at → 訂單列|
 |POST /admin/orders/:id/confirm-payment|F|reference（唯一現金收據號）,reason → {order_id,card_id,payment_id}。僅限 PENDING_PAYMENT 的現金訂單，不代替銀行核銷|

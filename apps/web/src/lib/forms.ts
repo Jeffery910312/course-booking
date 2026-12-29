@@ -1,6 +1,7 @@
 import { formatUnits } from '@booking/shared'
 import { decimalToMinor, localInput, taipeiISO } from './format'
 import type { Row } from '../api/types'
+import { minuteLabel } from './calendar'
 
 export type FormValue = string | boolean
 export type FormState = Record<string, FormValue>
@@ -8,7 +9,7 @@ export type Option = { value: string; label: string }
 export interface Field {
   key: string
   label: string
-  type?: 'text' | 'email' | 'integer' | 'decimal' | 'date' | 'datetime' | 'select' | 'check' | 'textarea'
+  type?: 'text' | 'email' | 'integer' | 'decimal' | 'date' | 'datetime' | 'time' | 'select' | 'check' | 'textarea'
   options?: Option[]
   initial?: FormValue
   optional?: boolean
@@ -32,6 +33,7 @@ export function initialValues(fields: Field[], row?: Record<string, unknown>): F
     if (value == null || value === '') return [field.key, field.initial ?? (field.type === 'check' ? false : '')]
     if (field.type === 'decimal') return [field.key, formatUnits(BigInt(String(value)))]
     if (field.type === 'datetime') return [field.key, localInput(String(value))]
+    if (field.type === 'time') return [field.key, minuteLabel(Number(value))]
     if (field.type === 'check') return [field.key, value === true]
     return [field.key, String(value)]
   }))
@@ -55,6 +57,11 @@ export function formBody(fields: Field[], values: FormState): Record<string, str
       body[field.key] = count
     } else if (field.type === 'decimal') body[field.key] = decimalToMinor(value)
     else if (field.type === 'datetime') body[field.key] = taipeiISO(value)
+    else if (field.type === 'time') {
+      if (!/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(value)) throw new Error('請輸入有效的 24 小時時間。')
+      const [hour, minute] = value.split(':').map(Number)
+      body[field.key] = hour * 60 + minute
+    }
     else body[field.key] = value
   }
   return body

@@ -11,6 +11,7 @@ import {
   journal,
   ledger,
   openDate,
+  epoch,
   type Ctx,
   type Route,
 } from "./core.ts";
@@ -212,7 +213,39 @@ async function promote(c: Ctx, a: any) {
     }
   }
 }
+// The caller holds the same session row lock used for reservations and attendance.
+async function cancelSession(c:Ctx,a:any,automatic:boolean){
+ const {s}=c;
+ if(await s.maybe("select from attendance_records x join bookings b on x.booking_id=b.id where b.session_id=$1",a.id)){
+  if(automatic)return null;
+  fail("CONFLICT",409,"ATTENDANCE_EXISTS");
+ }
+ await openDate(s,a.starts_at);
+ const confirmed=await s.rows("select * from bookings where session_id=$1 and status='CONFIRMED' order by student_id for update",a.id);
+ ensure(confirmed.length===a.booked_count,"BOOKING_COUNT_MISMATCH");
+ for(const b of confirmed)await settle(c,b,"CANCELLED");
+ await s.rows("update waitlist_entries set status='CANCELLED' where session_id=$1 and status='WAITING'",a.id);
+ return s.one("update class_sessions set status='CANCELLED',booked_count=0 where id=$1 and status='PUBLISHED' returning *",a.id);
+}
+export async function autoCancel(c:Ctx){
+ const session_ids:string[]=[];
+ // FOR UPDATE rechecks the predicate after any concurrent booking releases the lock.
+ const due=await c.s.rows(`select * from class_sessions where status='PUBLISHED' and min_attendees>0
+  and auto_cancel_at is not null and auto_cancel_at<=now() and booked_count<min_attendees
+  order by auto_cancel_at,id for update`);
+ for(const a of due){
+  if(!await cancelSession(c,a,true))continue;
+  await c.s.insert("audit_logs",{
+   actor_id:c.u.id,action:"AUTO_CANCEL",reason:"AUTO_CANCEL_UNDER_MIN",
+   ip:c.r?.ip??"local",epoch:epoch(),
+   detail:{session_id:a.id,auto_cancel_at:a.auto_cancel_at,min_attendees:a.min_attendees,booked_count:a.booked_count}
+  });
+  session_ids.push(a.id);
+ }
+ return {cancelled:session_ids.length,session_ids};
+}
 export function bookings(route: Route) {
+ route("POST","/admin/sessions/auto-cancel","FINANCE",empty,autoCancel);
   cards(route);
   const req = z.strictObject({ session_id: id });
   for (const path of ["/bookings", "/bookings/preview"])
@@ -293,26 +326,7 @@ export function bookings(route: Route) {
     z.strictObject({ reason: str }),
     async (c) => {
       const a = await session(c, c.ref);
-      await openDate(c.s, a.starts_at);
-      ensure(
-        !(await c.s.maybe(
-          "select from attendance_records x join bookings b on x.booking_id=b.id where b.session_id=$1",
-          a.id,
-        )),
-      );
-      for (const b of await c.s.rows(
-        "select * from bookings where session_id=$1 and status='CONFIRMED' order by student_id for update",
-        a.id,
-      ))
-        await settle(c, b, "CANCELLED");
-      await c.s.rows(
-        "update waitlist_entries set status='CANCELLED' where session_id=$1 and status='WAITING'",
-        a.id,
-      );
-      return c.s.one(
-        "update class_sessions set status='CANCELLED',booked_count=0 where id=$1 returning *",
-        a.id,
-      );
+      return cancelSession(c,a,false);
     },
   );
 
