@@ -4,8 +4,13 @@ import { router } from './router'
 import { initTheme } from './lib/theme'
 import './style.css'
 
+window.addEventListener('vite:preloadError', () => {
+  window.location.reload()
+})
+
 const app = createApp(App)
-app.onUnmount(initTheme())
+const stopTheme = initTheme()
+if (typeof app.onUnmount === 'function') app.onUnmount(stopTheme)
 app.use(router).mount('#app')
 if (import.meta.env.VITE_DEMO_MODE !== 'true' && import.meta.env.PROD && 'serviceWorker' in navigator && window.isSecureContext) {
   window.addEventListener('load', () => { void navigator.serviceWorker.register(import.meta.env.BASE_URL + 'sw.js').catch(() => {}) })
