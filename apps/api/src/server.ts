@@ -55,6 +55,9 @@ const management = [
 const roleCode = z.enum([...management, "TEACHER", "STUDENT"]);
 const operations = new Set([
   "courses",
+  "bookings",
+  "waitlist",
+  "dependents",
   "rooms",
   "sessions",
   "session-series",
@@ -69,7 +72,7 @@ const operations = new Set([
   "claims",
   "notifications",
 ]);
-const financialReads = new Set([
+const financialResources = new Set([
   "pay-rules",
   "payroll-runs",
   "payroll-statements",
@@ -87,6 +90,8 @@ const financialReads = new Set([
 ]);
 const systemResources = new Set([
   "users",
+  "notifications",
+  "claims",
   "audit-logs",
   "parallel",
   "migrations",
@@ -94,28 +99,84 @@ const systemResources = new Set([
 ]);
 
 function canManage(
-  roles: string[],
+  roles: readonly string[],
   path: string,
   write: boolean,
-  finance: boolean,
+  waive = false,
 ) {
   if (roles.includes("ADMIN")) return true;
-  // Match the registered route template, never a user-provided URL prefix.
   const resource = path.startsWith("/admin/") ? path.split("/")[2] : "";
+  if (path === "/admin/dashboard/summary")
+    return management.some((r) => roles.includes(r));
   if (
     roles.includes("SYSTEM_ADMIN") &&
     (path === "/ops/status" || systemResources.has(resource))
   )
     return true;
+  if (waive) return roles.includes("FINANCE_ADMIN");
   if (
     roles.includes("FINANCE_ADMIN") &&
-    (finance || (!write && financialReads.has(resource)))
+    (financialResources.has(resource) ||
+      (!write &&
+        [
+          "/admin/students",
+          "/admin/teachers",
+          "/admin/courses",
+          "/admin/cohorts",
+          "/admin/students/:id/profile",
+        ].includes(path)))
   )
     return true;
   return (
     roles.includes("OPS_ADMIN") &&
-    !finance &&
-    (operations.has(resource) || path === "/admin/line/status")
+    (operations.has(resource) ||
+      path === "/admin/line/status" ||
+      (write && ["/admin/orders", "/admin/orders/preview"].includes(path)))
+  );
+}
+
+function reauthPassword(
+  headers: Record<string, string | string[] | undefined>,
+) {
+  const encoded = headers["x-reauth-password-b64"];
+  if (encoded === undefined) return headers["x-reauth-password"];
+  if (typeof encoded !== "string" || encoded.length > 1536) return;
+  const bytes = Buffer.from(encoded, "base64");
+  if (bytes.toString("base64") !== encoded) return;
+  try {
+    return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(
+      bytes,
+    );
+  } catch {
+    return;
+  }
+}
+
+async function invalidateCredentials(s: Sql, user: string, keep?: string) {
+  await s.one(
+    "update users set credential_version=credential_version+1 where id=$1 returning id",
+    user,
+  );
+  await s.rows(
+    "update account_claims set used_at=clock_timestamp() where user_id=$1 and used_at is null",
+    user,
+  );
+  return s.rows(
+    "delete from auth_sessions where user_id=$1 and token_hash is distinct from $2 returning id",
+    user,
+    keep ?? null,
+  );
+}
+
+async function protectLastAdmin(s: Sql, target: string) {
+  // The caller serializes all role and suspension changes on the same advisory lock.
+  ensure(
+    !(await s.maybe(
+      `select from users u join user_roles ur on ur.user_id=u.id join roles r on r.id=ur.role_id
+    where u.status='ACTIVE' and r.code='ADMIN' having count(*)=1 and bool_or(u.id=$1)`,
+      target,
+    )),
+    "LAST_ACTIVE_ADMIN",
   );
 }
 
@@ -144,7 +205,10 @@ async function lockManagedUser(
   if (!actorRoles.includes("ADMIN")) {
     owned(!old.roles.includes("ADMIN"));
     if (!actorRoles.includes("SYSTEM_ADMIN"))
-      owned(!old.roles.includes("SYSTEM_ADMIN"));
+      owned(
+        !management.some((role) => old.roles.includes(role)) &&
+          (old.student_id || old.teacher_id),
+      );
   }
   return old;
 }
@@ -182,7 +246,7 @@ function clearLoginFailure(email: string) {
 }
 
 const profile =
-  "select u.id,u.email,u.password_hash,t.id teacher_id,d.id student_id,array(select r.code from user_roles ur join roles r on r.id=ur.role_id where ur.user_id=u.id) roles from users u left join teachers t on t.user_id=u.id left join students d on d.user_id=u.id ";
+  "select u.id,u.email,u.password_hash,u.credential_version,t.id teacher_id,d.id student_id,array(select r.code from user_roles ur join roles r on r.id=ur.role_id where ur.user_id=u.id) roles from users u left join teachers t on t.user_id=u.id left join students d on d.user_id=u.id ";
 export async function build() {
   const trustProxy = process.env.TRUST_PROXY === "false" ? false : "loopback";
   const app = Fastify({
@@ -322,13 +386,41 @@ export async function build() {
     const write = method !== "GET",
       anon = access === "PUBLIC",
       keyed = write && !anon && !path.startsWith("/auth/");
+    if (path === "/admin/pay-rules/simulate" && method === "POST") {
+      route(
+        "GET",
+        path,
+        access,
+        z.preprocess((raw) => {
+          const input = { ...(raw as Record<string, unknown>) };
+          for (const key of [
+            "people",
+            "attended_count",
+            "duration_minutes",
+            "threshold",
+            "share_bps",
+          ])
+            if (typeof input[key] === "string" && /^\d+$/.test(input[key]))
+              input[key] = Number(input[key]);
+          if (typeof input.tiers === "string") {
+            try {
+              input.tiers = JSON.parse(input.tiers);
+            } catch {
+              fail("INVALID", 400);
+            }
+          }
+          return input;
+        }, body),
+        (ctx, data) => fn(ctx, data),
+      );
+    }
     app.route({
       method,
       url: "/api/v1" + path,
       config: anon
         ? {
             rateLimit: {
-              max: process.env.ISOLATED_TEST === "1" ? 500 : 10,
+              max: write ? 10 : 120,
               timeWindow: "1 minute",
             },
           }
@@ -348,15 +440,19 @@ export async function build() {
                   digest(r.cookies.sid || ""),
                 );
             if (!record) fail("UNAUTHORIZED", 401);
-            const { csrf, password_hash, ...u } = record;
+            const { csrf, password_hash, credential_version, ...u } = record;
+            const waive =
+              path === "/admin/bookings/:id/cancel" &&
+              (b as { waive_late_fee?: boolean }).waive_late_fee === true;
+            const reauth = write && (access === "FINANCE" || waive);
             if (!anon) {
               if (access === "FINANCE" || access === "ADMIN")
-                owned(canManage(u.roles, path, write, access === "FINANCE"));
+                owned(canManage(u.roles, path, write, waive));
               else if (access !== "ANY") owned(u.roles.includes(access));
               if (write && csrf !== r.headers["x-csrf-token"])
                 fail("CSRF", 403);
-              if (access === "FINANCE" && write) {
-                const pw = r.headers["x-reauth-password"];
+              if (reauth) {
+                const pw = reauthPassword(r.headers);
                 if (
                   typeof pw !== "string" ||
                   !(await verify(pw, password_hash))
@@ -364,6 +460,22 @@ export async function build() {
                   fail("REAUTH", 403);
               }
             }
+            if (
+              path === "/admin/users/:id/status" ||
+              path === "/admin/users/:id/roles"
+            )
+              await s.rows("select pg_advisory_xact_lock(7163)");
+            if (
+              write &&
+              !anon &&
+              !(await s.maybe(
+                "select from users u join auth_sessions a on a.user_id=u.id where u.id=$1 and u.status='ACTIVE' and u.credential_version=$2 and a.token_hash=$3 and a.expires_at>clock_timestamp() for share of u",
+                u.id,
+                credential_version,
+                digest(r.cookies.sid || ""),
+              ))
+            )
+              fail("UNAUTHORIZED", 401);
             if (
               ref &&
               !u.roles.includes("ADMIN") &&
@@ -399,7 +511,10 @@ export async function build() {
                   !u.roles.includes("ADMIN") &&
                   !u.roles.includes("FINANCE_ADMIN")
                 )
-                  return { session_id: prev.response.session_id, status: "COMPLETED" };
+                  return {
+                    session_id: prev.response.session_id,
+                    status: "COMPLETED",
+                  };
                 return prev.response;
               }
             }
@@ -464,7 +579,14 @@ export async function build() {
     url: "/api/v1/auth/login",
     config: {
       rateLimit: {
-        max: process.env.ISOLATED_TEST === "1" ? 500 : 10,
+        // Existing integration fixtures log in many users through one loopback IP.
+        // Keep their higher limit confined to the isolated test database.
+        max: (request) =>
+          process.env.NODE_ENV === "test" &&
+          process.env.ISOLATED_TEST === "1" &&
+          loopback(clientIp(request))
+            ? 500
+            : 10,
         timeWindow: "1 minute",
       },
     },
@@ -498,10 +620,18 @@ export async function build() {
       }
 
       clearLoginFailure(b.email);
-      const { password_hash: _, ...user } = row;
+      const { password_hash: _, credential_version, ...user } = row;
       const sid = token(),
         csrfToken = token();
       await tx(async (s) => {
+        if (
+          !(await s.maybe(
+            "select from users where id=$1 and status='ACTIVE' and credential_version=$2 for share",
+            user.id,
+            credential_version,
+          ))
+        )
+          fail("UNAUTHORIZED", 401);
         await s.rows(
           "insert into auth_sessions(user_id,token_hash,csrf,expires_at) values($1,$2,$3,now()+interval '12 hours')",
           user.id,
@@ -574,6 +704,7 @@ export async function build() {
         return {
           cached: false as const,
           userId: String(rec.id),
+          version: rec.credential_version,
           passwordHash: rec.password_hash as string | null,
         };
       }, false);
@@ -608,16 +739,16 @@ export async function build() {
         if (!activeSess) fail("UNAUTHORIZED", 401);
         if (activeSess.csrf !== r.headers["x-csrf-token"]) fail("CSRF", 403);
 
-        await s.one(
-          "update users set password_hash=$2 where id=$1 and status='ACTIVE' returning id",
-          pre.userId,
-          newHash,
-        );
-        const revoked = await s.rows(
-          "delete from auth_sessions where user_id=$1 and token_hash<>$2 returning id",
-          pre.userId,
-          sidHash,
-        );
+        if (
+          !(await s.maybe(
+            "update users set password_hash=$2 where id=$1 and status='ACTIVE' and credential_version=$3 returning id",
+            pre.userId,
+            newHash,
+            pre.version,
+          ))
+        )
+          fail("UNAUTHORIZED", 401);
+        const revoked = await invalidateCredentials(s, pre.userId, sidHash);
         const resObj = { ok: true, revoked_sessions: revoked.length };
         await s.insert("idempotency_keys", {
           actor_id: pre.userId,
@@ -689,6 +820,7 @@ export async function build() {
         if (!actorRoles.includes("SYSTEM_ADMIN"))
           owned(!roles.has("SYSTEM_ADMIN"));
       }
+      if (!roles.has("ADMIN")) await protectLastAdmin(s, target.id);
       c.before = { id: target.id, roles: target.roles };
       await s.rows(
         "delete from user_roles where user_id=$1 and role_id in (select id from roles where code=any($2::text[]))",
@@ -700,6 +832,7 @@ export async function build() {
         target.id,
         [...roles],
       );
+      await invalidateCredentials(s, target.id);
       return { id: target.id, roles: [...roles] };
     },
   );
@@ -713,12 +846,9 @@ export async function build() {
         "select id from users where id=$1 and status='ACTIVE' for update",
         ref,
       );
-      await s.rows("delete from auth_sessions where user_id=$1", ref);
+      await invalidateCredentials(s, ref);
+      await s.rows("update users set password_hash=null where id=$1", ref);
       const code = token();
-      await s.rows(
-        "update account_claims set used_at=now() where user_id=$1 and used_at is null",
-        ref,
-      );
       await s.rows(
         "insert into account_claims(user_id,token_hash,expires_at) values($1,$2,now()+interval '15 min')",
         ref,
@@ -746,15 +876,14 @@ export async function build() {
         "select id,email,status from users where id=$1 and status in ('ACTIVE','SUSPENDED') for update",
         ref,
       );
+      if (b.status === "SUSPENDED") await protectLastAdmin(s, ref);
       c.before = old;
       const updated = await s.one(
         "update users set status=$2 where id=$1 returning id,email,status",
         ref,
         b.status,
       );
-      if (b.status === "SUSPENDED") {
-        await s.rows("delete from auth_sessions where user_id=$1", ref);
-      }
+      await invalidateCredentials(s, ref);
       return updated;
     },
   );
@@ -806,15 +935,20 @@ export async function build() {
     z.strictObject({ code: str, password }),
     async ({ s }, b) => {
       const a = await s.one(
-        "update account_claims set used_at=now() where token_hash=$1 and used_at is null and expires_at>now() returning user_id",
+        `select u.id from users u join account_claims ac on ac.user_id=u.id
+        where ac.token_hash=$1 and ac.used_at is null and ac.expires_at>clock_timestamp() and u.status in ('PENDING_CLAIM','ACTIVE') for update of u`,
         digest(b.code),
       );
       await s.one(
-        "update users set password_hash=$2,status='ACTIVE' where id=$1 and status in ('PENDING_CLAIM','ACTIVE') returning id",
-        a.user_id,
+        "update account_claims set used_at=now() where token_hash=$1 and used_at is null and expires_at>clock_timestamp() returning id",
+        digest(b.code),
+      );
+      await s.rows(
+        "update users set password_hash=$2,status='ACTIVE' where id=$1",
+        a.id,
         await hash(b.password),
       );
-      await s.rows("delete from auth_sessions where user_id=$1", a.user_id);
+      await invalidateCredentials(s, a.id);
       return { ok: true };
     },
   );
@@ -833,7 +967,7 @@ export async function build() {
     refunds,
   ])
     register(route);
-  line(route, app);
+  line(route, app, canManage);
   const root = fileURLToPath(new URL("../../web/dist/", import.meta.url));
   if (existsSync(root + "index.html")) {
     await app.register(spa, { root });

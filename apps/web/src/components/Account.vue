@@ -7,6 +7,7 @@ import { inLine, liffToken } from '../lib/liff'
 import type { LineConfig, MyLineStatus } from '../api/types'
 import { logout, rolePaths, useAction, user } from '../lib/state'
 import { dateTime, statusLabel } from '../lib/format'
+import HealthProfile from './HealthProfile.vue'
 import Badge from './Badge.vue'
 import Feedback from './Feedback.vue'
 import Modal from './Modal.vue'
@@ -29,13 +30,15 @@ const lineReasonLabels: Record<string, string> = {
   invalid_state: '驗證狀態已逾時或無效，請重新操作。',
   already_linked: '此 LINE 帳號已綁定至其他系統帳號。',
 }
-const lineCallbackBanner = computed<{ tone: 'success' | 'error'; text: string } | null>(() => {
+const currentLineBanner = computed<{ tone: 'success' | 'error'; text: string } | null>(() => {
   const line = typeof route.query.line === 'string' ? route.query.line : new URLSearchParams(window.location.search).get('line') ?? ''
   const reason = typeof route.query.reason === 'string' ? route.query.reason : new URLSearchParams(window.location.search).get('reason') ?? ''
   if (line === 'linked') return { tone: 'success', text: '已完成 LINE 帳號綁定。' }
   if (line === 'error') return { tone: 'error', text: 'LINE 綁定未完成：' + (lineReasonLabels[reason] ?? (reason || '請再試一次。')) }
   return null
 })
+
+const lineCallbackBanner = ref(currentLineBanner.value)
 
 function loadLine() {
   return lineAction.run(async () => {
@@ -104,6 +107,10 @@ function logoutAllDevices() {
 }
 
 onMounted(() => {
+  if (route.query.line !== undefined || route.query.reason !== undefined) {
+    const { line: _line, reason: _reason, ...query } = route.query
+    void router.replace({ path: route.path, query, hash: route.hash })
+  }
   if (user.value) void loadLine()
 })
 </script>
@@ -176,6 +183,7 @@ onMounted(() => {
     <Feedback :busy="lineAction.busy.value" :error="lineAction.error.value" :notice="lineAction.notice.value" />
   </section>
 
+  <HealthProfile v-if="user?.roles.includes('STUDENT')" />
   <Modal v-if="confirmLogoutAll" title="確認登出所有裝置" :locked="busy" @close="confirmLogoutAll = false">
     <p>將立即撤銷您帳號在所有手機、平板與電腦上的登入狀態，包含目前裝置。</p>
     <Feedback :busy="busy" :error="error" />

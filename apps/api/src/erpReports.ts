@@ -317,10 +317,14 @@ export function erpReports(route: Route) {
     "/admin/erp/income-statement",
     "ADMIN",
     rangeSchema.safeExtend({
-      basis: z.enum(["POSTING", "SERVICE"]).default("POSTING"),
+      basis: z.enum(["POSTING", "SERVICE"]).optional(),
     }),
     async ({ s }, b) => {
       const { from, to } = await resolveDateRange(s, b);
+      const basis = b.basis ?? "POSTING";
+      // Existing clients omit basis and consume daily base salary accruals.
+      // Explicit POSTING uses the salary voucher date for every component.
+      const baseBasis = b.basis ?? "SERVICE";
       const row = await s.one(
         `with revenue as (
            select e.kind,l.credit_minor-l.debit_minor amount
@@ -338,32 +342,47 @@ export function erpReports(route: Route) {
              coalesce(sum(amount) filter(where kind='LATE_CANCEL'),0) late_cancel_revenue_minor
            from revenue
          ),
-         sess_cost as (
-           select
-             coalesce(sum(p.amount_minor), 0) as teacher_session_cost_minor
-           from session_pay_snapshots p
-           join class_sessions a on a.id = p.session_id
-           where a.status = 'COMPLETED'
-             and (a.starts_at at time zone 'Asia/Taipei')::date >= $1::date
-             and (a.starts_at at time zone 'Asia/Taipei')::date <= $2::date
-         ),
-         base_adj as (
-           select
-             coalesce(sum(i.amount_minor) filter(where i.item_type='ADJUSTMENT'
-               and r.period_end-1 between $1::date and $2::date),0) adjustments,
-             json_agg(json_build_object('amount',i.amount_minor::text,
-               'start',greatest($1::date,r.period_start)-r.period_start,
-               'end',least($2::date+1,r.period_end)-r.period_start,
-               'days',r.period_end-r.period_start))
-               filter(where i.item_type in ('BASE','BASE_SALARY')) base_items
-           from payroll_items i
-           join payroll_statements st on st.id = i.statement_id
-           join payroll_runs r on r.id = st.run_id and r.revision = st.revision
-           where r.status in ('CONFIRMED', 'PAID')
-             and r.period_start <= $2::date
-             and r.period_end > $1::date
-             and i.item_type in ('BASE', 'BASE_SALARY', 'ADJUSTMENT')
-         ),
+posted as (
+  select coalesce(sum(i.amount_minor) filter(where i.item_type='SESSION'),0) session_cost,
+         coalesce(sum(i.amount_minor) filter(where i.item_type in ('BASE','BASE_SALARY','ADJUSTMENT')),0) base_adj
+  from journal_entries e join payroll_statements st on st.id=e.source_id
+  join payroll_runs r on r.id=st.run_id and r.revision=st.revision
+  join payroll_items i on i.statement_id=st.id
+  where e.kind='SALARY' and e.posting_date between $1::date and $2::date and r.status in ('CONFIRMED','PAID')
+),
+sess_cost as (
+  select coalesce(sum(p.amount_minor),0) as service_cost
+  from session_pay_snapshots p join class_sessions a on a.id=p.session_id
+  where $3='SERVICE' and a.status='COMPLETED'
+    and (a.starts_at at time zone 'Asia/Taipei')::date between $1::date and $2::date
+),
+base_adj as (
+  select coalesce(sum(i.amount_minor) filter(where i.item_type='ADJUSTMENT'
+    and r.period_end-1 between $1::date and $2::date),0) adjustments,
+    json_agg(json_build_object(
+      'amount',coalesce(i.detail->>'rate_minor',i.amount_minor::text),
+      'start',(greatest($1::date,d.lo)-r.period_start)::text,
+      'end',(least($2::date+1,d.hi)-r.period_start)::text,
+      'days',(r.period_end-r.period_start)::text))
+      filter(where i.item_type in ('BASE','BASE_SALARY') and d.lo<=$2::date and d.hi>$1::date) base_items
+  from payroll_items i
+  join payroll_statements st on st.id=i.statement_id
+  join payroll_runs r on r.id=st.run_id and r.revision=st.revision
+  cross join lateral (select coalesce((i.detail->>'service_from')::date,r.period_start) lo,
+    coalesce((i.detail->>'service_until')::date,r.period_end) hi) d
+  where $4='SERVICE' and r.status in ('CONFIRMED','PAID')
+    and r.period_start<=$2::date and r.period_end>$1::date
+    and i.item_type in ('BASE','BASE_SALARY','ADJUSTMENT')
+),
+refund_cf as (
+  select coalesce(sum(l.debit_minor) filter(where e.kind='UNALLOCATED_BANK_IN' and l.account='BANK'),0) unallocated_in,
+    coalesce(sum(l.debit_minor) filter(where r.kind='CARD_REFUND' and l.account='REFUND_PAYABLE'),0) card_out,
+    coalesce(sum(l.debit_minor) filter(where r.kind='UNALLOCATED_BANK' and l.account='REFUND_PAYABLE'),0) unallocated_out,
+    coalesce(sum(l.credit_minor) filter(where e.kind='REFUND_PAID' and l.account='BANK'),0) bank_out
+  from journal_entries e join journal_lines l on l.entry_id=e.id
+  left join refund_requests r on e.kind='REFUND_PAID' and r.refund_id=e.source_id
+  where e.kind in ('REFUND_PAID','UNALLOCATED_BANK_IN') and e.posting_date between $1::date and $2::date
+),
          sales_cf as (
            select
              coalesce(sum(o.subtotal_minor), 0) as gross_sales_subtotal_minor,
@@ -391,19 +410,20 @@ export function erpReports(route: Route) {
            rev.attended_revenue_minor,
            rev.no_show_revenue_minor,
            rev.late_cancel_revenue_minor,
-           sess_cost.teacher_session_cost_minor,
+  case when $3='POSTING' then posted.session_cost else sess_cost.service_cost end teacher_session_cost_minor,
+  posted.base_adj posted_base_adj,
            base_adj.adjustments,base_adj.base_items,
            sales_cf.gross_sales_subtotal_minor,
            sales_cf.coupon_discount_minor,
            sales_cf.net_cash_in_minor,
            sales_cf.cash_in_minor,
            sales_cf.bank_in_minor,
-(select coalesce(sum(l.debit_minor),0) from journal_lines l join journal_entries e on e.id=l.entry_id where e.kind='REFUND_PAID' and l.account='REFUND_PAYABLE' and e.posting_date between $1::date and $2::date) refunds_paid_out_minor,
-           payroll_cf.payroll_paid_out_minor
-         from rev, sess_cost, base_adj, sales_cf, payroll_cf`,
+  refund_cf.*, payroll_cf.payroll_paid_out_minor
+from rev, posted, sess_cost, base_adj, sales_cf, payroll_cf, refund_cf`,
         from,
         to,
-        b.basis,
+        basis,
+        baseBasis,
       );
 
       const recognizedRevenue = toBigInt(row.recognized_revenue_minor);
@@ -414,17 +434,21 @@ export function erpReports(route: Route) {
         recognizedRevenue - attendedRevenue - noShowRevenue - lateCancelRevenue;
 
       const teacherSessionCost = toBigInt(row.teacher_session_cost_minor);
-      let teacherBaseAndAdj = toBigInt(row.adjustments);
+      let teacherBaseAndAdj = toBigInt(
+        baseBasis === "POSTING" ? row.posted_base_adj : row.adjustments,
+      );
       let prorated = false;
       for (const item of row.base_items ?? []) {
         // Differences of cumulative integer allocations preserve every cent
         // when individually queried dates are added back together.
         const amount = toBigInt(item.amount),
           days = BigInt(item.days);
-        const through = (n: number) =>
-          n === 0 ? 0n : allocate(amount, BigInt(n), days);
-        teacherBaseAndAdj += through(item.end) - through(item.start);
-        prorated ||= item.start > 0 || item.end < item.days;
+        const through = (n: bigint) =>
+          n === 0n ? 0n : allocate(amount, n, days);
+        const start = BigInt(item.start),
+          end = BigInt(item.end);
+        teacherBaseAndAdj += through(end) - through(start);
+        prorated ||= start > 0n || end < days;
       }
       const totalPayrollCost = teacherSessionCost + teacherBaseAndAdj;
       const grossProfit = recognizedRevenue - totalPayrollCost;
@@ -436,11 +460,17 @@ export function erpReports(route: Route) {
       const cashIn = toBigInt(row.cash_in_minor);
       const bankIn = toBigInt(row.bank_in_minor);
       const payrollPaidOut = toBigInt(row.payroll_paid_out_minor);
+      const unallocatedIn = toBigInt(row.unallocated_in),
+        cardOut = toBigInt(row.card_out),
+        unallocatedOut = toBigInt(row.unallocated_out),
+        bankOut = toBigInt(row.bank_out);
 
       return {
         from,
         to,
-        basis: b.basis,
+        basis,
+        base_and_adjustment_basis: baseBasis,
+        posted_base_and_adj_minor: toBigInt(row.posted_base_adj).toString(),
         base_salary_prorated: prorated,
         recognized_revenue_minor: recognizedRevenue.toString(),
         attended_revenue_minor: attendedRevenue.toString(),
@@ -459,8 +489,16 @@ export function erpReports(route: Route) {
           cash_in_minor: cashIn.toString(),
           bank_in_minor: bankIn.toString(),
           payroll_paid_out_minor: payrollPaidOut.toString(),
-          refunds_paid_out_minor: toBigInt(
-            row.refunds_paid_out_minor,
+          unallocated_bank_in_minor: unallocatedIn.toString(),
+          card_refunds_paid_minor: cardOut.toString(),
+          unallocated_refunds_paid_minor: unallocatedOut.toString(),
+          bank_refunds_paid_minor: bankOut.toString(),
+          refunds_paid_out_minor: (cardOut + unallocatedOut).toString(),
+          net_bank_movement_minor: (
+            bankIn +
+            unallocatedIn -
+            bankOut -
+            payrollPaidOut
           ).toString(),
         },
       };

@@ -8,6 +8,8 @@ import { get, RequestError, write } from '../api/client'
 import type { Booking, Card, CardPlan, Cohort, CohortEnrollPreview, LedgerEntry, MyCohortEnrollment, Order, Preview, Room, Session, SpecialClass, Waitlist } from '../api/types'
 import Account from '../components/Account.vue'
 import AnnouncementBoard from '../components/AnnouncementBoard.vue'
+import CalendarExport from '../components/CalendarExport.vue'
+import type { CalendarEvent } from '../lib/ics'
 import Badge from '../components/Badge.vue'
 import CalendarBoard from '../components/CalendarBoard.vue'
 import Empty from '../components/Empty.vue'
@@ -15,7 +17,7 @@ import Feedback from '../components/Feedback.vue'
 import Ledger from '../components/Ledger.vue'
 import Modal from '../components/Modal.vue'
 import { dateTime, localInput, money, points, shortId, statusLabel, sum, taipeiISO } from '../lib/format'
-import { matchesRoom, minuteLabel, roomName, roomOptions } from '../lib/calendar'
+import { matchesRoom, minuteLabel, remainingSeats, roomName, roomOptions, taipeiDay } from '../lib/calendar'
 import { autoCancelNotice } from '../lib/autoCancel'
 import { useAction } from '../lib/state'
 
@@ -30,6 +32,16 @@ const cards = ref<Card[]>([])
 const sessions = ref<Session[]>([])
 const rooms = ref<Room[]>([])
 const roomFilter = ref('')
+const teacherFilter = ref('')
+const categoryFilter = ref('')
+const onlyAvailable = ref(false)
+const courses = ref<{ id: string; category: string }[]>([])
+const teacherName = (item: Session) => item.teacher_name || item.guest_teacher_name || ''
+const teacherKey = (item: Session) => item.actual_teacher_id || teacherName(item)
+const courseCategories = computed(() => new Map(courses.value.map(item => [item.id, item.category])))
+const category = (item: Session) => item.course_category || item.category || courseCategories.value.get(item.course_id) || ''
+const categories = computed(() => [...new Set(sessions.value.map(category).filter(Boolean))])
+const teacherChoices = computed(() => [...new Map(sessions.value.filter(teacherName).map(item => [teacherKey(item), teacherName(item)]))])
 const roomChoices = computed(() => roomOptions(sessions.value, rooms.value))
 const bookings = ref<Booking[]>([])
 const waitlist = ref<Waitlist[]>([])
@@ -46,11 +58,14 @@ const cohortPreview = ref<CohortEnrollPreview>()
 const selectedCohort = ref<Cohort>()
 const directTarget = ref<{ kind: 'cohort'; item: Cohort } | { kind: 'special'; item: SpecialClass }>()
 const directCoupon = ref('')
-const tab = ref('cards')
+const tab = ref<'cards' | 'history' | 'buy'>('cards')
+const bookingTab = ref<'upcoming' | 'waiting' | 'history'>('upcoming')
+const confirmedEvent = ref<CalendarEvent>()
+const bookingSuccess = '預約成功，可到「我的預約」查看。'
 const query = ref('')
 const sessionMap = computed(() => new Map(sessions.value.map(item => [item.id, item])))
 const cardMap = computed(() => new Map(cards.value.map(item => [item.id, item])))
-const activeCards = computed(() => cards.value.filter(card => !['EXPIRED', 'ARCHIVED', 'VOID', 'VOIDED', 'INACTIVE', 'ROLLED_OVER'].includes(card.status)))
+const activeCards = computed(() => cards.value.filter(card => !['EXPIRED', 'ARCHIVED', 'VOID', 'VOIDED', 'INACTIVE', 'ROLLED_OVER', 'DEPLETED'].includes(card.status)))
 const balance = computed(() => sum(activeCards.value, card => card.balance_points))
 const reserved = computed(() => sum(cards.value, card => card.reserved_points))
 const expiry = computed(() => activeCards.value
@@ -61,17 +76,42 @@ const dueSoon = computed(() => activeCards.value.filter(card => {
   const left = card.expires_at ? Date.parse(card.expires_at) - Date.now() : Infinity
   return left >= 0 && left <= 30 * 86_400_000 && BigInt(card.balance_points) > 0n
 }))
-const next = computed(() => bookings.value.filter(item => item.status === 'CONFIRMED' && Date.parse(item.starts_at) > Date.now())
-  .sort((a, b) => Date.parse(a.starts_at) - Date.parse(b.starts_at))[0])
+const upcoming = computed(() => bookings.value.filter(item => item.status === 'CONFIRMED' && Date.parse(item.starts_at) > Date.now())
+  .sort((a, b) => Date.parse(a.starts_at) - Date.parse(b.starts_at)))
+const history = computed(() => {
+  const current = new Set(upcoming.value.map(item => item.id))
+  return bookings.value.filter(item => !current.has(item.id)).sort((a, b) => Date.parse(b.starts_at) - Date.parse(a.starts_at))
+})
+const next = computed(() => upcoming.value[0])
+const waiting = computed(() => waitlist.value.filter(item => item.status === 'WAITING'))
+const previousWaitlist = computed(() => waitlist.value.filter(item => item.status !== 'WAITING'))
+const historyCards = computed(() => cards.value.filter(card => !activeCards.value.includes(card)))
+function daysUntilExpiry(card: Card) {
+  if (!card.expires_at || Date.parse(card.expires_at) < Date.now()) return undefined
+  const days = taipeiDay(Date.parse(card.expires_at)) - taipeiDay()
+  return days >= 0 && days <= 7 ? days : undefined
+}
 const visibleSessions = computed(() => {
   const term = query.value.trim().toLowerCase()
   return sessions.value.filter(session => matchesRoom(session, roomFilter.value) &&
-    (!term || [session.name, session.special_title ?? '', session.cohort_name ?? ''].some(v => v.toLowerCase().includes(term))))
-    .map(session => ({ ...session, room_name: roomName(session, rooms.value) }))
+    (!teacherFilter.value || teacherKey(session) === teacherFilter.value) &&
+    (!categoryFilter.value || category(session) === categoryFilter.value) &&
+    (!onlyAvailable.value || remainingSeats(session) > 0) &&
+    (!term || [session.name, session.special_title ?? '', session.cohort_name ?? '', teacherName(session)].some(v => v.toLowerCase().includes(term))))
+    .map(session => ({ ...session, room_name: roomName(session, rooms.value), teacher_name: teacherName(session) }))
     .sort((a, b) => Date.parse(a.starts_at) - Date.parse(b.starts_at))
 })
 function sessionName(id: string, item?: Pick<Booking, 'special_title' | 'course_name'>) {
   return item?.special_title || item?.course_name || sessionMap.value.get(id)?.special_title || sessionMap.value.get(id)?.name || '場次 #' + shortId(id)
+}
+
+function eventFor(item: Booking): CalendarEvent {
+  const session = sessionMap.value.get(item.session_id) ?? (selectedSession.value?.id === item.session_id ? selectedSession.value : undefined)
+  return {
+    id: item.id, title: sessionName(item.session_id, item), teacher: item.teacher_name || (session ? teacherName(session) : ''),
+    room: item.room_name || (session ? roomName(session, rooms.value) : ''),
+    startsAt: item.starts_at, endsAt: item.ends_at, freeCancelUntil: item.free_cancel_until,
+  }
 }
 
 async function refresh() {
@@ -80,6 +120,7 @@ async function refresh() {
     if (['home', 'find', 'cards'].includes(page.value)) tasks.push(get<Card[]>('/me/cards').then(value => { cards.value = value }))
     if (['home', 'find', 'bookings'].includes(page.value)) tasks.push(get<Session[]>('/sessions').then(value => { sessions.value = value }))
     if (page.value === 'find') {
+      tasks.push(get<{ id: string; category: string }[]>('/courses').then(value => { courses.value = value }).catch(() => {}))
       tasks.push(get<Room[]>('/rooms').then(value => { rooms.value = value }).catch(() => {}))
       tasks.push(get<Cohort[]>('/cohorts').then(value => { cohorts.value = value }).catch(() => {}))
       tasks.push(get<MyCohortEnrollment[]>('/me/cohorts').then(value => { myCohorts.value = value }).catch(() => {}))
@@ -137,7 +178,12 @@ function redirectProgramSession(session: Session): boolean {
 function selectSession(session: Session) {
   if (busy.value) return
   if (redirectProgramSession(session)) return
-  if (session.booked_count < session.capacity) return previewBooking(session)
+  if (remainingSeats(session) > 0) return previewBooking(session)
+  if (session.booked_count < session.capacity) {
+    error.value = '剩餘名額暫由未完成付款的訂單保留，請稍後重新整理。'
+    notice.value = ''
+    return
+  }
   selectedSession.value = session
   error.value = ''
   notice.value = ''
@@ -161,10 +207,11 @@ function book() {
   const id = preview.value.session_id
   return run(async () => {
     try {
-      await write('/bookings', { session_id: id })
+      const item = await write<Booking>('/bookings', { session_id: id })
+      confirmedEvent.value = eventFor({ ...preview.value!, ...item, session_id: id })
       preview.value = undefined
       await refresh()
-      notice.value = '預約成功，可到「我的預約」查看。'
+      notice.value = bookingSuccess
     } catch (cause) {
       if (cause instanceof RequestError && cause.code === 'FULL') {
         preview.value = undefined
@@ -309,6 +356,7 @@ function cancelMyOrder(order: Order) {
     <Feedback :busy="load.busy.value" :error="load.error.value" />
     <Feedback v-if="!preview && !cancelBooking && !chosenPlan && !proof" :busy="busy" :error="error" :notice="notice" />
 
+    <section v-if="confirmedEvent && notice === bookingSuccess" class="message success stack" aria-label="預約成功行事曆匯出"><CalendarExport :event="confirmedEvent" /></section>
     <template v-if="page === 'home'">
       <section class="hero">
         <div><span>可用點數</span><strong>{{ points(balance) }}</strong></div>
@@ -331,8 +379,14 @@ function cancelMyOrder(order: Order) {
       </div>
       <template v-if="findTab === 'regular'">
       <label class="search-box"><Search :size="19" /><input v-model="query" type="search" aria-label="搜尋課程名稱" placeholder="搜尋課程名稱" /></label>
+      <div v-if="categories.length" class="actions" aria-label="課程分類">
+        <button type="button" class="chip" :class="{ selected: !categoryFilter }" :aria-pressed="!categoryFilter" @click="categoryFilter = ''">全部分類</button>
+        <button v-for="name in categories" :key="name" type="button" class="chip" :class="{ selected: categoryFilter === name }" :aria-pressed="categoryFilter === name" @click="categoryFilter = name">{{ name }}</button>
+      </div>
       <CalendarBoard :items="visibleSessions" @select="selectSession">
         <template #filters>
+          <label class="calendar-filter">授課老師<select v-model="teacherFilter"><option value="">所有老師</option><option v-for="[id, name] in teacherChoices" :key="id" :value="id">{{ name }}</option></select></label>
+          <label class="check-label"><input v-model="onlyAvailable" type="checkbox" />只看尚有名額</label>
           <label class="calendar-filter"><span>篩選教室</span><select v-model="roomFilter"><option value="">所有教室</option><option v-for="room in roomChoices" :key="room.id" :value="room.id">{{ room.name }}</option></select></label>
         </template>
         <template #list>
@@ -340,11 +394,11 @@ function cancelMyOrder(order: Order) {
         <article v-for="session in visibleSessions" :key="session.id" class="panel session-card">
           <div class="section-head"><span class="quiet"><CalendarDays :size="16" /> {{ dateTime(session.starts_at) }}</span><Badge :value="session.status" /></div>
           <h2>{{ session.special_title || session.name }}</h2>
-          <p>結束 {{ dateTime(session.ends_at) }} · {{ session.room_name }}</p>
+          <p>結束 {{ dateTime(session.ends_at) }} · {{ session.room_name }}<template v-if="session.teacher_name"> · {{ session.teacher_name }}</template></p>
           <p v-if="autoCancelNotice(session)" class="message warning">{{ autoCancelNotice(session) }}</p>
-          <div class="section-head"><strong>{{ points(session.points_cost) }}</strong><span class="quiet">剩餘 {{ Math.max(0, session.capacity - session.booked_count) }} / {{ session.capacity }} 席</span></div>
+          <div class="section-head"><strong>{{ points(session.points_cost) }}</strong><span class="quiet">剩餘 {{ remainingSeats(session) }} / {{ session.capacity }} 席</span></div>
           <button v-if="session.pricing_mode === 'CASH_ONLY'" class="secondary" @click="findTab = 'programs'">專屬直購（前往特別課專區）</button>
-          <button v-else-if="session.booked_count >= session.capacity" class="secondary" :disabled="busy" @click="selectSession(session)">查看候補</button>
+          <button v-else-if="remainingSeats(session) === 0" class="secondary" :disabled="busy" @click="selectSession(session)">查看候補</button>
           <button v-else class="primary" :disabled="busy" @click="previewBooking(session)">預約預覽 <ArrowRight :size="17" /></button>
         </article>
       </div>
@@ -426,16 +480,22 @@ function cancelMyOrder(order: Order) {
     </template>
 
     <template v-else-if="page === 'bookings'">
-      <section class="panel stack"><h2>預約紀錄</h2>
-        <Empty v-if="!bookings.length && !load.busy.value" text="沒有預約紀錄" />
-        <article v-for="item in bookings" :key="item.id" class="session-row">
+      <div class="tabs" aria-label="預約分類">
+        <button type="button" :class="{ active: bookingTab === 'upcoming' }" @click="bookingTab = 'upcoming'">即將上課</button>
+        <button type="button" :class="{ active: bookingTab === 'waiting' }" @click="bookingTab = 'waiting'">候補中</button>
+        <button type="button" :class="{ active: bookingTab === 'history' }" @click="bookingTab = 'history'">歷史紀錄</button>
+      </div>
+      <section v-if="bookingTab !== 'waiting'" class="panel stack"><h2>{{ bookingTab === 'upcoming' ? '即將上課' : '歷史預約' }}</h2>
+        <Empty v-if="!(bookingTab === 'upcoming' ? upcoming : history).length && !load.busy.value" text="沒有預約紀錄" />
+        <article v-for="item in bookingTab === 'upcoming' ? upcoming : history" :key="item.id" class="session-row">
           <CalendarDays :size="21" /><div><h3>{{ sessionName(item.session_id, item) }}</h3><p>{{ dateTime(item.starts_at) }}<template v-if="item.room_name"> · {{ item.room_name }}</template> · {{ points(item.points_charged) }}</p><small>免費取消至 {{ dateTime(item.free_cancel_until) }}</small></div>
-          <div class="row-end"><Badge :value="item.status" /><button v-if="item.status === 'CONFIRMED'" class="secondary small" :disabled="busy" @click="cancelBooking = item; error = ''">取消預約</button></div>
+          <div class="row-end"><Badge :value="item.status" /><button v-if="bookingTab === 'upcoming'" class="secondary small" :disabled="busy" @click="cancelBooking = item; error = ''">取消預約</button></div>
+          <CalendarExport v-if="bookingTab === 'upcoming'" class="booking-calendar" :event="eventFor(item)" />
         </article>
       </section>
-      <section class="panel stack"><h2>候補紀錄</h2>
-        <Empty v-if="!waitlist.length && !load.busy.value" text="沒有候補紀錄" />
-        <article v-for="item in waitlist" :key="item.id" class="session-row">
+      <section v-if="bookingTab === 'waiting' || (bookingTab === 'history' && previousWaitlist.length)" class="panel stack"><h2>{{ bookingTab === 'waiting' ? '候補中' : '歷史候補' }}</h2>
+        <Empty v-if="!waiting.length && !load.busy.value" text="沒有候補紀錄" />
+        <article v-for="item in bookingTab === 'waiting' ? waiting : previousWaitlist" :key="item.id" class="session-row">
           <Clock3 :size="21" /><div><h3>{{ sessionName(item.session_id) }}</h3><p>順位 {{ item.queue_no }}</p></div>
           <div class="row-end"><Badge :value="item.status" /><button v-if="item.status === 'WAITING'" class="secondary small" :disabled="busy" @click="leave(item)">退出候補</button></div>
         </article>
@@ -443,15 +503,16 @@ function cancelMyOrder(order: Order) {
     </template>
 
     <template v-else-if="page === 'cards'">
-      <div class="tabs"><button type="button" :class="{ active: tab === 'cards' }" @click="tab = 'cards'">課卡列表</button><button type="button" :class="{ active: tab === 'buy' }" @click="tab = 'buy'"><Plus :size="16" /> 購買課卡</button></div>
-      <div v-if="tab === 'cards'" class="card-grid">
-        <article v-for="card in cards" :key="card.id" class="panel session-card">
+      <div class="tabs"><button type="button" :class="{ active: tab === 'cards' }" @click="tab = 'cards'">使用中／未開卡</button><button type="button" :class="{ active: tab === 'history' }" @click="tab = 'history'">歷史課卡</button><button type="button" :class="{ active: tab === 'buy' }" @click="tab = 'buy'"><Plus :size="16" /> 購買課卡</button></div>
+      <div v-if="tab !== 'buy'" class="card-grid">
+        <article v-for="card in tab === 'cards' ? activeCards : historyCards" :key="card.id" class="panel session-card">
           <div class="section-head"><h2>{{ card.plan_snapshot?.name ?? '課卡 #' + shortId(card.id) }}</h2><Badge :value="card.status" /></div>
+          <span v-if="tab === 'cards' && daysUntilExpiry(card) !== undefined" class="badge warning">剩 {{ daysUntilExpiry(card) }} 天</span>
           <div class="metrics two"><div><small>可用</small><strong>{{ points(card.balance_points) }}</strong></div><div><small>待核銷</small><strong>{{ points(card.reserved_points) }}</strong></div></div>
           <dl class="details"><dt>生效時間</dt><dd>{{ dateTime(card.valid_from) }}</dd><dt>啟用期限</dt><dd>{{ dateTime(card.activate_by) }}</dd><dt>到期時間</dt><dd>{{ dateTime(card.expires_at) }}</dd></dl>
           <button class="secondary" @click="viewLedger(card)">查看點數流水</button>
         </article>
-        <Empty v-if="!cards.length && !load.busy.value" text="目前還沒有課卡"><button class="primary" @click="tab = 'buy'">選購課卡</button></Empty>
+        <Empty v-if="!(tab === 'cards' ? activeCards : historyCards).length && !load.busy.value"  :text="tab === 'history' ? '目前沒有歷史課卡' : '目前還沒有可用課卡'"><button v-if="tab === 'cards'" class="primary" @click="tab = 'buy'">選購課卡</button></Empty>
       </div>
       <template v-else>
         <div class="card-grid">

@@ -1,7 +1,7 @@
 import type { AutoCancelSettings, Room, Session } from '../api/types'
 
 export type CalendarItem = AutoCancelSettings & Pick<Session, 'id' | 'name' | 'starts_at' | 'ends_at' | 'status'> &
-  Partial<Pick<Session, 'points_cost' | 'capacity' | 'booked_count' | 'room_id' | 'room_name' | 'session_kind' | 'special_title' | 'pricing_mode'>>
+  Partial<Pick<Session, 'points_cost' | 'capacity' | 'booked_count' | 'active_holds' | 'teacher_name' | 'room_id' | 'room_name' | 'session_kind' | 'special_title' | 'pricing_mode'>>
 export interface CalendarLeave { id: string; starts_at: string; ends_at: string; label: string }
 export interface CalendarSlot { startsAt: string; endsAt: string; roomId?: string | null }
 
@@ -40,6 +40,8 @@ export function roomOptions(items: Pick<Session, 'room_id' | 'room_name'>[], roo
   }
   return [...choices].map(([id, name]) => ({ id, name }))
 }
+export const remainingSeats = (item: { capacity: number; booked_count: number; active_holds?: number }) =>
+  Math.max(0, item.capacity - item.booked_count - (item.active_holds ?? 0))
 export const matchesRoom = (item: Pick<Session, 'room_id'>, filter: string) =>
   !filter || filter === (item.room_id || 'unassigned')
 export function segments<T extends { starts_at: string; ends_at: string }>(items: T[], day: number) {

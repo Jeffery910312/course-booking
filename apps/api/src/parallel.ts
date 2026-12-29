@@ -1,8 +1,9 @@
 import { units, formatUnits } from "@booking/shared";
-import { z, empty, str, fail, json, type Route } from "./core.ts";
+import { z, empty, str, fail, json, type Route, type Sql } from "./core.ts";
 import { read } from "./sales.ts";
 
 export type ParallelCheckStatus = "CLEAN" | "DRIFT_DETECTED";
+export type CutoverGrade = "NOT_READY" | "OPERATIONAL_CLEAN" | "CUTOVER_VERIFIED";
 export type CompareClassification =
   | "IDENTITY_CONFLICT"
   | "VALUE_DRIFT"
@@ -161,7 +162,7 @@ function valueFields(legacy: bigint, current: bigint) {
   };
 }
 
-function parseValue(row: Record<string, string>, prefix: "remaining" | "reserved", scale: "TWD" | "MINOR", line: number) {
+function parseValue(row: Record<string, string | undefined>, prefix: "remaining" | "reserved", scale: "TWD" | "MINOR", line: number) {
   const minor = prefix + "_value_minor";
   const amount = prefix + "_value";
   if (row[minor]?.trim() && row[amount]?.trim()) {
@@ -218,6 +219,135 @@ const SUMMARY_COLS = `
   note
 `;
 
+const comparisonColumns = [
+  "email", "legacy_id", "name", "remaining_points", "reserved_points",
+  "remaining_value", "remaining_value_minor", "reserved_value", "reserved_value_minor",
+];
+
+function readComparison(csv: string, mapping: Record<string, string>) {
+  const rows = read({ csv, mapping: {} });
+  const mapped = Object.entries(mapping);
+  if (!mapped.length) return rows;
+
+  const used = new Set(Object.values(mapping));
+  for (const key of comparisonColumns) {
+    if (!Object.hasOwn(mapping, key) && Object.hasOwn(rows[0], key) && !used.has(key)) {
+      mapped.push([key, key]);
+    }
+  }
+  return rows.map((row) => Object.fromEntries(mapped.map(([key, header]) => [
+    key, Object.hasOwn(row, header) ? row[header] : undefined,
+  ])));
+}
+
+interface CutoverDay {
+  source: string;
+  status: ParallelCheckStatus;
+  points_diff: string;
+  points_scale: string | null;
+  value_scale: string | null;
+  include_reserved: boolean;
+  value_checked: boolean;
+  value_diff_minor: unknown;
+  identity_conflict_count: unknown;
+  has_value_drift: boolean;
+  age_days: number;
+}
+
+function cleanDay(day: CutoverDay) {
+  return day.status === "CLEAN" && day.points_diff === "0" &&
+    (day.identity_conflict_count === null || day.identity_conflict_count === 0);
+}
+
+function verifiedDay(day: CutoverDay) {
+  return cleanDay(day) && day.identity_conflict_count === 0 && day.include_reserved &&
+    day.value_checked && day.value_diff_minor === "0" && !day.has_value_drift &&
+    (day.points_scale === "DECIMAL" || day.points_scale === "UNITS") &&
+    (day.value_scale === "TWD" || day.value_scale === "MINOR");
+}
+
+async function cutoverStatus(s: Sql) {
+  const { daily, reconciliation } = await s.one(
+    `with daily as (
+       select distinct on (check_date)
+         source, status, points_diff::text as points_diff,
+         report->'options'->>'points_scale' as points_scale,
+         report->'options'->>'value_scale' as value_scale,
+         coalesce(report->'options'->'include_reserved' = 'true'::jsonb, false) as include_reserved,
+         coalesce(report->'value_checked' = 'true'::jsonb, false) as value_checked,
+         report->'value_diff_minor' as value_diff_minor,
+         report->'identity_conflict_count' as identity_conflict_count,
+         coalesce(report->'value_drift_count' <> '0'::jsonb, false)
+           or coalesce(report->>'value_diff_minor' <> '0', false)
+           or jsonb_path_exists(report, '$.items[*] ? (@.value_diff_minor != "0")') as has_value_drift,
+         (current_timestamp at time zone 'Asia/Taipei')::date - check_date as age_days
+       from parallel_sync_checks
+       order by check_date desc, created_at desc, id desc
+       limit 365
+     ), recon as (
+       select id, result, created_at,
+         created_at between current_timestamp - interval '24 hours' and current_timestamp as fresh
+       from reconciliation_runs order by created_at desc, id desc limit 1
+     )
+     select coalesce((select json_agg(daily order by age_days) from daily), '[]'::json) as daily,
+       (select row_to_json(recon) from recon) as reconciliation`,
+  );
+  const days: CutoverDay[] = daily;
+  const latest = days[0];
+  const fresh = latest && latest.age_days >= 0 && latest.age_days <= 1;
+  const streak: CutoverDay[] = [];
+  if (fresh) {
+    for (const [index, day] of days.entries()) {
+      if (day.age_days !== latest.age_days + index || !cleanDay(day) ||
+          day.source !== latest.source || day.include_reserved !== latest.include_reserved ||
+          day.points_scale !== latest.points_scale || day.value_scale !== latest.value_scale) break;
+      streak.push(day);
+    }
+  }
+  const firstIncompleteDay = streak.findIndex((day) => !verifiedDay(day));
+  const consecutiveCutoverDays = firstIncompleteDay < 0 ? streak.length : firstIncompleteDay;
+  const cutover_blockers: string[] = [];
+
+  if (!reconciliation) cutover_blockers.push("RECONCILIATION_MISSING");
+  else if (reconciliation.result !== "PASS") cutover_blockers.push("RECONCILIATION_FAILED");
+  else if (!reconciliation.fresh) cutover_blockers.push("RECONCILIATION_STALE");
+
+  if (!latest) cutover_blockers.push("NO_PARALLEL_CHECKS");
+  else if (!cleanDay(latest)) cutover_blockers.push("LATEST_CHECK_HAS_DRIFT");
+  else if (!fresh) cutover_blockers.push("PARALLEL_CHECK_STALE");
+  else if (streak.length < 3) cutover_blockers.push("CONSECUTIVE_CLEAN_DAYS_BELOW_3");
+
+  if (fresh) {
+    const requiredDays = days.filter((day) => day.age_days < latest.age_days + 3);
+    if (requiredDays.some((day) => !day.value_checked)) cutover_blockers.push("VALUE_NOT_CHECKED");
+    if (requiredDays.some((day) => !day.include_reserved)) cutover_blockers.push("RESERVED_NOT_INCLUDED");
+    if (requiredDays.some((day) => day.has_value_drift)) cutover_blockers.push("VALUE_DRIFT_PRESENT");
+    if (requiredDays.some((day) => Number(day.identity_conflict_count) > 0)) {
+      cutover_blockers.push("IDENTITY_CONFLICT_PRESENT");
+    }
+  }
+  if (consecutiveCutoverDays < 3) cutover_blockers.push("CONSECUTIVE_CUTOVER_DAYS_BELOW_3");
+
+  const cutover_grade: CutoverGrade = cutover_blockers.length === 0
+    ? "CUTOVER_VERIFIED"
+    : streak.length >= 3 && streak.slice(0, 3).some((day) => !day.value_checked || !day.include_reserved)
+      ? "OPERATIONAL_CLEAN"
+      : "NOT_READY";
+
+  return {
+    latest_reconciliation: reconciliation && {
+      id: String(reconciliation.id),
+      result: String(reconciliation.result),
+      created_at: new Date(reconciliation.created_at).toISOString(),
+    },
+    consecutive_clean_days: streak.length,
+    consecutive_cutover_days: consecutiveCutoverDays,
+    cutover_grade,
+    cutover_ready: cutover_grade === "CUTOVER_VERIFIED",
+    cutover_blockers,
+  };
+}
+
 export function parallel(route: Route) {
   // 1. Parallel Run Dashboard Status
   route("GET", "/admin/parallel/status", "ADMIN", empty, async ({ s }) => {
@@ -254,12 +384,7 @@ export function parallel(route: Route) {
        from student_stat, card_stat, booking_stat`,
     );
 
-    const reconRow = await s.maybe(
-      `select id, result, created_at
-       from reconciliation_runs
-       order by created_at desc, id desc
-       limit 1`,
-    );
+    const cutover = await cutoverStatus(s);
 
     const recentRows = await s.rows(
       `select ${SUMMARY_COLS}
@@ -268,99 +393,12 @@ export function parallel(route: Route) {
        limit 10`,
     );
 
-    const dailyRows = await s.rows(
-      `with today_ref as (
-         select (current_timestamp at time zone 'Asia/Taipei')::date as taipei_today
-       ),
-       daily as (
-         select distinct on (check_date)
-           check_date,
-           source,
-           coalesce(report->'options'->>'include_reserved', 'false') as include_reserved,
-           status,
-           points_diff
-         from parallel_sync_checks
-         order by check_date desc, created_at desc, id desc
-       )
-       select
-         d.check_date,
-         d.source,
-         d.include_reserved,
-         d.status,
-         d.points_diff,
-         (t.taipei_today - d.check_date) as age_days,
-         (lag(d.check_date) over (order by d.check_date desc) - d.check_date) as day_gap
-       from daily d
-       cross join today_ref t
-       order by d.check_date desc
-       limit 365`,
-    );
-
-    let consecutiveCleanDays = 0;
-    let latestAgeDays: number | null = null;
-    let latestClean = false;
-    if (dailyRows.length > 0) {
-      const first = dailyRows[0];
-      latestAgeDays = Number.parseInt(String(first.age_days), 10);
-      latestClean =
-        first.status === "CLEAN" && toBigInt(first.points_diff) === 0n;
-      const isFresh = latestAgeDays >= 0 && latestAgeDays <= 1;
-      if (latestClean && isFresh) {
-        const refSource = String(first.source);
-        const refIncludeReserved = String(first.include_reserved);
-        consecutiveCleanDays = 1;
-        for (let i = 1; i < dailyRows.length; i++) {
-          const r = dailyRows[i];
-          const isClean =
-            r.status === "CLEAN" && toBigInt(r.points_diff) === 0n;
-          if (!isClean) break;
-          if (Number.parseInt(String(r.day_gap), 10) !== 1) break;
-          if (String(r.source) !== refSource) break;
-          if (String(r.include_reserved) !== refIncludeReserved) break;
-          consecutiveCleanDays++;
-        }
-      }
-    }
-
     const totalAvailablePoints = toBigInt(live.total_available_points);
     const totalReservedPoints = toBigInt(live.total_reserved_points);
     const totalPoints = totalAvailablePoints + totalReservedPoints;
     const totalDeferredMinor = toBigInt(live.total_deferred_minor);
 
-    const latestReconciliation = reconRow
-      ? {
-          id: String(reconRow.id),
-          result: String(reconRow.result),
-          created_at: toIsoTimestamp(reconRow.created_at),
-        }
-      : null;
-
-    const reconFresh =
-      latestReconciliation !== null &&
-      latestReconciliation.result === "PASS" &&
-      Date.now() - Date.parse(latestReconciliation.created_at) <= 24 * 3600000;
-
-    const cutover_blockers: string[] = [];
-    if (!latestReconciliation) {
-      cutover_blockers.push("RECONCILIATION_MISSING");
-    } else if (latestReconciliation.result !== "PASS") {
-      cutover_blockers.push("RECONCILIATION_FAILED");
-    } else if (!reconFresh) {
-      cutover_blockers.push("RECONCILIATION_STALE");
-    }
-    if (dailyRows.length === 0) {
-      cutover_blockers.push("NO_PARALLEL_CHECKS");
-    } else if (!latestClean) {
-      cutover_blockers.push("LATEST_CHECK_HAS_DRIFT");
-    } else if (latestAgeDays === null || latestAgeDays < 0 || latestAgeDays > 1) {
-      cutover_blockers.push("PARALLEL_CHECK_STALE");
-    } else if (consecutiveCleanDays < 3) {
-      cutover_blockers.push("CONSECUTIVE_CLEAN_DAYS_BELOW_3");
-    }
-
     const recentChecks = recentRows.map(formatSummary);
-    const latestCheck = recentChecks[0] ?? null;
-    const cutoverReady = cutover_blockers.length === 0;
 
     return {
       taipei_today: String(live.taipei_today),
@@ -373,11 +411,8 @@ export function parallel(route: Route) {
         total_deferred_minor: totalDeferredMinor.toString(),
         upcoming_bookings_count: toCount(live.upcoming_bookings_count),
       },
-      latest_reconciliation: latestReconciliation,
-      latest_check: latestCheck,
-      consecutive_clean_days: consecutiveCleanDays,
-      cutover_ready: cutoverReady,
-      cutover_blockers,
+      latest_check: recentChecks[0] ?? null,
+      ...cutover,
       recent_checks: recentChecks,
     };
   });
@@ -389,7 +424,7 @@ export function parallel(route: Route) {
     "ADMIN",
     compareSchema,
     async ({ s, u }, b) => {
-      const rawRows = read({ csv: b.csv, mapping: b.mapping });
+      const rawRows = readComparison(b.csv, b.mapping);
       const valueChecked = ["remaining_value", "remaining_value_minor"].some(
         (key) => rawRows[0][key] !== undefined,
       );
@@ -736,6 +771,7 @@ export function parallel(route: Route) {
       return {
         ...formatSummary(saved),
         report: saved.report,
+        ...await cutoverStatus(s),
       };
     },
   );

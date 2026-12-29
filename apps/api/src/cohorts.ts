@@ -1,3 +1,4 @@
+import { cancelDirectOrders } from "./sales.ts";
 import { randomUUID } from "node:crypto";
 import { allocate, twqr, calculateCouponDiscount } from "@booking/shared";
 import {
@@ -544,7 +545,7 @@ export async function fulfillSpecialSessionOrder(
   return reserveSession(c, a, studentId, { dedicatedCardId: cardId });
 }
 
-async function listCohorts(s: Sql, publicOnly: boolean) {
+async function listCohorts(s: Sql, publicOnly: boolean, upcomingOnly = false) {
   const rows = await s.rows(
     `select
        co.*,
@@ -570,7 +571,7 @@ async function listCohorts(s: Sql, publicOnly: boolean) {
      from class_sessions a
      join courses c on c.id = a.course_id
      left join course_price_rules p on p.course_id = a.course_id and p.teacher_id = a.scheduled_teacher_id
-     where a.cohort_id = any($1::uuid[])
+     where a.cohort_id = any($1::uuid[]) ${upcomingOnly ? "and a.status='PUBLISHED' and a.starts_at>now()" : ""}
      order by a.starts_at asc, a.id asc`,
     ids,
   );
@@ -627,7 +628,79 @@ async function listSpecialClasses(s: Sql, publicOnly: boolean) {
   }));
 }
 
+export const underMinimum = `select co.*, roster.enrolled_count, first_session.starts_at first_starts_at
+      from cohorts co
+      cross join lateral (select count(*)::int enrolled_count from cohort_enrollments
+        where cohort_id=co.id and status='ENROLLED') roster
+      cross join lateral (select min(starts_at) starts_at from class_sessions
+        where cohort_id=co.id and status<>'CANCELLED') first_session
+      where co.status='OPEN' and roster.enrolled_count<co.min_students
+        and coalesce(co.enrollment_deadline,first_session.starts_at-interval '24 hours')<=now()
+      order by first_session.starts_at,co.id`;
+
+const publicPricing = [
+  "pricing_mode",
+  "direct_price_minor",
+  "early_bird_price_minor",
+  "early_bird_until",
+  "active_direct_price_minor",
+  "is_early_bird",
+];
+const publicSession = [
+  "id",
+  "starts_at",
+  "ends_at",
+  "capacity",
+  "points_cost",
+  "booked_count",
+  "session_kind",
+  "cohort_id",
+];
+function pick(row: Record<string, unknown>, keys: string[]) {
+  return Object.fromEntries(keys.map((k) => [k, row[k]]));
+}
+
 export function cohorts(route: Route) {
+  route("GET", "/public/cohorts", "PUBLIC", empty, async ({ s }) =>
+    (await listCohorts(s, true, true)).map((co) => ({
+      ...pick(co, [
+        "id",
+        "name",
+        "description",
+        "course_name",
+        "teacher_name",
+        "room_name",
+        "capacity",
+        "min_students",
+        "total_points",
+        "enrollment_deadline",
+        "allow_drop_in",
+        "enrolled_count",
+        "remaining_seats",
+        ...publicPricing,
+      ]),
+      sessions: co.sessions.map((a: Record<string, unknown>) =>
+        pick(a, publicSession),
+      ),
+    })),
+  );
+  route("GET", "/public/special-classes", "PUBLIC", empty, async ({ s }) =>
+    (await listSpecialClasses(s, true)).map((a) =>
+      pick(a, [
+        ...publicSession,
+        ...publicPricing,
+        "course_name",
+        "teacher_name",
+        "room_name",
+        "special_title",
+        "special_description",
+        "guest_teacher_name",
+        "active_holds",
+        "remaining_seats",
+      ]),
+    ),
+  );
+
   route("GET", "/me/cohorts", "STUDENT", empty, ({ s, u }) =>
     s.rows(
       `select e.*,c.name,c.status cohort_status,c.start_date,c.end_date from cohort_enrollments e join cohorts c on c.id=e.cohort_id where e.student_id=$1 order by e.created_at desc`,
@@ -709,15 +782,7 @@ export function cohorts(route: Route) {
     listCohorts(s, false),
   );
   route("GET", "/admin/cohorts/under-minimum", "ADMIN", empty, ({ s }) =>
-    s.rows(`select co.*, roster.enrolled_count, first_session.starts_at first_starts_at
-      from cohorts co
-      cross join lateral (select count(*)::int enrolled_count from cohort_enrollments
-        where cohort_id=co.id and status='ENROLLED') roster
-      cross join lateral (select min(starts_at) starts_at from class_sessions
-        where cohort_id=co.id and status<>'CANCELLED') first_session
-      where co.status='OPEN' and roster.enrolled_count<co.min_students
-        and coalesce(co.enrollment_deadline,first_session.starts_at-interval '24 hours')<=now()
-      order by first_session.starts_at,co.id`),
+    s.rows(underMinimum),
   );
   route(
     "GET",
@@ -1159,6 +1224,7 @@ export function cohorts(route: Route) {
 
       return {
         cohort_id: ref,
+        ...(await cancelDirectOrders(c, ref, null)),
         cancelled_sessions: cancelled_session_ids.length,
         cancelled_session_ids,
       };

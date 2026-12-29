@@ -130,6 +130,10 @@ function closePeriod(row: Row) {
   <Modal v-if="precheckPeriod" :title="'月結關帳前置檢查 — ' + precheckPeriod.period_start" @close="precheckPeriod = undefined">
     <Feedback :busy="precheckAction.busy.value" :error="precheckAction.error.value" />
     <template v-if="precheckData">
+        <div v-if="precheckData.unmatched_bank_entries || precheckData.needs_refund_review_orders" class="message warning">
+          <p v-if="precheckData.unmatched_bank_entries">本期尚有 {{ precheckData.unmatched_bank_entries }} 筆未配對銀行入帳。</p>
+          <p v-if="precheckData.needs_refund_review_orders">本期尚有 {{ precheckData.needs_refund_review_orders }} 筆訂單待退費審查。</p>
+        </div>
       <div class="message" :class="precheckData.can_close ? 'success' : 'error'">
         <strong>{{ precheckData.can_close ? '全部 6 項關帳預檢皆已通過，可執行月結關帳。' : '尚有未完成項目阻擋關帳，請先處理以下紅字項目：' }}</strong>
       </div>

@@ -4,6 +4,7 @@ import { needsReauth } from './financeRoutes'
 
 const messages: Record<string, string> = {
   INVALID: '資料格式有誤，請確認欄位。',
+  INVALID_PASSWORD: '目前密碼不正確，請重新輸入',
   UNAUTHORIZED: '帳號、密碼有誤，或登入已逾時。',
   FORBIDDEN: '目前帳號沒有執行這項操作的權限。',
   CSRF: '登入驗證已更新，請再送出一次。',
@@ -87,11 +88,9 @@ async function request<T>(path: string, method: Method, body?: string, key?: str
     if (csrfToken) headers.set('X-CSRF-Token', csrfToken)
     if (key) headers.set('Idempotency-Key', key)
     if (password !== undefined) {
-      try {
-        headers.set('X-Reauth-Password', password)
-      } catch {
-        throw new RequestError('INVALID', 400, '管理員密碼含有無法經 HTTP 標頭傳送的字元。')
-      }
+      const bytes = new TextEncoder().encode(password)
+      headers.set('X-Reauth-Password-B64', btoa(Array.from(bytes, byte => String.fromCharCode(byte)).join('')))
+      if (/^[\x20-\x7e]+$/.test(password) && password === password.trim()) headers.set('X-Reauth-Password', password)
     }
   }
 
@@ -115,6 +114,9 @@ async function request<T>(path: string, method: Method, body?: string, key?: str
     }
   }
   const error = await response.json().catch(() => ({})) as { error?: string; message?: string }
+  if (path === '/me/password' && method === 'POST' && response.status === 401 && error.error === 'UNAUTHORIZED' && error.message === 'INVALID_PASSWORD') {
+    throw new RequestError('INVALID_PASSWORD', 401)
+  }
   if (error.error === 'FENCED') maintenance.value = true
   if (response.status === 401 && path !== '/me' && !path.startsWith('/auth/')) sessionLost?.()
   throw new RequestError(error.error ?? 'INTERNAL', response.status, error.message)
@@ -137,7 +139,7 @@ export async function previewCsv(kind: string) {
 }
 
 async function execute<T>(path: string, method: WriteMethod, body: string, key?: string): Promise<T> {
-  const requiresPassword = needsReauth(method, path)
+  const requiresPassword = needsReauth(method, path, JSON.parse(body))
   let passwordMessage: string | undefined
   let csrfRefreshed = false
   while (true) {

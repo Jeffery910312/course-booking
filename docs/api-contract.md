@@ -1,4 +1,4 @@
-# Course Booking v0.2 後端 API 合約
+# Course Booking v0.4.0 後端 API 合約
 
 本版單一營運組織，單筆訂單一張卡。所有路徑以 `/api/v1` 開頭，健康檢查除外。前端部署使用同源相對路徑。Vite 開發時將 /api 與 /health proxy 到 http://127.0.0.1:3000。API 偵測到 apps/web/dist/index.html 時同埠提供 SPA，前端更新後重啟後端。
 
@@ -41,7 +41,8 @@ Node.js 24.22.1。未設定 DATABASE_URL 時以本機一般使用者啟動 Postg
 
 * JSON UTF-8，直接回傳物件或陣列，不包 data。成功 200。時間採 ISO 8601 含 Z 或 offset，最多毫秒，日期 YYYY-MM-DD。區間 [start,end)，課卡截止時間包含端點。id 為 UUID。全版金額為「分」、點數為「百分之一點」的十進位字串，例如 8000 元為 "800000"，半點為 "50"，絕不轉 JS Number。人數、分鐘、門檻及基點為整數。
 * 登入後 fetch 使用 credentials: 'include'，Cookie sid 為 HttpOnly、SameSite=Lax，預設 12 小時。重整時 GET /me 取得 csrfToken。所有已登入的 POST、PATCH、DELETE 帶 X-CSRF-Token。除 /auth/* 外寫入一律帶 Idempotency-Key（8–128 字元英數及 -_.:，建議 crypto.randomUUID()）。同一操作重送需沿用同一 Key、URL 與完整 JSON，新操作要換 Key。預覽也使用新 Key。請求內容不同重用 Key 回 409。
-* 下表 A 為 ADMIN，F 為 ADMIN 且寫入另帶 X-Reauth-Password（現場輸入管理員密碼，禁止存 localStorage 或 log），T 為 TEACHER，S 為 STUDENT，U 為任一已登入身分。GET 不需二次驗證。空 body 用 {}。無篩選參數的 GET 不接受額外 query。
+* 下表 A 為依資源授權的管理端點，F 為依資源授權且寫入須重驗密碼的管理端點，T 為 TEACHER，S 為 STUDENT，U 為任一已登入身分。GET 不需二次驗證。重驗密碼可用 `X-Reauth-Password-B64`（以 UTF-8 編碼密碼後做標準 Base64）或相容標頭 `X-Reauth-Password`，只在 HTTPS 傳送，不持久保存或寫入 log。空 body 用 {}。無篩選參數的 GET 不接受額外 query。
+* 角色授權與重驗密碼是兩道獨立檢查。F 標示端點需要重驗密碼，實際可操作角色由路徑及資料範圍決定。若同時帶兩種密碼標頭，以 `X-Reauth-Password-B64` 為準。格式錯誤或密碼不符回 403 `REAUTH`。
 * 錯誤格式 {error,message?}。400 INVALID / IDEMPOTENCY_REQUIRED，401 UNAUTHORIZED，403 FORBIDDEN / REAUTH / CSRF，404 NOT_FOUND（也可能是對象狀態不可操作），409 CONFLICT / FULL / INSUFFICIENT_POINTS / IDEMPOTENCY_CONFLICT / PERIOD_CLOSED，429 RATE_LIMIT，503 FENCED，500 INTERNAL。503 不得離線承諾成功。未知提交結果先用原 Key 查回，授權及 CSRF 仍會重驗。
 * 所有業務資料表列通常含 id、created_at。以下列出 UI 需要的欄位，? 表示可省略，可空外鍵回 null。除特別標示外，建立或修改回單筆，列表回陣列。
 
@@ -60,6 +61,34 @@ const result = await fetch('/api/v1/bookings', {
 })
 ```
 
+### 管理角色與重驗密碼矩陣
+
+| 作業 | 可用角色 | 重驗密碼 |
+|---|---|---|
+| 營運儀表板 | ADMIN、OPS_ADMIN、FINANCE_ADMIN、SYSTEM_ADMIN。金額由 ADMIN／FINANCE_ADMIN 查看 | 無 |
+| 排課、名冊、眷屬、代點名與代完課、一般代客預約／取消／候補 | ADMIN、OPS_ADMIN；名冊的指定財務查閱亦開放 FINANCE_ADMIN | 一般作業無；停課退點、期班／特別課等標 F 作業須重驗 |
+| 代取消並免收遲取消費 | ADMIN、FINANCE_ADMIN | 有，僅 `waive_late_fee=true` |
+| 櫃檯代建單與預覽 | ADMIN、OPS_ADMIN、FINANCE_ADMIN | 無 |
+| 一鍵現金開卡、退款、銀行核帳、薪資與月結寫入 | ADMIN、FINANCE_ADMIN | 有 |
+| 認領碼核發 | ADMIN、OPS_ADMIN、SYSTEM_ADMIN | 有 |
+| 調整角色／停權／管理員重設密碼 | ADMIN、SYSTEM_ADMIN，受目標帳號限制 | 有 |
+| 並行對帳／批次遷移 | ADMIN、SYSTEM_ADMIN | 並行比對無；標 F 的遷移寫入有 |
+| 公告管理／通知派送 | 公告為 ADMIN、OPS_ADMIN；通知派送另開放 SYSTEM_ADMIN | 無 |
+
+多角色帳號合併授權，但每次操作仍須通過資料歸屬與狀態檢查。角色或停權操作會保護最後一個 ACTIVE 的 ADMIN；SYSTEM_ADMIN 無權管理或授予 ADMIN。授課者的名單及出勤維護僅限本人實際授課場次。
+
+### 免登入公開查詢
+
+以下端點使用 `/api/v1` 前綴，無 query 參數。每支公開 GET 依請求來源 IP 限流 120 次／分鐘，超過回 429。公開清單僅提供展示資訊，預約、報名或購卡需使用登入後的 API。
+
+| 方法及路徑 | 回傳範圍 |
+|---|---|
+| GET /public/sessions | 已發布且未開課的有效場次。含場次 ID、時間、容量、剩餘席位、課程／教室／師資名稱、點數及適用的特別課和早鳥欄位 |
+| GET /public/card-plans | 啟用中的 GENERAL 方案。含名稱、價格、點數、分類、啟用方式及效期設定 |
+| GET /public/teachers | 啟用師資的 `id,name,specialties` |
+| GET /public/cohorts | OPEN 且有未來已發布場次的期班。含簡介、課程／師資／教室、容量、報名截止、價格、剩餘席位及精簡 `sessions[]` |
+| GET /public/special-classes | 已發布且未開課的特別課。含簡介、客座師資、時間、課程／教室、點數、直購／早鳥價與剩餘席位 |
+
 ## 認證、名冊與排課
 
 |方法及路徑|權限|輸入 → 回應|
@@ -67,6 +96,11 @@ const result = await fetch('/api/v1/bookings', {
 |POST /auth/login|公開|email,password → {user,csrfToken}，user 含 id,email,roles[],teacher_id,student_id|
 |GET /me|U|同登入回應|
 |POST /auth/logout|U|{} → {ok:true}|
+|POST /auth/logout-all|U|{} → `{ok,revoked_sessions}`，撤銷本人所有登入工作階段|
+|POST /me/password|U|`{current_password,new_password}`，新密碼 12–256 字元。須 CSRF 與 Idempotency-Key → `{ok,revoked_sessions}`，撤銷其他裝置工作階段，保留目前裝置|
+|POST /admin/users/:id/reset-password|F|`{reason}` → 核發一次性重設碼並撤銷目標工作階段。同 Key 重送不再回傳明碼|
+|POST /admin/users/:id/status|F|`{status,reason}`，status 限 `ACTIVE`、`SUSPENDED`；停權撤銷登入工作階段|
+|POST /admin/users/:id/roles|F|`{roles,reason}` → `{id,roles}`，提交完整欲保留的管理角色清單。既有師生身分會保留；新增師生身分需對應主檔。管理員不可移除自己的全部管理角色|
 |POST /auth/claim/request|公開|email → {ok:true}，不透露是否存在，登記請求，由櫃檯核對身分|
 |GET /admin/claims|A|待認領申請 [{user_id,email,created_at}]|
 |POST /admin/claims/:id/issue|F|:id 是 user_id，reason → {code}，櫃檯私下交付一次性碼，有效 15 分鐘，重發使舊碼失效。同 Key 再送只回 {issued:true,code:null}，未保存明碼，遺失需換 Key 重新核發|
@@ -74,7 +108,15 @@ const result = await fetch('/api/v1/bookings', {
 |GET /admin/students、/admin/teachers|A|名冊含 id,user_id,name,email,phone,status|
 |POST /admin/students、/admin/teachers|A|email,name,phone? → {id,user_id,name,...}，待認領|
 |PATCH /admin/students/:id、/admin/teachers/:id|A|name,phone? → 名冊主檔列|
+|GET /me/profile、PATCH /me/profile|S|查詢本人資料，或部分更新 `{health_note?,emergency_contact_name?,emergency_contact_phone?,birth_date?}`|
+|GET /admin/students/:id/profile|A|學員名片、LINE 綁定狀態、眷屬、課卡、點數摘要、近期預約／訂單與期班；帳務金額僅具財務讀權限可見，傷病及緊急聯絡資料僅具營運讀權限可見|
+|POST /admin/students/:id/dependents、DELETE /admin/dependents/:id|A|新增 `{name,relationship?,notes?}` 或刪除指定眷屬|
 |GET /teachers/me/schedule|T|原排班或實際排班場次列（含課程 name、room_id、room_name）|
+|GET /teachers/me/availability、GET /teachers/me/time-offs|T|本人固定可排時段及請假紀錄|
+
+`credential_version` 是伺服器內部資料，登入與受保護寫入會核對版本及有效工作階段。改密、重設密碼、角色或帳號狀態變更會遞增版本、作廢舊認領／重設碼並撤銷既有工作階段。本人改密保留目前工作階段；其他失效的工作階段須重新登入。
+
+**360° 學員檔案**回傳 `{student,line_linked,dependents,cards,points_summary,bookings,orders,cohort_enrollments}`。近期預約最多 50 筆、訂單最多 30 筆。ADMIN／OPS_ADMIN 可讀傷病、緊急聯絡、生日、管理備註、標籤及眷屬備註；ADMIN／FINANCE_ADMIN 可讀課卡、預約與訂單金額。欄位依角色省略，接收端須容許缺欄。本人 `/me/profile` 可讀自己的個人資料及 LINE 綁定狀態，PATCH 只接受表列的四個本人欄位。後台學生名冊新增／編輯另支援 `member_no,admin_note,tags` 與前述本人欄位。
 
 以下資源都有 GET /admin/{資源}（A）、POST /admin/{資源}、PATCH /admin/{資源}/:id。PATCH 使用完整表單，未提供的選填值會清空。除 sessions 外支援 DELETE /admin/{資源}/:id，回 {id}。價目規則刪除，其餘停用。courses、rooms、sessions、card-plans 同時支援 U 的 GET /{資源} 與 GET /{資源}/:id，僅列有效、未來開放資料。
 
@@ -107,6 +149,9 @@ POST /admin/sessions/:id/substitute（A）傳 actual_teacher_id,reason → 更�
 |---|---|---|
 |GET /cohorts、GET /admin/cohorts|U / A|期班清單（含 `course_name`, `teacher_name`, `room_name`, `session_count`, `future_session_count`, `enrolled_count`, `remaining_seats`, `active_direct_price_minor`, `is_early_bird`, `sessions[]`）|
 |GET /admin/cohorts/:id/enrollments|A|期班學員名單（含 `student_name`, `email`, `payment_mode`, `status`, `points_charged`, `value_charged_minor`）|
+|GET /admin/cohorts/under-minimum|A|已達報名截止但低於 `min_students` 的 OPEN 期班；未設定截止時以首個未取消場次前 24 小時為準，回傳 `enrolled_count`、`first_starts_at`|
+|PATCH /admin/cohorts/:id|A|`{name?,description?,enrollment_deadline?,allow_drop_in?,status?}`，至少一個欄位。截止可為 null，狀態僅 OPEN／CLOSED|
+|GET /me/cohorts|S|本人的期班報名紀錄及期班狀態、起訖日期|
 |POST /admin/cohorts/preview|A|週期表單 → `{total_candidates,valid,conflicts}`（同週期排課 5 種衝突檢查）|
 |POST /admin/cohorts|F|建立期班（含 `name,description?,course_id,scheduled_teacher_id,room_id?,capacity,min_students?,pricing_mode,total_points,direct_price_minor?,early_bird_price_minor?,early_bird_until?,weekdays,start_minute,duration_minutes,start_date,end_date,enrollment_deadline?,allow_drop_in?,cancel_hours?,conflict_policy?`）→ `{cohort,created_count,created_ids,skipped}`|
 |POST /cohorts/:id/enroll/preview、POST /cohorts/:id/enroll|S|`{}` → 點數整期報名預覽／原子報名（跨卡精準分攤零餘數）|
@@ -114,6 +159,7 @@ POST /admin/sessions/:id/substitute（A）傳 actual_teacher_id,reason → 更�
 |POST /admin/cohorts/:id/withdraw|F|`{student_id,reason}` → 單一學員退班，原路退還未來未點名場次，回 `{cohort_id,student_id,cancelled_sessions,refunded_points,refunded_value_minor}`|
 |POST /admin/cohorts/:id/cancel|F|`{reason}` → 整期流班取消並全額退點通知，回 `{cohort_id,cancelled_sessions,cancelled_session_ids}`|
 |GET /special-classes、GET /admin/special-classes|U / A|特別課列表（含 `course_name`, `teacher_name`, `room_name`, `points_cost`, `active_direct_price_minor`, `is_early_bird`, `remaining_seats`）|
+|PATCH /admin/special-classes/:id|A|`{special_title?,special_description?,guest_teacher_name?,cancel_hours?}`，至少一個欄位，限 PUBLISHED 特別課。客座姓名可為 null，取消時數為 0–720 整數|
 |POST /admin/special-classes|F|建立特別課場次（含 `special_title,special_description?,guest_teacher_name?,pricing_mode,points_cost_override?,direct_price_minor?,early_bird_price_minor?,early_bird_until?,cancel_hours?` 及自動停課欄位）|
 |POST /special-classes/:id/order|S|`{coupon_code?}` → 直購特別課門票建單（早鳥價＋折價券＋`twqr`）；`POINTS_ONLY`/`HYBRID` 亦可直接用 `POST /bookings` 扣點預約|
 
@@ -128,14 +174,25 @@ POST /admin/sessions/:id/substitute（A）傳 actual_teacher_id,reason → 更�
 |POST /orders/preview|S|plan_id,coupon_code? → {plan_id,subtotal_minor,discount_minor,total_minor,coupon}（依整數基點向下取整元計算折後實付）|
 |POST /orders|S|plan_id,coupon_code? → {id,student_id,subtotal_minor,discount_minor,total_minor,coupon_id,coupon_code,coupon_snapshot,status,bank_account_id,twqr}，TWQR 與核銷對應折後實付 total_minor；未配置銀行時 twqr=null|
 |GET /me/orders、GET /admin/orders|S / A|訂單列含 last5,transfer_at，PENDING_PAYMENT → PENDING_REVIEW → FULFILLED|
+|POST /admin/orders/preview|A|`{student_id,plan_id,coupon_code?}` → 代客預覽一般方案價格|
+|POST /admin/orders|A|`{student_id,plan_id,coupon_code?,reason}` → 代客建立訂單|
+|POST /admin/orders/cash-checkout|F|`{student_id,plan_id,coupon_code?,reason,reference}` → 同交易完成現金建單、收款核帳及開卡|
 |POST /orders/:id/payment-proof|S|last5（五位字串）,transfer_at → 訂單列|
+|POST /orders/:id/cancel|S|{} → 取消本人的未付訂單。已有付款申報時交由管理端處理|
+|POST /admin/orders/:id/cancel|F|`{reason}` → 取消未付／待審訂單，釋放有效席位與折價券；已開卡訂單走退款|
 |POST /admin/orders/:id/confirm-payment|F|reference（唯一現金收據號）,reason → {order_id,card_id,payment_id}。僅限 PENDING_PAYMENT 的現金訂單，不代替銀行核銷|
 |POST /admin/bank/import|F|{csv,mapping?} → {inserted,duplicates,matches}|
 |GET /admin/bank/matches|A|所有尚未核銷的比對列|
 |POST /admin/bank/settle-green|F|entry_ids（1–200 筆 UUID 陣列）→ 發卡結果陣列，交易內重新核對，全批成功或回滾|
 |POST /admin/bank/:id/match|F|order_id,reason → 單筆發卡結果，要求已申報匯款、收款帳戶及金額相同|
+|POST /admin/bank/:id/unallocated-refund|F|`{student_id,order_id?,reason,disposition?}` → 未歸屬銀行入帳的 APPROVED 退款請求。銀行明細須未核銷，關聯訂單須屬該學員|
+|GET /admin/refunds|A|退款請求清單，含 kind、status、points、amount_minor、student_id、student_name、原收款／銀行資訊及退款參考號|
+|POST /admin/refunds/:id/pay|F|`{method,reference,reason}`，method 為 CASH 或 BANK。登記已實際付款的 APPROVED 退款，回 PAID 請求與 `refund_id`；不代操作現金或銀行|
 |GET /me/cards、GET /admin/cards|S / A|卡片列含 student_id,plan_snapshot,balance_points,reserved_points,available_value_minor,reserved_value_minor,original_points,paid_amount_minor,valid_from,activate_by,expires_at,status|
 |GET /me/cards/:id/ledger|S|流水列含 sequence_no,event_type,available_points_delta,reserved_points_delta,available_value_delta_minor,reserved_value_delta_minor,allocation_id,transfer_group_id,previous_hash,entry_hash|
+|GET /admin/cards/:id/ledger|A|管理端查卡片流水|
+|POST /admin/cards/:id/refund|F|`{points?,reason}` → APPROVED 退款請求，扣除有效課卡可用點值並認列應付退款。points 為正整數點數單位字串，省略時使用全部可用點數；受原收款及累計退款限制|
+|POST /admin/cards/:id/convert-to-general|F|`{valid_days,reason}` → `{transfer_id,from_card_id,to_card_id,card_id,points,amount_minor}`。有效專屬卡須有可用點且零保留，新通用卡承接剩餘點值；valid_days 為 1–730 整數|
 |POST /admin/cards/rollover|F|{from_card_id,to_card_id,reason} → {transfer_id,from_card_id,to_card_id,points,amount_minor}，同學員整卡結轉|
 |POST /admin/cards/transfer|F|{from_card_id,to_student_id,points,reason} → {transfer_id,from_card_id,to_card_id,to_student_id,points,amount_minor}，轉讓可用點數並新建受讓卡|
 |GET /admin/cards/transfers|A|全部移轉，依建立時間由新至舊。回傳 [{id,transfer_group_id,kind,from_card_id,to_card_id,from_student_id,to_student_id,points,amount_minor,actor_id,reason,created_at}]|
@@ -154,6 +211,14 @@ POST /admin/sessions/:id/substitute（A）傳 actual_teacher_id,reason → 更�
 
 銀行設定 BANK_CODE 三碼、BANK_ACCOUNT 最多 16 碼。TWQR 用 UTF-8 編碼回傳字串，不改大小寫或自行編碼分隔符。金額 D1 用分，售價只接受整元。銀行可能收取跨行手續費，不應用 QR 畫面或學生申報作付款證明。正式收款前以真實銀行 App 核對帳號、金額、支援性。
 
+未歸屬入帳是銀行入款與應付退款，與售卡收款分開。三種處置均以該筆尚未核銷入帳的全額建立退款請求。實際退款後，再以 `/admin/refunds/:id/pay` 登記付款。
+
+| `disposition` | 條件與效果 | 省略欄位時的選用條件 |
+|---|---|---|
+| `CANCEL_ORDER_AND_REFUND` | 指定同學員的待付款／待審訂單，取消訂單並釋放席位及折價券，符合條件的候補可遞補 | 有關聯訂單且仍待付款或待審 |
+| `REFUND_EXCESS_ONLY` | 指定同學員的關聯訂單，保持訂單及其既有收款狀態，只處理這筆未核銷入帳 | 有關聯訂單但狀態並非待付款或待審 |
+| `UNRELATED_RECEIPT` | 只指定學員，保留收退款獨立紀錄 | 省略 `order_id` |
+
 CSV 一律用 UTF-8 字串放入 JSON，最多 5000 列，整體請求上限 4 MiB。mapping 是「標準鍵 → 檔案表頭」，指定時列出所有要用欄位。銀行只匯入收入明細，tx_date、amount_minor、reference 必填，last5 可空。reference 必須是銀行可穩定識別該筆交易的流水號，不可用列號或末五碼，來源金額若為元，先用 shared.units 轉為分字串。
 
 ```json
@@ -171,23 +236,33 @@ CSV 一律用 UTF-8 字串放入 JSON，最多 5000 列，整體請求上限 4 M
 |---|---|---|
 |POST /bookings/preview|S|session_id → 預覽，含 session_id,student_id,starts_at,ends_at,free_cancel_until,points_charged,value_charged_minor,allocations[]|
 |POST /bookings|S|session_id → 重新鎖定計算並回預覽欄位加 id,status=CONFIRMED|
+|POST /admin/bookings/preview、POST /admin/bookings|A|`{student_id,session_id}`；正式送出另需 `reason` → 代客預覽或確認預約|
 |GET /me/bookings|S|預約列，含上列主要欄位，不含 allocations|
 |POST /bookings/:id/cancel|S|{} → CANCELLED 或 LATE_CANCEL 預約列|
+|POST /admin/bookings/:id/cancel|A|`{reason,waive_late_fee?}` → 代取消。免收遲取消費只限財務授權者並須重驗密碼|
 |POST /sessions/:id/waitlist|S|{} → 候補列，滿班且尚未進入取消期限|
 |GET /me/waitlist|S|候補列含 id,session_id,queue_no,status|
 |DELETE /waitlist/:id|S|{} → CANCELLED 候補列|
-|GET /teachers/me/sessions/:id/students|T|本人實際授課名單 [{booking_id,name,status}]|
-|POST /teachers/me/sessions/:id/attendance|T|{records:[{booking_id,status}]}，ATTENDED 或 NO_SHOW，開課後可送，單筆只登記一次 → {count}|
+|GET /admin/sessions/:id/waitlist|A|依候補順序列出場次候補，帶學員聯絡資料|
+|POST /admin/sessions/:id/waitlist|A|`{student_id,reason}` → 代排候補，遵循該場次的名額及截止規則|
+|DELETE /admin/waitlist/:id|A|`{reason?}` → 移除 WAITING 候補，回 CANCELLED|
+|GET /teachers/me/sessions/:id/students|T|本人實際授課名單，含 `booking_id,name,member_no,health_note,status,is_first_visit,is_first_with_teacher`|
+|POST /teachers/me/sessions/:id/attendance|T|`{records:[{booking_id,status}]}`，ATTENDED 或 NO_SHOW，開課後可登記，完課前可修改 → `{count}`|
 |POST /teachers/me/sessions/:id/complete|T|{}，下課後且所有人已點名 → 不可變計薪快照|
+|GET /admin/sessions/:id/students|A|管理端場次名單，欄位同老師端|
+|POST /admin/sessions/:id/attendance|A|`{records:[{booking_id,status}]}`，非空陣列，status 限 ATTENDED／NO_SHOW；開課後登記本場預約，完課前可修改 → `{count}`|
+|POST /admin/sessions/:id/complete|A|{}，下課且點名齊全後完課。營運角色回 `{session_id,status:"COMPLETED"}`；有薪資權限時回計薪快照|
 
 allocations[] 含 card_id,points,amount_minor,remaining_points,activate,valid_from,expires_at。預覽不保留席位。首堂卡按第一次確認場次的台北日曆日起算，取消不歸零啟用日。預約即扣可用點轉入待核銷，免費取消回原卡，截止時刻仍免費。遲取消立即認列，NO_SHOW 在完課時核銷。預約可到開課前，進入免費取消期限後不再自動遞補。候補狀態 WAITING / PROMOTED / SKIPPED / CANCELLED。
+
+場次名單的 `is_first_visit` 表示該場開始前沒有任何已出席紀錄；`is_first_with_teacher` 只檢查現任實際授課老師。兩者以已出席的歷史預約判斷。點名修正沿用同一 POST，以新的 Idempotency-Key 更新該預約的狀態及點名者。限尚未完課的已確認預約，且帳期須可寫。
 
 ## 老師薪資
 
 |方法及路徑|權限|輸入 → 回應|
 |---|---|---|
 |GET /admin/pay-rules|A|規則列含 active,tiers|
-|POST /admin/pay-rules、PATCH /admin/pay-rules/:id|F|下述完整規則 → 新版本，舊版停用|
+|POST /admin/pay-rules、PATCH /admin/pay-rules/:id|F|完整規則 → 新版本。底薪保留既有已生效區間，依生效日起切分版本|
 |DELETE /admin/pay-rules/:id|F|{} → 已停用規則|
 |POST /admin/payroll-runs|F|period_start,period_end，月初到次月初不含結束日 → run|
 |GET /admin/payroll-runs|A|run 列含 id,status,revision,period_start,period_end|
@@ -205,28 +280,37 @@ allocations[] 含 card_id,points,amount_minor,remaining_points,activate,valid_fr
 
 ## 帳務、監控
 
+計薪規則可帶 `effective_from?` 和 `effective_until?`（台北日期，含起日、不含迄日，null 表示無迄日）。底薪起日省略時為台北今日，授課費率起日省略時為 `2000-01-01`。可預先設定未來費率，同一老師、課程與分類範圍的重疊版本會縮短或停用；完課按場次台北服務日選適用版本並保存快照。
+
+底薪以老師為範圍，不帶課程、分類或單堂保底。薪資試算將底薪版本的生效區間與薪資月份求交集，使用整月日數做累計整數分攤。月中生效或換約只計有效日數，明細（`detail`）記錄 `service_from,service_until,effective_days,period_days,rate_minor`；已核定薪資依鎖定版本。
+
 |方法及路徑|權限|輸入 → 回應|
 |---|---|---|
 |GET /admin/accounting/deferred-revenue|A|[{id,student_id,status,available_value_minor,reserved_value_minor,total_minor}]，逾期待處理另查 EXPIRY_HOLD|
 |GET /admin/accounting/journals|A|[{id,kind,source_id,posting_date,account,debit_minor,credit_minor}]，同一分錄有多行|
 |POST /admin/accounting-periods|F|period_start（每月 1 日）→ OPEN 月份|
 |GET /admin/accounting-periods|A|月份列，period_end 不含當日|
-|POST /admin/accounting-periods/:id/close|F|{} → CLOSED，限已結束月份，需健檢通過|
+|GET /admin/accounting-periods/:id/precheck|A|無 body。回 `status,elapsed,uncompleted_sessions,unsettled_bookings,missing_pay_snapshots,unconfirmed_payroll_runs,pending_refunds,unmatched_bank_entries,needs_refund_review_orders,summary,result,blockers,can_close`。未核銷及待退款審核筆數另作待辦提示，是否可關帳以 `can_close` 為準|
+|POST /admin/accounting-periods/:id/close|F|{} → CLOSED。送出時再次執行預檢，有阻擋項目則回 409|
 |POST /admin/reconciliation-runs|F|{} → {id,result,summary,issues}，PASS / FAIL|
 |GET /admin/reconciliation-runs|A|歷次核驗列|
 |GET /admin/reconciliation-runs/:id|A|單次結果及 issues，含 rule_code,entity_id,details|
 |GET /admin/audit-logs|A|最近 500 筆操作，含 seq,actor_id,action,reason,ip,detail,epoch|
 |GET /ops/status|A|{node,epoch,lease:{scope,holder_node_id,epoch,state,lease_until}}|
-|GET /health/live、/health/ready、/health/writer（無版本前綴）|公開|{ok:boolean}，就緒／可寫失敗為 503|
+|GET /admin/dashboard/summary|A|回 `{action_items,expiring_cards_7d,kpis}`；待辦、七日內到期活躍課卡（最多 30 筆）與台北今日／本月指標|
+|GET /health/live、/health/ready（無版本前綴）|公開|存活回 `{ok}`；就緒另帶 `writer,state`，資料庫未就緒回 503|
+|GET /health/writer（無版本前綴）|維運探針|可寫回 `{ok:true}`，租約不可寫回 503。依部署設定可要求 loopback 或 `X-Health-Token`，拒絕回 403|
 
 六項 summary 鍵為 CARD_BALANCE、BOOKING、DEFERRED、ORDER_BANK、PAYROLL、HASH_CHAIN，值為異常筆數。每日台北 02:00 後首次排程做快照核驗，失敗留資料庫紀錄與伺服器錯誤提示。對帳採自啟用日起累計分錄，預收負債為 AVAILABLE + RESERVED，轉移期初由 OPENING 帶入，已過期移至 EXPIRY_HOLD，不自動當作可認列收入。內部核驗無法證明銀行 CSV 真實性。
+
+儀表板待辦含待核銷訂單、未核銷銀行明細、待付款退款、待退款審核訂單、低人數期班、逾時未完課、待認領及通知失敗。KPI 包含今日和本月場次、容量、已訂席，以及本月出席／缺席數。只有 ADMIN／FINANCE_ADMIN 會收到 `action_items.pending_refunds_minor`、`kpis.month_cash_in_minor` 及 `kpis.month_recognized_revenue_minor`。
 
 ### ERP 五大財務報表（詳見 `docs/erp-reports-contract.md`）
 
 |方法及路徑|權限|輸入 → 回應|
 |---|---|---|
 |GET /admin/erp/trial-balance|A|query `from?,to?` → 試算表 `{from,to,accounts[],totals,balanced}`|
-|GET /admin/erp/income-statement|A|query `from?,to?` → 損益與毛利表（含 `cash_flow_memo`）|
+|GET /admin/erp/income-statement|A|query `from?,to?,basis?`（POSTING 或 SERVICE）→ 損益與毛利表及 `cash_flow_memo`，詳見 ERP 合約|
 |GET /admin/erp/deferred-rollforward|A|query `from?,to?` → 預收款調節表（含 `internal_transfers_volume_minor`、`live_cards_total_minor`、`variance_minor`）|
 |GET /admin/erp/aging|A|query `from?,to?` → 台北今日 6 級到期帳齡分析 `{as_of_date,buckets[],totals}`|
 |GET /admin/erp/ledger|A|query `from?,to?,account?,kind?,limit?`（預設 200 上限 1000）→ 明細分類帳與累計餘額|
@@ -235,10 +319,12 @@ allocations[] 含 card_id,points,amount_minor,remaining_points,activate,valid_fr
 
 |方法及路徑|權限|輸入 → 回應|
 |---|---|---|
-|GET /admin/parallel/status|A|即時點數／預收摘要、最新對帳結果、`consecutive_clean_days`、`cutover_ready`、`recent_checks[]`|
-|POST /admin/parallel/compare|A|`{csv,mapping?,points_scale?,include_reserved?,source?,note?}` → 雙系統餘點比對（`MATCHED`/`POINT_DRIFT`/`ONLY_IN_LEGACY`/`ONLY_IN_NEW`）並寫入不可篡改 `parallel_sync_checks`|
+|GET /admin/parallel/status|A|即時摘要、最新對帳、`consecutive_clean_days`、`consecutive_cutover_days`、`cutover_grade`、`cutover_ready`、`cutover_blockers`、歷史摘要|
+|POST /admin/parallel/compare|A|`{csv,mapping?,points_scale?,value_scale?,include_reserved?,source?,note?}` → 點數／價值比對、`VALUE_DRIFT` 與 `IDENTITY_CONFLICT` 等分類。寫入不可篡改報表後回傳最新切轉結果|
 |GET /admin/parallel/checks、GET /admin/parallel/checks/:id|A|最近 30 筆歷史對帳摘要／單筆完整比對明細 `report`|
-|GET /admin/parallel/export|A|query `kind=students_balances\|upcoming_bookings\|recent_orders` → `{kind,exported_at,taipei_today,filename,headers[],rows[][]}` 互備匯出資料|
+|GET /admin/parallel/export|A|`kind` 為 students_balances、students_cards_detail、upcoming_bookings 或 recent_orders。逐卡匯出支援 `limit?`（5000／上限 10000），並回傳 `truncated`|
+
+只有 `CUTOVER_VERIFIED` 可正式切轉。需連續三個台北日同口徑核對點數、預收價值及預約保留，沒有點值差或身分衝突，並有 24 小時內的最新六大健檢 PASS。
 
 ## LINE 整合與通知佇列
 
@@ -262,9 +348,11 @@ allocations[] 含 card_id,points,amount_minor,remaining_points,activate,valid_fr
 |---|---|---|
 |GET /announcements|U|目前有效且符合排程視窗之公告，依角色隔離受眾（ADMIN 看全部、TEACHER 看 ALL/TEACHERS、STUDENT 看 ALL/STUDENTS），依 `pinned DESC, created_at DESC` 排序|
 |GET /admin/announcements|A|全部公告（含停用／排程中／已過期）與 `created_by_email`|
-|POST /admin/announcements|A|`{title,body,audience?,level?,pinned?,starts_at?,ends_at?,active?,broadcast_line?}` → `{announcement,queued_notifications}`；`broadcast_line=true` 時對目標受眾已綁定 LINE 之啟用帳號寫入 outbox|
-|PATCH /admin/announcements/:id|A|部分更新上述欄位與 `updated_at` → 更新後公告列|
+|POST /admin/announcements|A|`{title,body,audience?,level?,pinned?,starts_at?,ends_at?,active?,broadcast_line?}` → `{announcement,queued_notifications,broadcast_deferred}`|
+|PATCH /admin/announcements/:id|A|可部分更新標題、內文、受眾、等級、置頂、起訖及啟用狀態，回更新後公告列|
 |DELETE /admin/announcements/:id|A|{} → `{deleted:true,id}`（留存 `audit_logs`）|
+
+`broadcast_line=true` 且公告已到開始時間時，即可將啟用且已綁定 LINE 的目標受眾寫入 outbox；未到時間的啟用公告回 `broadcast_deferred=true`，由約每分鐘的背景工作或手動掃描在生效後處理。掃描只處理未過期的啟用公告，`broadcast_sent_at` 標記已掃描入列，實際推送結果查通知佇列。每公告、每收件者使用固定冪等鍵。
 
 ## Omcean 原型
 
@@ -294,4 +382,4 @@ totals 含 students,cards,bookings,skipped,available_points,reserved_points,avai
 
 ## 部署限制
 
-租約採資料庫時間、交易內 FOR SHARE 及節點與 epoch 驗證，10 秒續約、45 秒逾時。內嵌單機可在同版本啟動時恢復租約。外部資料庫不自動復活過期租約。營運切站需由獨立管理者以 FOR UPDATE 先隔離舊站並遞增 epoch，等舊交易結束，核對快照、金流及備份後再授權唯一節點；這版沒有自動切站及外部稽核存證。資料庫擁有者仍可停用 trigger，正式環境不可用 owner 身分執行 API。每個 app 連線帳號只授必要權限，勿開放資料庫埠至公網。外部金流、匯薪、簡訊、電子郵件與災備演練不在這版測試範圍。
+租約採資料庫時間，寫入交易驗證節點與 epoch，約每 10 秒續約、45 秒逾時。正式環境預設 `AUTO_RECLAIM_LEASE=false`，過期租約維持停寫。明設 `false` 會覆寫內嵌、demo 及測試的自動續領預設。明設 `true` 只允許同一節點及 epoch 恢復自己的 ACTIVE 租約。切站須由維運人員隔離舊站、核對快照與金流並遞增 epoch，再授權唯一節點。API 請使用最小權限資料庫帳號，資料庫埠保留在私有網路。

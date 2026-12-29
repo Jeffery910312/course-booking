@@ -1,11 +1,12 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
 import { RouterLink, useRoute, useRouter } from 'vue-router'
+import { loginDestination, rememberLineReturn } from '../router'
 import { ArrowRight } from 'lucide-vue-next'
 import { get, write } from '../api/client'
 import type { LineConfig } from '../api/types'
 import Feedback from '../components/Feedback.vue'
-import { authIssue, defaultPath, login, loginWithLine, useAction } from '../lib/state'
+import { authIssue, login, loginWithLine, useAction } from '../lib/state'
 
 import { liffAvailable, liffToken } from '../lib/liff'
 
@@ -36,7 +37,7 @@ const lineReasonLabels: Record<string, string> = {
   invalid_state: '驗證狀態已逾時或無效，請重新操作。',
   already_linked: '此 LINE 帳號已綁定至其他系統帳號。',
 }
-const lineBanner = computed<{ tone: 'success' | 'warning' | 'error'; text: string } | null>(() => {
+const currentLineBanner = computed<{ tone: 'success' | 'warning' | 'error'; text: string } | null>(() => {
   switch (lineParam.value) {
     case 'login_ok': return { tone: 'success', text: '已完成 LINE 登入驗證。' }
     case 'linked': return { tone: 'success', text: '已完成 LINE 帳號綁定。' }
@@ -45,15 +46,21 @@ const lineBanner = computed<{ tone: 'success' | 'warning' | 'error'; text: strin
     default: return null
   }
 })
+const lineBanner = ref(currentLineBanner.value)
+const initialLine = lineParam.value
 const showLineLogin = computed(() => demoMode || (Boolean(lineConfig.value?.login_enabled) || liffAvailable(lineConfig.value)))
 
 onMounted(async () => {
   if (route.path !== '/login') return
+  if (route.query.line !== undefined || route.query.reason !== undefined) {
+    const { line: _line, reason: _reason, ...query } = route.query
+    await router.replace({ path: route.path, query, hash: route.hash })
+  }
   try {
     lineConfig.value = await get<LineConfig>('/auth/line/config')
-    if (!demoMode && !lineParam.value && liffAvailable(lineConfig.value)) await run(async () => {
+    if (!demoMode && !initialLine && liffAvailable(lineConfig.value)) await run(async () => {
       const token = await liffToken(lineConfig.value, true)
-      if (token && route.path === '/login') { await loginWithLine(token); await router.replace(defaultPath()) }
+      if (token && route.path === '/login') { await loginWithLine(token); await router.replace(loginDestination(route.query.redirect)) }
     })
   } catch {
     lineConfig.value = undefined
@@ -69,15 +76,16 @@ function startLineLogin() {
   return run(async () => {
     if (demoMode) {
       await loginWithLine('demo-line-login')
-      await router.replace(defaultPath())
+      await router.replace(loginDestination(route.query.redirect))
       return
     }
     const token = await liffToken(lineConfig.value)
-    if (token) { await loginWithLine(token); await router.replace(defaultPath()); return }
+    if (token) { await loginWithLine(token); await router.replace(loginDestination(route.query.redirect)); return }
     const { authorize_url } = await get<{ authorize_url: string }>('/auth/line/start?mode=login')
     if (new URL(authorize_url).origin !== 'https://access.line.me') {
       throw new Error('LINE 授權網址來源異常，已中止導向。')
     }
+    rememberLineReturn(route.query.redirect)
     window.location.assign(authorize_url)
   })
 }
@@ -86,7 +94,7 @@ function submit() {
   return run(async () => {
     if (route.path === '/login') {
       try { await login(email.value.trim(), password.value) } finally { password.value = '' }
-      await router.replace(defaultPath())
+      await router.replace(loginDestination(route.query.redirect))
     } else if (mode.value === 'request') {
       await write('/auth/claim/request', { email: email.value.trim() })
       notice.value = '已送出。若帳號符合認領資格，請向櫃檯核對身分並取得認領碼。'
@@ -110,6 +118,7 @@ function submit() {
     <template v-if="route.path === '/login'">
       <h1>歡迎回到日常教室</h1>
       <p class="quiet">登入以查看課程、預約與教室營運資訊。</p>
+      <RouterLink class="button secondary" to="/explore">免登入瀏覽課表與方案價格</RouterLink>
       <p v-if="route.query.claimed === '1'" class="message success">已完成帳號認領，請使用新密碼登入。</p>
       <p v-if="lineBanner" class="message" :class="lineBanner.tone">{{ lineBanner.text }}</p>
       <p v-if="authIssue" class="message warning">{{ authIssue }}</p>

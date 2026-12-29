@@ -1,5 +1,5 @@
 import { z, empty, str, time, type Route } from "./core.ts";
-import { enqueueNotification } from "./line.ts";
+import { queueAnnouncements } from "./line.ts";
 
 const audienceEnum = z.enum(["ALL", "STUDENTS", "TEACHERS"]);
 const levelEnum = z.enum(["INFO", "WARNING", "PROMO"]);
@@ -32,7 +32,7 @@ export function announcements(route: Route) {
   route("GET", "/announcements", "ANY", empty, async ({ s, u }) => {
     const roles = u.roles as string[];
     const seesAll = roles.some((r) =>
-      ["ADMIN", "FINANCE", "SYSTEM"].includes(r),
+      ["ADMIN", "OPS_ADMIN", "FINANCE_ADMIN", "SYSTEM_ADMIN"].includes(r),
     );
     if (seesAll) {
       return s.rows(
@@ -81,58 +81,20 @@ export function announcements(route: Route) {
         ends_at: b.ends_at ?? null,
         active: b.active,
         created_by: u.id,
+        broadcast_line: b.broadcast_line,
       };
       if (b.starts_at !== undefined) fields.starts_at = b.starts_at;
 
-      const announcement = await s.insert("announcements", fields);
-      let queued_notifications = 0;
-      let broadcast_deferred = false;
-
-      if (b.broadcast_line && b.active !== false) {
-        if (new Date(announcement.starts_at).getTime() > Date.now()) {
-          broadcast_deferred = true;
-        } else {
-          const recipients =
-            b.audience === "ALL"
-              ? await s.rows(
-                  `select distinct e.user_id
-                   from external_identities e
-                   join users u on u.id = e.user_id
-                   where e.provider = 'LINE' and u.status = 'ACTIVE'`,
-                )
-              : await s.rows(
-                  `select distinct e.user_id
-                   from external_identities e
-                   join users u on u.id = e.user_id
-                   join user_roles ur on ur.user_id = u.id
-                   join roles r on r.id = ur.role_id
-                   where e.provider = 'LINE'
-                     and u.status = 'ACTIVE'
-                     and r.code = $1`,
-                  b.audience === "STUDENTS" ? "STUDENT" : "TEACHER",
-                );
-
-          for (const r of recipients) {
-            if (
-              await enqueueNotification(s, {
-                user_id: r.user_id,
-                event_type: "ANNOUNCEMENT",
-                dedupe_key: `announcement:${announcement.id}:${r.user_id}`,
-                title: announcement.title,
-                body: announcement.body,
-                meta: {
-                  announcement_id: announcement.id,
-                  level: announcement.level,
-                  audience: announcement.audience,
-                },
-              })
-            ) {
-              queued_notifications++;
-            }
-          }
-        }
-      }
-
+      const created = await s.insert("announcements", fields);
+      const queued_notifications = b.broadcast_line
+        ? await queueAnnouncements(s, created.id)
+        : 0;
+      const announcement = await s.one(
+        "select * from announcements where id=$1",
+        created.id,
+      );
+      const broadcast_deferred =
+        b.active && b.broadcast_line && !announcement.broadcast_sent_at;
       return { announcement, queued_notifications, broadcast_deferred };
     },
   );
@@ -158,9 +120,7 @@ export function announcements(route: Route) {
           c.ref,
         );
       }
-      const setClause = updates
-        .map(([k], i) => `${k}=$${i + 2}`)
-        .join(", ");
+      const setClause = updates.map(([k], i) => `${k}=$${i + 2}`).join(", ");
       return c.s.one(
         `update announcements set ${setClause}, updated_at=now() where id=$1 returning *`,
         c.ref,
@@ -169,19 +129,13 @@ export function announcements(route: Route) {
     },
   );
 
-  route(
-    "DELETE",
-    "/admin/announcements/:id",
-    "ADMIN",
-    empty,
-    async (c) => {
-      const old = await c.s.one(
-        "select * from announcements where id=$1 for update",
-        c.ref,
-      );
-      c.before = old;
-      await c.s.rows("delete from announcements where id=$1", c.ref);
-      return { deleted: true, id: c.ref };
-    },
-  );
+  route("DELETE", "/admin/announcements/:id", "ADMIN", empty, async (c) => {
+    const old = await c.s.one(
+      "select * from announcements where id=$1 for update",
+      c.ref,
+    );
+    c.before = old;
+    await c.s.rows("delete from announcements where id=$1", c.ref);
+    return { deleted: true, id: c.ref };
+  });
 }

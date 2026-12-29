@@ -1,13 +1,14 @@
+import { underMinimum } from "./cohorts.ts";
 import {
   z,
+  date,
+  canSeeFinance,
   empty,
   id,
   str,
   pos,
   time,
-  owned,
   ensure,
-  hash,
   lockTeacher,
   type Route,
   type Sql,
@@ -51,7 +52,269 @@ async function schedule(s: Sql, t: string, a: string, b: string) {
   );
   ensure(x.ok, "UNAVAILABLE");
 }
+const sessionDetails = `active_holds(a.id) active_holds,
+ greatest(0,a.capacity-a.booked_count-active_holds(a.id)) remaining_seats,
+ coalesce(a.points_cost_override,p.points_cost,c.points_cost) points_cost,
+ c.name,c.category,c.type course_type,c.duration_minutes,t.name teacher_name,t.specialties teacher_specialties,
+ r.name room_name,co.name cohort_name
+ from class_sessions a join courses c on c.id=a.course_id join teachers t on t.id=a.actual_teacher_id
+ left join rooms r on r.id=a.room_id left join cohorts co on co.id=a.cohort_id
+ left join course_price_rules p on p.course_id=a.course_id and p.teacher_id=a.scheduled_teacher_id`;
+const upcoming =
+  " where a.status='PUBLISHED' and a.starts_at>now() and c.active order by a.starts_at,a.id";
+const note = z.string().trim().max(4000);
+const contact = z.string().trim().max(240).nullable().optional();
+const selfFields = z.strictObject({
+  health_note: note.optional(),
+  emergency_contact_name: contact,
+  emergency_contact_phone: contact,
+  birth_date: date.nullable().optional(),
+});
+const studentInfo = `d.id,d.name,d.member_no,u.email,u.phone,u.status,
+ exists(select from external_identities e where e.user_id=d.user_id and e.provider='LINE') line_linked`;
+const personalInfo =
+  "d.health_note,d.emergency_contact_name,d.emergency_contact_phone,d.birth_date";
+const studentJoin =
+  " from students d join users u on u.id=d.user_id where d.id=$1";
+const canSeeNotes = (roles: readonly string[]) =>
+  roles.includes("ADMIN") || roles.includes("OPS_ADMIN");
+
+// Only called with fields from the strict, table-specific schemas below.
+async function updatePerson(
+  s: Sql,
+  table: string,
+  ref: string,
+  fields: Record<string, unknown>,
+) {
+  const keys = Object.keys(fields);
+  if (!keys.length)
+    return s.one("select * from " + table + " where id=$1", ref);
+  const set = keys.map((k, i) => k + "=$" + (i + 2)).join(",");
+  return s.one(
+    "update " + table + " set " + set + " where id=$1 returning *",
+    ref,
+    ...keys.map((k) => fields[k]),
+  );
+}
+
+function profiles(route: Route) {
+  for (const table of ["teachers", "students"]) {
+    const base = "/admin/" + table;
+    const shape = z.strictObject({
+      name: str,
+      phone: contact,
+      ...(table === "teachers"
+        ? { specialties: note.optional() }
+        : {
+            ...selfFields.shape,
+            member_no: str.nullable().optional(),
+            admin_note: note.optional(),
+            tags: z.array(str).max(100).optional(),
+          }),
+    });
+    route("GET", base, "ADMIN", empty, ({ s, u }) => {
+      const fields =
+        table === "students" && !canSeeNotes(u.roles)
+          ? "a.id,a.user_id,a.name,a.member_no,a.created_at"
+          : "a.*";
+      return s.rows(`select ${fields},u.email,u.phone,u.status,
+        array(select r.code from user_roles ur join roles r on r.id=ur.role_id where ur.user_id=u.id order by r.code) roles
+        from ${table} a join users u on a.user_id=u.id where u.status<>'ARCHIVED'`);
+    });
+    route(
+      "POST",
+      base,
+      "ADMIN",
+      shape.extend({ email: z.email().toLowerCase() }),
+      async ({ s }, { email, phone, ...fields }) => {
+        const u = await s.insert("users", {
+          email,
+          phone: phone || null,
+          status: "PENDING_CLAIM",
+        });
+        await s.rows(
+          "insert into user_roles(user_id,role_id) select $1,id from roles where code=$2",
+          u.id,
+          table === "teachers" ? "TEACHER" : "STUDENT",
+        );
+        return s.insert(table, { user_id: u.id, ...fields });
+      },
+    );
+    route(
+      "PATCH",
+      base + "/:id",
+      "ADMIN",
+      shape.partial(),
+      async ({ s, ref }, { phone, ...fields }) => {
+        const a = await updatePerson(s, table, ref, fields);
+        if (phone !== undefined)
+          await s.rows(
+            "update users set phone=$2 where id=$1",
+            a.user_id,
+            phone || null,
+          );
+        return a;
+      },
+    );
+  }
+  for (const [path, table] of [
+    ["availability", "teacher_availability"],
+    ["time-offs", "teacher_time_offs"],
+  ]) {
+    route("GET", "/teachers/me/" + path, "TEACHER", empty, ({ s, u }) =>
+      s.rows(
+        "select * from " + table + " where teacher_id=$1 order by created_at",
+        u.teacher_id,
+      ),
+    );
+  }
+  const me = "select " + studentInfo + "," + personalInfo + studentJoin;
+  route("GET", "/me/profile", "STUDENT", empty, ({ s, u }) =>
+    s.one(me, u.student_id),
+  );
+  route("PATCH", "/me/profile", "STUDENT", selfFields, async ({ s, u }, b) => {
+    await updatePerson(s, "students", u.student_id!, b);
+    return s.one(me, u.student_id);
+  });
+  route(
+    "POST",
+    "/admin/students/:id/dependents",
+    "ADMIN",
+    z.strictObject({
+      name: str,
+      relationship: note.optional(),
+      notes: note.optional(),
+    }),
+    ({ s, ref }, b) =>
+      s.insert("student_dependents", { student_id: ref, ...b }),
+  );
+  route("DELETE", "/admin/dependents/:id", "ADMIN", empty, ({ s, ref }) =>
+    s.one("delete from student_dependents where id=$1 returning id", ref),
+  );
+  route(
+    "GET",
+    "/admin/students/:id/profile",
+    "ADMIN",
+    empty,
+    async ({ s, u, ref }) => {
+      const finance = canSeeFinance(u.roles),
+        notes = canSeeNotes(u.roles);
+      const student = await s.one(
+        "select " +
+          studentInfo +
+          ",d.user_id" +
+          (notes ? "," + personalInfo + ",d.admin_note,d.tags" : "") +
+          studentJoin,
+        ref,
+      );
+      const dependents = await s.rows(
+        "select id,name,relationship" +
+          (notes ? ",notes" : "") +
+          " from student_dependents where student_id=$1 order by created_at",
+        ref,
+      );
+      const cards = await s.rows(
+        `select id,plan_snapshot->>'name' plan_name,status,original_points,balance_points,reserved_points,valid_from,expires_at
+    ${finance ? ",paid_amount_minor,available_value_minor,reserved_value_minor" : ""} from student_cards where student_id=$1 order by created_at desc`,
+        ref,
+      );
+      const points_summary = cards.reduce(
+        (sum, x) => ({
+          balance_points: sum.balance_points + BigInt(x.balance_points),
+          reserved_points: sum.reserved_points + BigInt(x.reserved_points),
+        }),
+        { balance_points: 0n, reserved_points: 0n },
+      );
+      const bookings = await s.rows(
+        `select b.id,b.session_id,b.status,b.starts_at,b.ends_at,b.points_charged,t.name teacher_name,c.name course_name
+    ${finance ? ",b.value_charged_minor" : ""} from bookings b join class_sessions a on a.id=b.session_id join courses c on c.id=a.course_id
+    join teachers t on t.id=a.actual_teacher_id where b.student_id=$1 and b.status<>'VOIDED' order by b.starts_at desc limit 50`,
+        ref,
+      );
+      const orders = await s.rows(
+        `select o.id,o.status,o.created_at,i.plan_snapshot->>'name' plan_name
+    ${finance ? ",o.total_minor,o.discount_minor,o.needs_refund_review" : ""} from orders o join order_items i on i.order_id=o.id where o.student_id=$1 order by o.created_at desc limit 30`,
+        ref,
+      );
+      const cohort_enrollments = await s.rows(
+        `select ce.id,ce.cohort_id,co.name cohort_name,ce.status,ce.points_charged,ce.created_at
+    from cohort_enrollments ce join cohorts co on co.id=ce.cohort_id where ce.student_id=$1 order by ce.created_at desc`,
+        ref,
+      );
+      return {
+        student,
+        line_linked: student.line_linked,
+        dependents,
+        cards,
+        points_summary,
+        bookings,
+        orders,
+        cohort_enrollments,
+      };
+    },
+  );
+}
+async function dashboard(s: Sql, finance: boolean) {
+  const action_items = await s.one(`select
+    (select count(*)::int from orders where status='PENDING_REVIEW') pending_review_orders,
+    (select count(*)::int from bank_statement_entries where status='UNMATCHED') unmatched_bank_entries,
+    (select count(*)::int from refund_requests where status='APPROVED') pending_refunds_count,
+    ${finance ? "(select coalesce(sum(amount_minor),0) from refund_requests where status='APPROVED') pending_refunds_minor," : ""}
+    (select count(*)::int from orders where needs_refund_review and status='PENDING_REVIEW') needs_refund_review_orders,
+    (select count(*)::int from (${underMinimum}) m) under_min_cohorts,
+    (select count(*)::int from class_sessions where status='PUBLISHED' and ends_at<=now()) overdue_uncompleted_sessions,
+    (select count(*)::int from claim_requests cr join users u on u.id=cr.user_id where u.status='PENDING_CLAIM') pending_claims,
+    (select count(*)::int from notification_outbox where status='FAILED') failed_notifications`);
+  const expiring_cards_7d =
+    await s.rows(`select x.id,x.student_id,d.name student_name,u.email,u.phone,x.balance_points,x.expires_at
+   from student_cards x join students d on d.id=x.student_id join users u on u.id=d.user_id
+   where x.status='ACTIVE' and x.balance_points>0 and x.expires_at>now() and x.expires_at<=now()+interval '7 days'
+   order by x.expires_at,x.id limit 30`);
+  const kpis =
+    await s.one(`with dates as (select (now() at time zone 'Asia/Taipei')::date today),
+   bounds as (select today,date_trunc('month',today::timestamp)::date m from dates),
+   sessions as (select a.id,a.capacity,a.booked_count,(a.starts_at at time zone 'Asia/Taipei')::date=today is_today
+     from class_sessions a,bounds where a.status<>'CANCELLED' and a.starts_at>=m::timestamp at time zone 'Asia/Taipei'
+       and a.starts_at<(m+interval '1 month') at time zone 'Asia/Taipei'),
+   attendance as (select b.status from bookings b join sessions a on a.id=b.session_id)
+   select count(*) filter(where is_today)::int today_sessions,
+     coalesce(sum(booked_count) filter(where is_today),0)::int today_booked,
+     coalesce(sum(capacity) filter(where is_today),0)::int today_capacity,
+     count(*)::int month_sessions,coalesce(sum(booked_count),0)::int month_booked,coalesce(sum(capacity),0)::int month_capacity,
+     (select count(*)::int from attendance where status='ATTENDED') month_attended,
+     (select count(*)::int from attendance where status='NO_SHOW') month_no_show
+     ${
+       finance
+         ? `,(select coalesce(sum(amount_minor),0) from payments,bounds where
+         created_at>=m::timestamp at time zone 'Asia/Taipei' and created_at<(m+interval '1 month') at time zone 'Asia/Taipei') month_cash_in_minor,
+       (select coalesce(sum(credit_minor-debit_minor),0) from journal_entries e join journal_lines l on e.id=l.entry_id,bounds
+         where l.account='REVENUE' and e.posting_date>=m and e.posting_date<m+interval '1 month') month_recognized_revenue_minor`
+         : ""
+     }
+   from sessions`);
+  return { action_items, expiring_cards_7d, kpis };
+}
+
 export function catalog(route: Route) {
+  profiles(route);
+  route("GET", "/admin/dashboard/summary", "ADMIN", empty, ({ s, u }) =>
+    dashboard(s, canSeeFinance(u.roles)),
+  );
+  route("GET", "/public/sessions", "PUBLIC", empty, ({ s }) =>
+    s.rows(`select a.id,a.starts_at,a.ends_at,a.capacity,a.booked_count,a.session_kind,a.cohort_id,
+   a.pricing_mode,a.special_title,a.special_description,a.guest_teacher_name,a.direct_price_minor,a.early_bird_price_minor,a.early_bird_until,
+   c.type,${sessionDetails}${upcoming}`),
+  );
+  route("GET", "/public/card-plans", "PUBLIC", empty, ({ s }) =>
+    s.rows(`select id,name,plan_kind,price_minor,grant_points,category,activation_mode,
+    valid_days,valid_months,activation_days,fixed_from,fixed_until from card_plans where active and plan_kind='GENERAL' order by created_at`),
+  );
+  route("GET", "/public/teachers", "PUBLIC", empty, ({ s }) =>
+    s.rows(
+      "select id,name,specialties from teachers where active order by name,id",
+    ),
+  );
+
   const resources: [string, string, z.ZodObject, boolean][] = [
     [
       "courses",
@@ -129,8 +392,14 @@ export function catalog(route: Route) {
       access = path === "card-plans" ? "FINANCE" : "ADMIN";
     const sessions = path === "sessions";
     const select = sessions
-      ? "select a.*,active_holds(a.id) active_holds,coalesce(a.points_cost_override,p.points_cost,c.points_cost) points_cost,c.name,r.name room_name,co.name cohort_name from class_sessions a join courses c on c.id=a.course_id left join rooms r on r.id=a.room_id left join cohorts co on co.id=a.cohort_id left join course_price_rules p on p.course_id=a.course_id and p.teacher_id=a.scheduled_teacher_id"
-      : "select a.* from " + table + " a";
+      ? "select a.*," + sessionDetails
+      : path === "price-rules"
+        ? "select a.*,t.name teacher_name,c.name course_name from course_price_rules a join teachers t on t.id=a.teacher_id join courses c on c.id=a.course_id"
+        : path === "availability" || path === "time-offs"
+          ? "select a.*,t.name teacher_name from " +
+            table +
+            " a join teachers t on t.id=a.teacher_id"
+          : "select a.* from " + table + " a";
     route("GET", base, "ADMIN", empty, async ({ s }) =>
       s.rows(
         select +
@@ -275,58 +544,6 @@ export function catalog(route: Route) {
       );
     },
   );
-  for (const table of ["teachers", "students"]) {
-    route("GET", "/admin/" + table, "ADMIN", empty, async ({ s }) =>
-      s.rows(
-        "select a.*,u.email,u.phone,u.status,array(select r.code from user_roles ur join roles r on r.id=ur.role_id where ur.user_id=u.id order by r.code) roles from " +
-          table +
-          " a join users u on a.user_id=u.id where u.status<>'ARCHIVED'",
-      ),
-    );
-    route(
-      "POST",
-      "/admin/" + table,
-      "ADMIN",
-      z.strictObject({
-        email: z.email().toLowerCase(),
-        name: str,
-        phone: str.optional(),
-      }),
-      async ({ s }, b) => {
-        const u = await s.insert("users", {
-          email: b.email,
-          phone: b.phone,
-          status: "PENDING_CLAIM",
-        });
-        await s.rows(
-          "insert into user_roles(user_id,role_id) select $1,id from roles where code=$2",
-          u.id,
-          table === "teachers" ? "TEACHER" : "STUDENT",
-        );
-        return s.insert(table, { user_id: u.id, name: b.name });
-      },
-    );
-    route(
-      "PATCH",
-      "/admin/" + table + "/:id",
-      "ADMIN",
-      z.strictObject({ name: str, phone: str.optional() }),
-      async ({ s, ref }, b) => {
-        const a = await s.one(
-          "update " + table + " set name=$2 where id=$1 returning *",
-          ref,
-          b.name,
-        );
-        if (b.phone)
-          await s.rows(
-            "update users set phone=$2 where id=$1",
-            a.user_id,
-            b.phone,
-          );
-        return a;
-      },
-    );
-  }
   route("GET", "/teachers/me/schedule", "TEACHER", empty, async ({ s, u }) =>
     s.rows(
       "select a.*,c.name,r.name room_name from class_sessions a join courses c on c.id=a.course_id left join rooms r on r.id=a.room_id where a.actual_teacher_id=$1 or a.scheduled_teacher_id=$1 order by a.starts_at",

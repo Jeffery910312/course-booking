@@ -14,7 +14,8 @@ import {
 import { expire } from "./cards.ts";
 import { autoCancel } from "./bookings.ts";
 import { scanScheduledNotifications } from "./line.ts";
-import { expireSeatHolds } from "./sales.ts";
+import { hasActiveBaseSalaryInPeriod } from "./payroll.ts";
+import { cancelPendingOrder, promoteReleasedSeats } from "./refunds.ts";
 // Included in ORDER_BANK so existing close checks and the six-rule API agree.
 const REFUND_INTEGRITY = `select coalesce(r.id,b.id) id
  from (select * from bank_statement_entries where status='UNALLOCATED_REFUND') b
@@ -24,6 +25,8 @@ const REFUND_INTEGRITY = `select coalesce(r.id,b.id) id
  or b.matched_payment_id is not null or b.amount_minor<>r.amount_minor or r.status not in ('APPROVED','PAID')
  or r.payment_id is not null or r.card_id is not null or r.points<>0
  or (r.order_id is not null and o.student_id is distinct from r.student_id)
+ or (r.disposition='CANCEL_ORDER_AND_REFUND' and (o.status is distinct from 'CANCELLED' or o.needs_refund_review
+   or exists(select from order_seat_holds h where h.order_id=o.id and h.status='ACTIVE')))
  or (r.status='PAID')<>(f.id is not null)
  or (f.id is not null and (f.bank_entry_id is distinct from b.id or f.amount_minor<>r.amount_minor or f.payment_id is not null))
 union select coalesce(x.source_id,j.source_id) from
@@ -106,7 +109,22 @@ union select t.id from payroll_statements t join payroll_runs r on r.id=t.run_id
 where t.net_minor is distinct from (select sum(amount_minor) from payroll_items where statement_id=t.id)
 or (r.status='PAID' and pp.id is null) or pp.amount_minor<>t.net_minor
 union select i.id from payroll_items i join payroll_statements t on t.id=i.statement_id join payroll_runs r on r.id=t.run_id and r.revision=t.revision
-left join session_pay_snapshots p on p.id=i.source_id where i.item_type='SESSION' and (p.id is null or p.teacher_id<>t.teacher_id or i.amount_minor<>p.amount_minor)`,
+ left join session_pay_snapshots p on p.id=i.source_id where i.item_type='SESSION' and (p.id is null or p.teacher_id<>t.teacher_id or i.amount_minor<>p.amount_minor)
+ union select i.id from payroll_items i join payroll_statements t on t.id=i.statement_id
+ left join payroll_adjustments a on a.id=i.source_id
+ where i.item_type='ADJUSTMENT' and (a.id is null or a.teacher_id<>t.teacher_id or a.run_id<>t.run_id or a.amount_minor<>i.amount_minor)
+ union select a.id from payroll_adjustments a join payroll_runs r on r.id=a.run_id
+ where r.status<>'DRAFT' and not exists(select from payroll_statements t join payroll_items i on i.statement_id=t.id
+   where t.run_id=r.id and t.revision=r.revision and t.teacher_id=a.teacher_id and i.item_type='ADJUSTMENT' and i.source_id=a.id)
+ union select coalesce(x.source_id,j.source_id) from (
+   select t.id source_id,'SALARY' kind,'PAYROLL' dr,'PAYABLE' cr,t.net_minor amount
+   from payroll_statements t join payroll_runs r on r.id=t.run_id and r.revision=t.revision
+   where r.status in ('CONFIRMED','PAID') and t.net_minor>0
+   union all select id,'SALARY_PAID','PAYABLE','BANK',amount_minor from payroll_payments where amount_minor>0
+ ) x full join (select * from journal_entries where kind in ('SALARY','SALARY_PAID')) j using(source_id,kind)
+ where x.source_id is null or j.id is null or (select count(*) from journal_lines where entry_id=j.id)<>2
+ or not exists(select from journal_lines where entry_id=j.id and account=x.dr and debit_minor=x.amount)
+ or not exists(select from journal_lines where entry_id=j.id and account=x.cr and credit_minor=x.amount)`,
   HASH_CHAIN: `select id from (select id,entry_hash,ledger_hash(l) actual,sequence_no,row_number() over w n,previous_hash,lag(entry_hash,1,repeat('0',64)) over w prev from card_ledger l window w as(partition by card_id order by sequence_no)) h where actual<>entry_hash or prev<>previous_hash or sequence_no<>n`,
 };
 export async function check(s: Sql) {
@@ -126,11 +144,20 @@ export async function check(s: Sql) {
     await s.insert("reconciliation_issues", { run_id: run.id, ...i });
   return { ...run, issues };
 }
-// One read statement gives both precheck and close a consistent MVCC snapshot.
+// The six checks use a single MVCC snapshot. Close also serializes salary changes.
 const checkCounts = Object.entries(rules)
   .map(([key, sql]) => `'${key}',(select count(*) from (${sql}) issue)`)
   .join(",");
 async function precheck(s: Sql, ref: string) {
+  const { period_start, period_end } = await s.one(
+    "select period_start,period_end from accounting_periods where id=$1",
+    ref,
+  );
+  const hasBase = await hasActiveBaseSalaryInPeriod(
+    s,
+    period_start,
+    period_end,
+  );
   const row = await s.one(
     `with p as (select *,period_start::timestamp at time zone 'Asia/Taipei' lo,period_end::timestamp at time zone 'Asia/Taipei' hi from accounting_periods where id=$1),
  sessions as (select a.* from class_sessions a,p where a.starts_at>=p.lo and a.starts_at<p.hi)
@@ -138,13 +165,14 @@ async function precheck(s: Sql, ref: string) {
  (select count(*)::int from sessions where starts_at<=clock_timestamp() and status='PUBLISHED') uncompleted_sessions,
  (select count(*)::int from bookings b join sessions a on a.id=b.session_id where b.status='CONFIRMED' and a.ends_at<=clock_timestamp()) unsettled_bookings,
  (select count(*)::int from sessions a where status='COMPLETED' and not exists(select from session_pay_snapshots where session_id=a.id)) missing_pay_snapshots,
- ((exists(select from sessions where status='COMPLETED') or exists(select from teacher_pay_rules pr
-   join teachers t on t.id=pr.teacher_id where pr.active and t.active and pr.rule_type='BASE_SALARY'
-   and pr.effective_from<=p.period_start and (pr.effective_until is null or pr.effective_until>p.period_start)))
+ (select count(*)::int from bank_statement_entries where status='UNMATCHED' and tx_date>=p.period_start and tx_date<p.period_end) unmatched_bank_entries,
+ (select count(*)::int from orders where needs_refund_review and created_at>=p.lo and created_at<p.hi) needs_refund_review_orders,
+ (($2::boolean or exists(select from sessions where status='COMPLETED'))
  and not exists(select from payroll_runs r where r.period_start=p.period_start and r.period_end=p.period_end and r.status in ('CONFIRMED','PAID')))::int unconfirmed_payroll_runs,
  (select count(*)::int from refund_requests where status='APPROVED' and created_at<p.hi) pending_refunds,
  json_build_object(${checkCounts}) summary from p`,
     ref,
+    hasBase,
   );
   const blockers = [
     "uncompleted_sessions",
@@ -226,6 +254,7 @@ export function accounting(route: Route) {
     "FINANCE",
     empty,
     async ({ s, ref, u, reply }) => {
+      await s.rows("select pg_advisory_xact_lock(7162)");
       await s.rows("select pg_advisory_xact_lock(47111)");
       const report = await precheck(s, ref);
       if (!report.can_close) {
@@ -249,11 +278,64 @@ export function accounting(route: Route) {
   );
 }
 
+// Serialize with settlement/cancellation by locking orders before holds.
+// An in-flight order is retried by the next maintenance tick.
+export async function expireSeatHolds(s: Sql) {
+  const orders = await s.rows(`select id,status from orders o
+    where o.status in ('PENDING_PAYMENT','PENDING_REVIEW') and exists(
+      select from order_seat_holds h where h.order_id=o.id and h.status='ACTIVE'
+      and h.expires_at<=statement_timestamp())
+    order by o.id for update of o skip locked`);
+  if (!orders.length) return [];
+  const seats = await s.rows(
+    `update order_seat_holds set status='EXPIRED'
+    where status='ACTIVE' and expires_at<=clock_timestamp() and order_id=any($1::uuid[])
+    returning id,session_id,order_id`,
+    orders.map((o) => o.id),
+  );
+  const affected = new Set(seats.map((h) => h.order_id));
+  const actor = await s.one(
+    "select id from users where email='system@internal.invalid'",
+  );
+  await promoteReleasedSeats(
+    { s, u: actor } as Ctx,
+    seats.map((h) => h.session_id),
+  );
+  for (const order of orders) {
+    if (!affected.has(order.id)) continue;
+    if (order.status === "PENDING_PAYMENT") {
+      await cancelPendingOrder(s, order.id, "HOLD_EXPIRED");
+    } else {
+      await s.one(
+        "update orders set needs_refund_review=true where id=$1 and status='PENDING_REVIEW' returning id",
+        order.id,
+      );
+    }
+    await s.insert("audit_logs", {
+      actor_id: actor.id,
+      action: "HOLD_EXPIRED",
+      ip: "local",
+      reason: "automatic",
+      epoch: epoch(),
+      detail: {
+        order_id: order.id,
+        previous_status: order.status,
+        needs_refund_review: order.status === "PENDING_REVIEW",
+      },
+    });
+  }
+  return seats;
+}
+
 export async function nightly() {
   const tasks: Record<string, (s: Sql) => Promise<unknown>> = {
     cleanupAuth: async (s) => {
-      await s.rows("delete from auth_sessions where expires_at<now()-interval '7 days'");
-      await s.rows("delete from account_claims where expires_at<now()-interval '30 days'");
+      await s.rows(
+        "delete from auth_sessions where expires_at<now()-interval '7 days'",
+      );
+      await s.rows(
+        "delete from account_claims where expires_at<now()-interval '30 days'",
+      );
     },
     expire: async (s) => {
       const actor = await s.one(

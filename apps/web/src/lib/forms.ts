@@ -15,6 +15,8 @@ export interface Field {
   optional?: boolean
   min?: number
   max?: number
+  maxlength?: number
+  emptyValue?: string | null
   hint?: string
   visible?: (values: FormState) => boolean
 }
@@ -22,7 +24,7 @@ export const select = (key: string, label: string, options: Option[], optional =
 export const decimal = (key: string, label: string, optional = false): Field => ({ key, label, optional, type: 'decimal' })
 export const integer = (key: string, label: string, min = 0, max?: number): Field => ({ key, label, min, max, type: 'integer' })
 export const dateTimeField = (key: string, label: string, optional = false): Field => ({ key, label, type: 'datetime', optional })
-export const reason: Field = { key: 'reason', label: '操作原因', type: 'textarea' }
+export const reason: Field = { key: 'reason', label: '操作原因', type: 'textarea', maxlength: 240 }
 export const textField = (key: string, label: string, optional = false): Field => ({ key, label, optional })
 export const options = (items: Row[], label = 'name'): Option[] => items.map(item => ({ value: item.id, label: String(item[label] ?? item.id) }))
 export const option = (value: string, label: string) => ({ value, label })
@@ -39,13 +41,14 @@ export function initialValues(fields: Field[], row?: Record<string, unknown>): F
   }))
 }
 
-export function formBody(fields: Field[], values: FormState): Record<string, string | number | boolean> {
-  const body: Record<string, string | number | boolean> = {}
+export function formBody(fields: Field[], values: FormState): Record<string, string | number | boolean | null> {
+  const body: Record<string, string | number | boolean | null> = {}
   for (const field of fields) {
     if (field.visible && !field.visible(values)) continue
     if (field.type === 'check') { body[field.key] = values[field.key] === true; continue }
     const value = String(values[field.key] ?? '').trim()
     if (!value) {
+      if (field.emptyValue !== undefined) { body[field.key] = field.emptyValue; continue }
       if (field.optional) continue
       throw new Error('請填寫' + field.label + '。')
     }

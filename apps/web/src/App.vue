@@ -1,6 +1,7 @@
 <script setup lang="ts">
+import { loginDestination } from './router'
 import { computed, onMounted, onUnmounted, ref } from 'vue'
-import { RouterLink, RouterView, useRoute } from 'vue-router'
+import { RouterLink, RouterView, useRoute, useRouter } from 'vue-router'
 import { ChevronRight, Menu, WifiOff, X } from 'lucide-vue-next'
 import type { Role } from '@booking/shared'
 import { get, maintenance, resetPreview } from './api/client'
@@ -9,9 +10,10 @@ import { managementRoles } from './lib/permissions'
 import { adminNavigation, navigation } from './lib/navigation'
 import ReauthModal from './components/ReauthModal.vue'
 import ThemeCycle from './components/ThemeCycle.vue'
-import { defaultPath, user } from './lib/state'
+import { defaultPath, initialize, sessionNotice, user } from './lib/state'
 
 const route = useRoute()
+const router = useRouter()
 const role = computed(() => route.meta.role as Role | undefined)
 const links = computed(() => role.value === 'ADMIN' ? adminNavigation(user.value?.roles ?? []) : role.value ? navigation[role.value] : [])
 const active = computed(() => links.value.find(item => item.path === route.path) ?? links.value[0])
@@ -26,17 +28,31 @@ async function reset() {
 }
 const offline = ref(!navigator.onLine)
 function connectivity() { offline.value = !navigator.onLine }
+async function reconnect() {
+  connectivity()
+  await initialize()
+  void checkWriter()
+  if (user.value && route.path === '/login') await router.replace(loginDestination(route.query.redirect))
+}
 let refresh: ReturnType<typeof setInterval>
+let checkingWriter = false
+async function checkWriter() {
+  if (offline.value || checkingWriter) return
+  checkingWriter = true
+  try {
+    const result = await get<{ ok: boolean; writer?: boolean; state?: string }>('/health/ready')
+    if (!result.ok || typeof result.writer === 'boolean') maintenance.value = !result.ok || !result.writer
+  } catch { /* Keep the latest known maintenance state. */ }
+  finally { checkingWriter = false }
+}
 onMounted(() => {
-  window.addEventListener('online', connectivity)
+  window.addEventListener('online', reconnect)
   window.addEventListener('offline', connectivity)
-  refresh = setInterval(async () => {
-    if (!maintenance.value || offline.value) return
-    try { if ((await get<{ ok: boolean }>('/health/writer')).ok) maintenance.value = false } catch { /* keep banner */ }
-  }, 15_000)
+  void checkWriter()
+  refresh = setInterval(() => { if (maintenance.value) void checkWriter() }, 15_000)
 })
 onUnmounted(() => {
-  window.removeEventListener('online', connectivity)
+  window.removeEventListener('online', reconnect)
   window.removeEventListener('offline', connectivity)
   clearInterval(refresh)
 })
@@ -72,6 +88,7 @@ onUnmounted(() => {
         </div>
       </header>
       <main class="content">
+        <div v-if="sessionNotice" class="message success section-head" role="status">{{ sessionNotice }}<button type="button" class="secondary small" @click="sessionNotice = ''">關閉提示</button></div>
         <p v-if="offline" class="message warning connection" role="status"><WifiOff :size="18" />目前離線。請恢復網路後再查詢或送出操作。</p>
         <p v-if="maintenance" class="message warning connection" role="alert">系統正在唯讀維護。請在恢復寫入後，以相同資料重試未確認操作。</p>
         <RouterView :key="route.path" />

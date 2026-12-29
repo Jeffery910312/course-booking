@@ -35,16 +35,18 @@
 - `PAYROLL`（完課薪資快照、薪資單與實際發薪一致）
 - `HASH_CHAIN`（`card_ledger` 雜湊鏈完整未被竄改）
 
-### 步驟 3：匯出 Omcean 舊系統餘點 CSV 並執行雙向比對
-1. 從 Omcean 後台匯出當日全體學員課卡剩餘點數 CSV。
+### 步驟 3：匯出 Omcean 舊系統餘點與預收價值，執行雙向比對
+
+1. 從 Omcean 匯出同一結帳時點、全體學員的可用點數、保留點數、可用剩餘價值和保留價值。若需合併匯出報表，先核對快照時點和學員編號。正式切轉使用可用與保留分欄，保留欄確實為零才填 `0`。
 2. 至新系統後台「並行對帳中心」上傳 CSV（呼叫 `POST /api/v1/admin/parallel/compare`）：
    - 確認 `mapping` 對應正確（`email`、`legacy_id`、`name`、`remaining_points`，若有保留點欄位則對應 `reserved_points`）。
    - 依 Omcean 匯出格式選擇 `points_scale`（一般小數點數如 `8.5` 選 `DECIMAL`；已換算為百倍整數選 `UNITS`）。
    - 若 Omcean 剩餘點數已扣除預約中課程，保持 `include_reserved = false`；若 Omcean 含未完課預約點數，勾選 `include_reserved = true`。
-   - 有剩餘預收價值時，填入 `remaining_value` 並確認 `value_scale` 是元（`TWD`）或分（`MINOR`），也可用固定為分的 `remaining_value_minor`。若納入保留，分別對照可用與預約保留價值，避免重複加總。核對結果中的 `value_checked=true` 才表示已對價值。
+   - 正式切轉設定 `include_reserved=true`，並帶入 `reserved_points` 及 `reserved_value` 或 `reserved_value_minor`。可用剩餘價值用 `remaining_value` 或 `remaining_value_minor`。一般金額欄以 `value_scale` 指定元（`TWD`）或分（`MINOR`），`_minor` 欄固定為分。保留值與可用值各填一次。
+   - 畫面若未提供金額欄位映射，先將來源表頭改為上述標準名稱再上傳。日結後核對 `report.options.include_reserved=true`、`report.value_checked=true`、`report.value_diff_minor="0"` 和 `report.identity_conflict_count=0`。任一不符，修正檔案後當日重跑。
    - 於 `note` 填寫日結備註（如「12/29 打烊日結」）。
 3. 檢視比對狀態：
-   - **`CLEAN`**：本次已比對項目一致，納入連續零差異計數。若 `value_checked=false`，在日結紀錄標明價值尚待另行核對。
+   - **`CLEAN`** 表示本次已比對項目一致。採用點數或可用餘額口徑的三日紀錄，最多取得 `OPERATIONAL_CLEAN`，供並行營運使用。
    - **`DRIFT_DETECTED`**：立即進入下方「差異排查步驟」，修正後於 **同日重新執行比對**，直到當日最新一筆對帳轉為 `CLEAN`。
 
 ---
@@ -92,9 +94,9 @@
 
 透過 `GET /api/v1/admin/parallel/status` 確認系統指標，須 **全部勾選通過** 方可正式停用舊系統（Omcean）：
 
-- [ ] **連續零差異達標**：`consecutive_clean_days >= 3`（連續至少 3 個台北日曆日，每日最新雙向對帳皆為 `status = CLEAN` 且 `points_diff = 0`）。
-- [ ] **內部財務總帳零異常**：`latest_reconciliation.result === "PASS"`（六大對帳規則全數通過）。
-- [ ] **系統切轉就緒燈號亮綠燈**：儀表板 `cutover_ready === true`。
+- [ ] **連續三日雙核驗**：`consecutive_cutover_days >= 3`，最新日為台北今日或昨日。每日最新報表皆 `CLEAN`，點數與價值差均為零、身分衝突為零，並在相同來源、點數及金額單位下納入保留點數與保留價值。
+- [ ] **內部財務總帳零異常**：最新六大對帳為 24 小時內的 `PASS`。健檢逾期後須重跑。
+- [ ] **正式切轉門檻**：`cutover_grade === "CUTOVER_VERIFIED"`、`cutover_ready === true` 且 `cutover_blockers` 為空。在 `OPERATIONAL_CLEAN` 時維持並行。若出現 `VALUE_NOT_CHECKED` 或 `RESERVED_NOT_INCLUDED`，修正匯出與核驗口徑後重新累計正式日數。若有 `VALUE_DRIFT_PRESENT` 或 `IDENTITY_CONFLICT_PRESENT`，先排查報表明細，再用當日新報表驗證。
 - [ ] **ERP 報表核對無誤**：
   - `GET /admin/erp/trial-balance` 之 `balanced === true`；
   - `GET /admin/erp/deferred-rollforward` 之 `variance_minor === "0"`（預收負債總帳與未作廢實體課卡 100% 帳實相符）。

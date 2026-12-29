@@ -133,11 +133,10 @@ function printReport() {
 
 function exportCsv() {
   const num = (v: string) => formatUnits(BigInt(v))
-  const stamp = `${from.value || 'start'}_${to.value || today()}`
   if (tab.value === 'trial-balance' && trialBalance.value) {
     const r = trialBalance.value
     downloadCsv(
-      `erp-trial-balance-${stamp}.csv`,
+      `erp-trial-balance-${r.from}_${r.to}.csv`,
       ['科目代碼', '科目名稱', '類別', '期初借方（元）', '期初貸方（元）', '本期借方（元）', '本期貸方（元）', '期末借方（元）', '期末貸方（元）'],
       [
         ...r.accounts.map(a => [
@@ -159,7 +158,7 @@ function exportCsv() {
   if (tab.value === 'income-statement' && incomeStatement.value) {
     const r = incomeStatement.value
     downloadCsv(
-      `erp-income-statement-${stamp}.csv`,
+      `erp-income-statement-${r.from}_${r.to}.csv`,
       ['區塊', '項目', '金額（元）／比率'],
       [
         ['營業收入', '出席認列收入', num(r.attended_revenue_minor)],
@@ -179,6 +178,10 @@ function exportCsv() {
         ['現金流備查', '實收合計', num(r.cash_flow_memo.net_cash_in_minor)],
         ['現金流備查', '實發薪資流出', num(r.cash_flow_memo.payroll_paid_out_minor)],
         ['現金流備查', '實際退款流出', num(r.cash_flow_memo.refunds_paid_out_minor ?? '0')],
+        ['現金流備查', '未歸屬銀行入帳', num(r.cash_flow_memo.unallocated_bank_in_minor)],
+        ['現金流備查', '課卡已退款', num(r.cash_flow_memo.card_refunds_paid_minor)],
+        ['現金流備查', '未歸屬入帳已退款', num(r.cash_flow_memo.unallocated_refunds_paid_minor)],
+        ['現金流備查', '銀行淨流量', num(r.cash_flow_memo.net_bank_movement_minor)],
       ],
     )
     return
@@ -186,7 +189,7 @@ function exportCsv() {
   if (tab.value === 'deferred-rollforward' && rollforward.value) {
     const r = rollforward.value
     downloadCsv(
-      `erp-deferred-rollforward-${stamp}.csv`,
+      `erp-deferred-rollforward-${r.from}_${r.to}.csv`,
       ['調節項目', '金額（元）'],
       [
         ['期初預收（可用）', num(r.opening_available_minor)],
@@ -229,7 +232,7 @@ function exportCsv() {
   if (tab.value === 'ledger' && ledger.value) {
     const r = ledger.value
     downloadCsv(
-      `erp-ledger-${stamp}.csv`,
+      `erp-ledger-${r.from}_${r.to}.csv`,
       ['過帳日', '建立時間', '傳票類型', '科目代碼', '科目名稱', '借方（元）', '貸方（元）', '累計餘額（元）', '來源 ID'],
       r.entries.map(e => [
         e.posting_date, dateTime(e.created_at), statusLabel(e.kind), e.account, e.account_name,
@@ -403,6 +406,10 @@ onMounted(load)
         <div><small class="quiet">實收總額</small><strong>{{ money(incomeStatement.cash_flow_memo.net_cash_in_minor) }}</strong></div>
         <div><small class="quiet">實發薪資流出</small><strong>{{ money(incomeStatement.cash_flow_memo.payroll_paid_out_minor) }}</strong></div>
         <div><small class="quiet">實際退款流出</small><strong>{{ money(incomeStatement.cash_flow_memo.refunds_paid_out_minor ?? '0') }}</strong></div>
+        <div><small class="quiet">未歸屬銀行入帳</small><strong>{{ money(incomeStatement.cash_flow_memo.unallocated_bank_in_minor) }}</strong></div>
+        <div><small class="quiet">課卡已退款</small><strong>{{ money(incomeStatement.cash_flow_memo.card_refunds_paid_minor) }}</strong></div>
+        <div><small class="quiet">未歸屬入帳已退款</small><strong>{{ money(incomeStatement.cash_flow_memo.unallocated_refunds_paid_minor) }}</strong></div>
+        <div><small class="quiet">銀行淨流量</small><strong>{{ money(incomeStatement.cash_flow_memo.net_bank_movement_minor) }}</strong></div>
       </div>
     </div>
     </template>

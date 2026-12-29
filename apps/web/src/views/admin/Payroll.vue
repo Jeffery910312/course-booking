@@ -42,7 +42,7 @@ const guaranteeOptions = [
 ]
 const teacherField = () => allowed('/admin/teachers') ? select('teacher_id', '老師', options(teachers.value)) : textField('teacher_id', '老師 UUID')
 const fields = computed<Field[]>(() => [
-  teacherField(), allowed('/admin/courses') ? select('course_id', '適用課程', options(courses.value), true) : textField('course_id', '適用課程 UUID', true),
+  teacherField(), { ...(allowed('/admin/courses') ? select('course_id', '適用課程', options(courses.value), true) : textField('course_id', '適用課程 UUID', true)), visible: state => state.rule_type !== 'BASE_SALARY' },
   { ...textField('category', '適用分類', true), visible: state => state.rule_type !== 'BASE_SALARY' }, select('rule_type', '計薪方式', kindOptions),
   { key: 'effective_from', label: '生效起日', type: 'date', initial: today().slice(0, 7) + '-01', visible: state => state.rule_type === 'BASE_SALARY' },
   { key: 'effective_until', label: '生效迄日（不含）', type: 'date', optional: true, visible: state => state.rule_type === 'BASE_SALARY' },
@@ -95,7 +95,6 @@ function editRule(row?: Row) {
   Object.assign(values, initialValues(fields.value, row))
   if (row?.rule_type === 'BASE_SALARY') {
     values.effective_from = String(row.effective_from ?? '') > today() ? String(row.effective_from) : today()
-    values.effective_until = ''
   }
   if (!row) {
     values.min_guarantee_minor = '0'

@@ -36,7 +36,8 @@ export const navigation = {
 }
 export function adminNavigation(roles: readonly string[]) {
   return navigation.ADMIN.filter(item => canOpenAdmin(roles, item.key)).map(item => ({ ...item, name:
-    item.key === 'people' && !canManage(roles, '/admin/students') ? '帳號角色' :
+    item.key === 'people' && !canManage(roles, '/admin/students') ? '認領與帳號角色' :
+    item.key === 'orders' && !canManage(roles, '/admin/orders') ? '現場代建單' :
     item.key === 'accounting' && !canManage(roles, '/admin/accounting') ? '稽核日誌' : item.name,
   }))
 }

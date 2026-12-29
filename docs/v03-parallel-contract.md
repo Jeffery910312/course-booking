@@ -1,4 +1,4 @@
-# v0.3.2 新舊系統並行互作備份與每日雙向對帳 API 合約
+# v0.4.0 新舊系統並行互作備份與每日雙向對帳 API 合約
 
 本文件定義 `apps/api/src/parallel.ts`（`export function parallel(route: Route)`）與 `packages/db/migrations/013.sql`（`parallel_sync_checks`）之完整 API 規格，供前端管理後台直接對接。
 
@@ -23,8 +23,9 @@
 
 回傳即時系統摘要、最新財務內部對帳結果、最新雙系統對帳紀錄、連續零差異台北日數（`consecutive_clean_days`）與是否達標切轉（`cutover_ready`）。
 
-- `consecutive_clean_days`：針對 `parallel_sync_checks` 按「不重複台北日期（`check_date`）」取該日最新一筆對帳結果，從最近一筆對帳日依台北日曆日連續遞減計數，統計連續幾日皆滿足 `status = 'CLEAN'` 且 `points_diff = '0'`（遇日期中斷或異常即停止）。
-- 連續紀錄須沿用同一 `source` 和 `include_reserved` 口徑。最新並行對帳須為台北今日或昨日，最新內部帳務對帳須於 24 小時內通過。`cutover_ready` 僅在 `cutover_blockers` 為空時為 `true`。
+- `consecutive_clean_days` 依台北 `check_date` 每日取最新一筆（依 `created_at DESC, id DESC`）。最新對帳須為台北今日或昨日，向前逐日要求 `CLEAN`、`points_diff="0"`、零身分衝突，且 `source`、`points_scale`、`value_scale`、`include_reserved` 皆須一致。日期中斷、差異或設定變更即停止。
+- `consecutive_cutover_days` 另外要求每日 `identity_conflict_count=0`、`value_checked=true`、`value_diff_minor="0"`、無逐筆價值差異、`include_reserved=true`，且兩個單位均有明確紀錄。缺少雙核驗證據的歷史報表可用於營運比對，不能補作正式切轉日。
+- `OPERATIONAL_CLEAN` 代表連續至少三日營運比對零差異，仍缺價值或保留核驗。`CUTOVER_VERIFIED` 代表連續至少三日通過雙核驗，且最新六大帳務健檢為 24 小時內的 `PASS`。其餘為 `NOT_READY`。只有 `CUTOVER_VERIFIED` 會回傳 `cutover_ready=true`。
 
 | `cutover_blockers` | 條件 |
 |---|---|
@@ -34,9 +35,14 @@
 | `NO_PARALLEL_CHECKS` | 找不到並行對帳 |
 | `LATEST_CHECK_HAS_DRIFT` | 最新並行對帳有差異或缺漏，包含價值差異與身分衝突 |
 | `PARALLEL_CHECK_STALE` | 最新並行對帳通過但日期不是台北今日或昨日 |
-| `CONSECUTIVE_CLEAN_DAYS_BELOW_3` | 最新並行對帳有效，但連續達標少於三日 |
+| `CONSECUTIVE_CLEAN_DAYS_BELOW_3` | 最新並行對帳有效，但連續零差異少於三日 |
+| `VALUE_NOT_CHECKED` | 最近三日窗口內有報表未核驗剩餘預收價值 |
+| `RESERVED_NOT_INCLUDED` | 最近三日窗口內有報表未納入預約保留點數與價值 |
+| `VALUE_DRIFT_PRESENT` | 最近三日窗口內有總額或逐筆價值差異 |
+| `IDENTITY_CONFLICT_PRESENT` | 最近三日窗口內有身分對應衝突 |
+| `CONSECUTIVE_CUTOVER_DAYS_BELOW_3` | 連續完整雙核驗少於三日 |
 
-內部帳務和並行對帳各依表列順序最多回傳一個阻擋原因。
+前三個內部帳務原因擇一回傳，原有四個並行狀態原因也擇一。雙核驗阻擋可同時回傳。三日窗口從最新有效對帳日往前算兩個台北日，缺日會中斷連續天數。
 
 ### Response `200 OK`
 
@@ -76,6 +82,8 @@
     "note": "每日晚間核對完成"
   },
   "consecutive_clean_days": 3,
+  "consecutive_cutover_days": 3,
+  "cutover_grade": "CUTOVER_VERIFIED",
   "cutover_ready": true,
   "cutover_blockers": [],
   "recent_checks": [
@@ -130,6 +138,8 @@
 | `source` | `string` | `"OMCEAN"` | 舊系統來源識別碼，對應 `external_mappings.source` |
 | `note` | `string` (max 500) | `""` | 對帳備註 |
 
+`mapping` 可只對應非標準表頭。原檔中同名的標準欄位會自動保留，前提是該標準鍵未明確指定且原表頭沒有被映射給其他用途。例如 `{ "email": "電子郵件" }` 不會漏掉原名為 `remaining_value_minor` 的欄位。
+
 ### 配對與分類規則
 
 1. 每列 CSV 至少須提供 `email` 或 `legacy_id` 之一，且 `remaining_points` 不可為負。
@@ -165,6 +175,15 @@
   "points_diff": "-100",
   "status": "DRIFT_DETECTED",
   "note": "2026-12-29 日結雙系統對帳",
+  "latest_reconciliation": null,
+  "consecutive_clean_days": 0,
+  "consecutive_cutover_days": 0,
+  "cutover_grade": "NOT_READY",
+  "cutover_ready": false,
+  "cutover_blockers": [
+    "RECONCILIATION_MISSING", "LATEST_CHECK_HAS_DRIFT",
+    "VALUE_NOT_CHECKED", "RESERVED_NOT_INCLUDED", "CONSECUTIVE_CUTOVER_DAYS_BELOW_3"
+  ],
   "report": {
     "value_checked": false,
     "value_drift_count": 0,
@@ -212,6 +231,8 @@
 ```
 
 ### Error Responses
+
+本端點存檔後回傳與 `GET /admin/parallel/status` 採用相同規則計算的切轉資訊。`status` 仍表示本次報表的比對結果。重送同一 Idempotency-Key 時會取得原回應，查詢最新切轉狀態請用 GET。
 
 - `400 INVALID`：CSV 格式錯誤、缺少 `email`/`legacy_id`、點數格式錯誤或為負值、欄位型別不符。
 - `401 UNAUTHORIZED` / `403 FORBIDDEN` / `403 CSRF` / `400 IDEMPOTENCY_REQUIRED`。

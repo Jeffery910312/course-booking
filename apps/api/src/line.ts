@@ -209,7 +209,34 @@ export async function enqueueNotification(
   return Boolean(row);
 }
 
+// Claim and enqueue together so retries cannot lose or duplicate a broadcast.
+export async function queueAnnouncements(
+  s: Sql,
+  only?: string,
+): Promise<number> {
+  const result = await s.one(
+    `with due as (
+   select id from announcements where ($1::uuid is null or id=$1) and active and broadcast_line
+     and broadcast_sent_at is null and starts_at<=now() and (ends_at is null or ends_at>now())
+   order by id for update skip locked
+ ), marked as (
+   update announcements a set broadcast_sent_at=now() from due where a.id=due.id returning a.*
+ ), queued as (
+   insert into notification_outbox(user_id,channel,event_type,dedupe_key,payload)
+   select e.user_id,'LINE','ANNOUNCEMENT','announcement:'||a.id||':'||e.user_id,
+     jsonb_build_object('title',a.title,'body',a.body,'meta',jsonb_build_object('announcement_id',a.id,'level',a.level,'audience',a.audience))
+   from marked a cross join external_identities e join users u on u.id=e.user_id
+   where e.provider='LINE' and u.status='ACTIVE' and (a.audience='ALL' or exists(
+    select from user_roles ur join roles r on r.id=ur.role_id where ur.user_id=u.id and r.code||'S'=a.audience))
+   on conflict(dedupe_key) do nothing returning id
+ ) select count(*)::int n from queued`,
+    only ?? null,
+  );
+  return result.n;
+}
+
 export async function scanScheduledNotifications(s: Sql) {
+  const announcements = await queueAnnouncements(s);
   let class_24h = 0;
   let class_2h = 0;
   let card_7d = 0;
@@ -330,7 +357,8 @@ export async function scanScheduledNotifications(s: Sql) {
     class_2h,
     card_7d,
     card_3d,
-    total: class_24h + class_2h + card_7d + card_3d,
+    announcements,
+    total: announcements + class_24h + class_2h + card_7d + card_3d,
   };
 }
 
@@ -427,22 +455,19 @@ export async function dispatchPendingNotifications(
       let ok = false;
       let errMsg: string | null = null;
       try {
-        const res = await lineFetch(
-          "https://api.line.me/v2/bot/message/push",
-          {
-            method: "POST",
-            headers: {
-              Authorization: `Bearer ${cfg.messagingToken}`,
-              "Content-Type": "application/json",
-              "X-Line-Retry-Key": String(row.id),
-            },
-            body: JSON.stringify({
-              to: String(row.provider_subject),
-              messages: [{ type: "text", text }],
-            }),
-            signal: AbortSignal.timeout(10000),
+        const res = await lineFetch("https://api.line.me/v2/bot/message/push", {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${cfg.messagingToken}`,
+            "Content-Type": "application/json",
+            "X-Line-Retry-Key": String(row.id),
           },
-        );
+          body: JSON.stringify({
+            to: String(row.provider_subject),
+            messages: [{ type: "text", text }],
+          }),
+          signal: AbortSignal.timeout(10000),
+        });
         // LINE HTTP 409 means the same X-Line-Retry-Key was already accepted.
         if (res.ok || res.status === 409) {
           ok = true;
@@ -548,7 +573,15 @@ const dispatchBodySchema = z.strictObject({
   limit: z.int().min(1).max(200).default(50),
 });
 
-export function line(route: Route, app: FastifyInstance) {
+export function line(
+  route: Route,
+  app: FastifyInstance,
+  canManage: (
+    roles: readonly string[],
+    path: string,
+    write: boolean,
+  ) => boolean,
+) {
   const secure =
     process.env.NODE_ENV === "production" ||
     process.env.SECURE_COOKIE === "true";
@@ -580,18 +613,16 @@ export function line(route: Route, app: FastifyInstance) {
 
       let userId: string | null = null;
       if (q.mode === "link") {
-        const sess = await tx(
-          (s) => loadSessionUser(s, r.cookies.sid),
-          false,
-        );
+        const sess = await tx((s) => loadSessionUser(s, r.cookies.sid), false);
         if (!sess) fail("UNAUTHORIZED", 401);
         userId = sess.u.id;
       }
 
       if (!cfg.login_enabled) {
-        return reply
-          .code(503)
-          .send({ error: "LINE_NOT_CONFIGURED", message: "LINE Login is not configured" });
+        return reply.code(503).send({
+          error: "LINE_NOT_CONFIGURED",
+          message: "LINE Login is not configured",
+        });
       }
 
       const state = token();
@@ -651,10 +682,12 @@ export function line(route: Route, app: FastifyInstance) {
         !wantsJson && Boolean(r.headers.accept?.includes("text/html"));
       const cfg = lineConfig();
       if (!cfg.login_enabled) {
-        if (wantsHtml) return reply.redirect("/?line=error&reason=not_configured");
-        return reply
-          .code(503)
-          .send({ error: "LINE_NOT_CONFIGURED", message: "LINE Login is not configured" });
+        if (wantsHtml)
+          return reply.redirect("/?line=error&reason=not_configured");
+        return reply.code(503).send({
+          error: "LINE_NOT_CONFIGURED",
+          message: "LINE Login is not configured",
+        });
       }
 
       if (q.error) {
@@ -670,14 +703,17 @@ export function line(route: Route, app: FastifyInstance) {
 
       const oauth = verifyOAuthCookie(rawCookie, cfg.channelSecret);
       if (!oauth || !q.state || !safeEq(q.state, oauth.state)) {
-        if (wantsHtml) return reply.redirect("/?line=error&reason=invalid_state");
-        return reply
-          .code(400)
-          .send({ error: "INVALID_STATE", message: "Invalid or expired OAuth state" });
+        if (wantsHtml)
+          return reply.redirect("/?line=error&reason=invalid_state");
+        return reply.code(400).send({
+          error: "INVALID_STATE",
+          message: "Invalid or expired OAuth state",
+        });
       }
 
       if (!q.code) {
-        if (wantsHtml) return reply.redirect("/?line=error&reason=missing_code");
+        if (wantsHtml)
+          return reply.redirect("/?line=error&reason=missing_code");
         return reply
           .code(400)
           .send({ error: "INVALID", message: "Missing authorization code" });
@@ -689,7 +725,11 @@ export function line(route: Route, app: FastifyInstance) {
           (s) => loadSessionUser(s, r.cookies.sid),
           false,
         );
-        if (!oauth.user_id || !currentSess || currentSess.u.id !== oauth.user_id) {
+        if (
+          !oauth.user_id ||
+          !currentSess ||
+          currentSess.u.id !== oauth.user_id
+        ) {
           if (wantsJson) {
             return reply.code(403).send({
               error: "FORBIDDEN",
@@ -709,10 +749,12 @@ export function line(route: Route, app: FastifyInstance) {
         cfg.channelSecret,
       );
       if (!idToken) {
-        if (wantsHtml) return reply.redirect("/?line=error&reason=token_exchange_failed");
-        return reply
-          .code(401)
-          .send({ error: "UNAUTHORIZED", message: "LINE token exchange failed" });
+        if (wantsHtml)
+          return reply.redirect("/?line=error&reason=token_exchange_failed");
+        return reply.code(401).send({
+          error: "UNAUTHORIZED",
+          message: "LINE token exchange failed",
+        });
       }
 
       const verified = await verifyLineIdToken(
@@ -721,10 +763,12 @@ export function line(route: Route, app: FastifyInstance) {
         oauth.nonce,
       );
       if (!verified) {
-        if (wantsHtml) return reply.redirect("/?line=error&reason=verify_failed");
-        return reply
-          .code(401)
-          .send({ error: "UNAUTHORIZED", message: "LINE id_token verification failed" });
+        if (wantsHtml)
+          return reply.redirect("/?line=error&reason=verify_failed");
+        return reply.code(401).send({
+          error: "UNAUTHORIZED",
+          message: "LINE id_token verification failed",
+        });
       }
 
       if (oauth.mode === "link") {
@@ -732,7 +776,11 @@ export function line(route: Route, app: FastifyInstance) {
         try {
           linked = await tx(async (s) => {
             const currentSess = await loadSessionUser(s, r.cookies.sid);
-            if (!oauth.user_id || !currentSess || currentSess.u.id !== oauth.user_id) {
+            if (
+              !oauth.user_id ||
+              !currentSess ||
+              currentSess.u.id !== oauth.user_id
+            ) {
               fail("FORBIDDEN", 403, "SESSION_MISMATCH");
             }
             const bySub = await s.maybe(
@@ -794,7 +842,7 @@ export function line(route: Route, app: FastifyInstance) {
       const loginResult = await tx(async (s) => {
         const user = await s.maybe(
           userProfileSelect +
-            " join external_identities e on e.user_id=u.id where e.provider='LINE' and e.provider_subject=$1 and u.status='ACTIVE'",
+            " join external_identities e on e.user_id=u.id where e.provider='LINE' and e.provider_subject=$1 and u.status='ACTIVE' for share of u",
           verified.sub,
         );
         if (!user) return null;
@@ -821,9 +869,10 @@ export function line(route: Route, app: FastifyInstance) {
         if (wantsHtml) {
           return reply.redirect("/?line=unlinked");
         }
-        return reply
-          .code(401)
-          .send({ error: "LINE_NOT_LINKED", message: "LINE account is not linked" });
+        return reply.code(401).send({
+          error: "LINE_NOT_LINKED",
+          message: "LINE account is not linked",
+        });
       }
 
       reply.setCookie("sid", loginResult.sid, {
@@ -854,17 +903,15 @@ export function line(route: Route, app: FastifyInstance) {
       reply.header("cache-control", "no-store");
       const cfg = lineConfig();
       if (!cfg.channelId) {
-        return reply
-          .code(503)
-          .send({ error: "LINE_NOT_CONFIGURED", message: "LINE Login is not configured" });
+        return reply.code(503).send({
+          error: "LINE_NOT_CONFIGURED",
+          message: "LINE Login is not configured",
+        });
       }
       const b = liffBodySchema.parse(r.body ?? {});
 
       if (b.mode === "link") {
-        const sess = await tx(
-          (s) => loadSessionUser(s, r.cookies.sid),
-          false,
-        );
+        const sess = await tx((s) => loadSessionUser(s, r.cookies.sid), false);
         if (!sess) fail("UNAUTHORIZED", 401);
         if (sess.csrf !== r.headers["x-csrf-token"]) fail("CSRF", 403);
       }
@@ -929,7 +976,7 @@ export function line(route: Route, app: FastifyInstance) {
       const loginResult = await tx(async (s) => {
         const user = await s.maybe(
           userProfileSelect +
-            " join external_identities e on e.user_id=u.id where e.provider='LINE' and e.provider_subject=$1 and u.status='ACTIVE'",
+            " join external_identities e on e.user_id=u.id where e.provider='LINE' and e.provider_subject=$1 and u.status='ACTIVE' for share of u",
           verified.sub,
         );
         if (!user) return null;
@@ -953,9 +1000,10 @@ export function line(route: Route, app: FastifyInstance) {
       }, true);
 
       if (!loginResult) {
-        return reply
-          .code(401)
-          .send({ error: "LINE_NOT_LINKED", message: "LINE account is not linked" });
+        return reply.code(401).send({
+          error: "LINE_NOT_LINKED",
+          message: "LINE account is not linked",
+        });
       }
 
       reply.setCookie("sid", loginResult.sid, {
@@ -1057,10 +1105,7 @@ export function line(route: Route, app: FastifyInstance) {
       reply.header("cache-control", "no-store");
       const b = dispatchBodySchema.parse(r.body ?? {});
       const key = r.headers["idempotency-key"];
-      if (
-        typeof key !== "string" ||
-        !/^[-A-Za-z0-9_.:]{8,128}$/.test(key)
-      ) {
+      if (typeof key !== "string" || !/^[-A-Za-z0-9_.:]{8,128}$/.test(key)) {
         fail("IDEMPOTENCY_REQUIRED", 400);
       }
       const request_hash = digest(json(["POST", r.url, b]));
@@ -1069,7 +1114,7 @@ export function line(route: Route, app: FastifyInstance) {
       const pre = await tx(async (s) => {
         const sess = await loadSessionUser(s, r.cookies.sid);
         if (!sess) fail("UNAUTHORIZED", 401);
-        owned(sess.u.roles.includes("ADMIN"));
+        owned(canManage(sess.u.roles, "/admin/notifications/dispatch", true));
         if (sess.csrf !== r.headers["x-csrf-token"]) fail("CSRF", 403);
 
         await s.rows(
@@ -1082,8 +1127,7 @@ export function line(route: Route, app: FastifyInstance) {
           key,
         );
         if (prev) {
-          if (prev.request_hash !== request_hash)
-            fail("IDEMPOTENCY_CONFLICT");
+          if (prev.request_hash !== request_hash) fail("IDEMPOTENCY_CONFLICT");
           return { cached: true as const, response: prev.response };
         }
 

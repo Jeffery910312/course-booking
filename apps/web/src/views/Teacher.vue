@@ -3,19 +3,20 @@ import { computed, onMounted, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { CalendarDays, ClipboardCheck, Wallet } from 'lucide-vue-next'
 import { get, write } from '../api/client'
-import type { Attendance, Estimate, Room, Session, Statement as PayStatement } from '../api/types'
+import type { Attendance, Estimate, Room, Row, Session, Statement as PayStatement } from '../api/types'
 import Account from '../components/Account.vue'
 import AnnouncementBoard from '../components/AnnouncementBoard.vue'
 import Badge from '../components/Badge.vue'
 import CalendarBoard from '../components/CalendarBoard.vue'
+import DataTable from '../components/DataTable.vue'
 import Empty from '../components/Empty.vue'
 import Feedback from '../components/Feedback.vue'
 import Modal from '../components/Modal.vue'
 import Statement from '../components/Statement.vue'
 import { dateTime, money, points, shortId, sum, today } from '../lib/format'
-import { matchesRoom, roomName, roomOptions } from '../lib/calendar'
+import { matchesRoom, minuteLabel, roomName, roomOptions } from '../lib/calendar'
 import { autoCancelNotice } from '../lib/autoCancel'
-import { useAction, user } from '../lib/state'
+import { useAction, useLatestRequest, user } from '../lib/state'
 
 const route = useRoute()
 type TeacherSession = Omit<Session, 'points_cost'> & { points_cost?: string }
@@ -23,6 +24,10 @@ const router = useRouter()
 const page = computed(() => String(route.params.page || 'schedule'))
 const titles: Record<string, string> = { schedule: '我的課表', attendance: '點名與完課', stats: '授課統計', pay: '我的薪資' }
 const schedule = ref<TeacherSession[]>([])
+const availability = ref<Row[]>([])
+const timeOffs = ref<Row[]>([])
+const weekdayNames = ['日', '一', '二', '三', '四', '五', '六']
+const availabilityRows = computed(() => availability.value.map(item => ({ ...item, day: '週' + weekdayNames[Number(item.weekday)], hours: minuteLabel(Number(item.start_minute)) + ' – ' + minuteLabel(Number(item.end_minute)) })))
 const rooms = ref<Room[]>([])
 const roomFilter = ref('')
 const courseMap = ref(new Map<string, { id: string; name: string; type: string }>())
@@ -32,12 +37,12 @@ const estimate = ref<Estimate[]>([])
 const actualAttendance = ref<Record<string, number>>({})
 const statements = ref<PayStatement[]>([])
 const users = ref<Attendance[]>([])
-const choices = ref<Record<string, Attendance['status']>>({})
+const choices = ref<Record<string, string>>({})
 const selected = ref<TeacherSession>()
 const statement = ref<PayStatement>()
 const completeConfirm = ref(false)
 const load = useAction()
-const roster = useAction()
+const roster = useLatestRequest<Attendance[]>()
 const { busy, error, notice, run } = useAction()
 const isActual = (item: TeacherSession) => (item.actual_teacher_id ?? item.scheduled_teacher_id) === user.value?.teacher_id
 const scheduleLabel = (item: TeacherSession) => !isActual(item) ? '已改派' : item.scheduled_teacher_id === user.value?.teacher_id ? '本人原排班' : '代課'
@@ -48,9 +53,9 @@ function goToAttendance(item: TeacherSession) {
 }
 const attendanceSessions = computed(() => schedule.value.filter(item => isActual(item) && item.status !== 'CANCELLED'))
 const pending = computed(() => users.value.filter(item => !item.status || item.status === 'CONFIRMED'))
-const records = computed(() => pending.value.flatMap(item => {
+const records = computed(() => users.value.flatMap(item => {
   const status = choices.value[item.booking_id]
-  return status === 'ATTENDED' || status === 'NO_SHOW' ? [{ booking_id: item.booking_id, status }] : []
+  return status !== item.status && (status === 'ATTENDED' || status === 'NO_SHOW') ? [{ booking_id: item.booking_id, status }] : []
 }))
 const totalPay = computed(() => sum(estimate.value, item => item.amount_minor))
 const actualTotal = computed(() => estimate.value.every(item => item.session_id in actualAttendance.value)
@@ -59,7 +64,12 @@ const actualTotal = computed(() => estimate.value.every(item => item.session_id 
 
 async function loadActualAttendance() {
   actualAttendance.value = {}
-  const sessions = estimate.value
+  const sessions = estimate.value.filter(item => {
+    const count = item.rule_snapshot?.attended
+    if (typeof count !== 'number') return true
+    actualAttendance.value[item.session_id] = count
+    return false
+  })
   let failed = false
   for (let index = 0; index < sessions.length; index += 8) {
     const group = sessions.slice(index, index + 8)
@@ -92,7 +102,10 @@ async function loadSchedule() {
 async function refresh() {
   await load.run(async () => {
     if (page.value === 'schedule' || page.value === 'attendance') {
-      await loadSchedule()
+      await Promise.all([loadSchedule(), ...(page.value === 'schedule' ? [
+        get<Row[]>('/teachers/me/availability').then(value => { availability.value = value }),
+        get<Row[]>('/teachers/me/time-offs').then(value => { timeOffs.value = value }),
+      ] : [])])
       const target = schedule.value.find(item => item.id === (selected.value?.id ?? route.query.session))
       if (page.value === 'attendance' && target && isActual(target)) await openRoster(target)
     }
@@ -110,9 +123,10 @@ function openRoster(session: TeacherSession) {
   selected.value = session
   users.value = []
   choices.value = {}
-  return roster.run(async () => {
-    users.value = await get<Attendance[]>('/teachers/me/sessions/' + session.id + '/students')
-  })
+  return roster.load(() => get<Attendance[]>('/teachers/me/sessions/' + session.id + '/students'), value => { users.value = value; choices.value = Object.fromEntries(value.map(item => [item.booking_id, item.status ?? ''])) })
+}
+function markAllAttended() {
+  choices.value = Object.fromEntries(users.value.map(item => [item.booking_id, 'ATTENDED']))
 }
 function saveAttendance() {
   const session = selected.value
@@ -120,7 +134,7 @@ function saveAttendance() {
   return run(async () => {
     const saved = await write<{ count: number }>('/teachers/me/sessions/' + session.id + '/attendance', { records: records.value })
     notice.value = '已登記 ' + saved.count + ' 筆點名。'
-    await openRoster(session)
+    if (selected.value?.id === session.id) await openRoster(session)
   })
 }
 function complete() {
@@ -166,6 +180,11 @@ function showStatement(summary: PayStatement) {
         </article>
         </template>
       </CalendarBoard>
+      <section class="panel stack">
+        <h2>我的固定可排時段與請假</h2>
+        <h3>固定可排時段</h3><DataTable :rows="availabilityRows" :columns="{ day: '星期', hours: '時段', active: '啟用' }" />
+        <h3>請假</h3><DataTable :rows="timeOffs" :columns="{ starts_at: '開始', ends_at: '結束', reason: '原因', active: '啟用' }" />
+      </section>
       <Modal v-if="scheduleDetail" title="場次摘要" @close="scheduleDetail = undefined">
         <div class="section-head"><h3>{{ scheduleDetail.name }}</h3><Badge :value="scheduleDetail.status" /></div>
         <p>{{ dateTime(scheduleDetail.starts_at) }} – {{ dateTime(scheduleDetail.ends_at) }}</p>
@@ -179,7 +198,7 @@ function showStatement(summary: PayStatement) {
     <template v-else-if="page === 'attendance'">
       <section class="panel stack">
         <label>實際授課場次
-          <select :value="selected?.id ?? ''" :disabled="busy || roster.busy.value" @change="event => { const item = attendanceSessions.find(session => session.id === (event.target as HTMLSelectElement).value); if (item) openRoster(item); else selected = undefined }">
+          <select :value="selected?.id ?? ''" :disabled="busy" @change="event => { const item = attendanceSessions.find(session => session.id === (event.target as HTMLSelectElement).value); if (item) openRoster(item); else { roster.reset(); selected = undefined; users = []; choices = {} } }">
             <option value="">選擇場次</option>
             <option v-for="item in attendanceSessions" :key="item.id" :value="item.id">{{ dateTime(item.starts_at) }} · {{ item.name || shortId(item.id) }}</option>
           </select>
@@ -187,18 +206,18 @@ function showStatement(summary: PayStatement) {
         <Empty v-if="!attendanceSessions.length && !load.busy.value" text="沒有可點名的實際授課場次" />
         <Feedback :busy="roster.busy.value" :error="roster.error.value" />
         <template v-if="selected && !roster.error.value && !roster.busy.value">
-          <div class="section-head"><h2>學生名單</h2><Badge :value="selected.status" /></div>
+          <div class="section-head"><h2>學生名單</h2><button v-if="selected.status === 'PUBLISHED' && users.length" class="secondary small" :disabled="busy" @click="markAllAttended">全部標記出席</button><Badge :value="selected.status" /></div>
           <p v-if="Date.now() < Date.parse(selected.starts_at)" class="quiet">開課後即可送出點名。</p>
           <Empty v-if="!users.length" text="此場次沒有學生名單" />
           <article v-for="item in users" :key="item.booking_id" class="session-row">
-            <ClipboardCheck :size="20" /><div><strong>{{ item.name }}</strong></div>
-            <label v-if="(!item.status || item.status === 'CONFIRMED') && selected.status !== 'COMPLETED'" class="inline-select">
+            <ClipboardCheck :size="20" /><div><strong>{{ item.name }}</strong> <small v-if="item.member_no">{{ item.member_no }}</small><span v-if="item.is_first_visit" class="badge good">🌟 初次到訪</span><p v-if="item.health_note" class="message warning wrap">⚠️ 教學安全備註 · {{ item.health_note }}</p></div>
+            <label v-if="selected.status === 'PUBLISHED'" class="inline-select">
               <span class="sr-only">{{ item.name }} 點名狀態</span>
-              <select v-model="choices[item.booking_id]" :disabled="busy"><option value="">未選擇</option><option value="ATTENDED">出席</option><option value="NO_SHOW">未到</option></select>
+              <select v-model="choices[item.booking_id]" :disabled="busy"><option value="" disabled>未選擇</option><option value="ATTENDED">出席</option><option value="NO_SHOW">未到</option></select>
             </label>
             <Badge v-else :value="item.status || 'CONFIRMED'" />
           </article>
-          <div v-if="selected.status !== 'COMPLETED'" class="actions">
+          <div v-if="selected.status === 'PUBLISHED'" class="actions">
             <button class="primary" :disabled="busy || !records.length || Date.now() < Date.parse(selected.starts_at)" @click="saveAttendance">送出點名（{{ records.length }}）</button>
             <button class="secondary" :disabled="busy || !!pending.length || Date.now() < Date.parse(selected.ends_at)" @click="completeConfirm = true; error = ''">完課確認</button>
           </div>

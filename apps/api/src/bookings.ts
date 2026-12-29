@@ -1,9 +1,11 @@
+import { cancelDirectOrders } from "./sales.ts";
 import { allocate } from "@booking/shared";
 import {
   z,
   id,
   str,
   empty,
+  counterStudent,
   owned,
   ensure,
   fail,
@@ -326,10 +328,13 @@ export async function cancelSession(c: Ctx, a: any, automatic: boolean) {
     "update waitlist_entries set status='CANCELLED' where session_id=$1 and status='WAITING'",
     a.id,
   );
-  return s.one(
+  const cancelled = await s.one(
     "update class_sessions set status='CANCELLED',booked_count=0 where id=$1 and status='PUBLISHED' returning *",
     a.id,
   );
+  return a.session_kind === "SPECIAL"
+    ? { ...cancelled, ...(await cancelDirectOrders(c, null, a.id)) }
+    : cancelled;
 }
 export async function autoCancel(c: Ctx) {
   const session_ids: string[] = [];
@@ -361,26 +366,48 @@ export function bookings(route: Route) {
   route("POST", "/admin/sessions/auto-cancel", "FINANCE", empty, autoCancel);
   cards(route);
   const req = z.strictObject({ session_id: id });
-  for (const path of ["/bookings", "/bookings/preview"])
-    route("POST", path, "STUDENT", req, async (c, b) => {
-      const a = await loadSessionForBooking(c, b.session_id);
-      ensure(
-        a.session_kind !== "COHORT" || a.allow_drop_in,
-        "COHORT_ENROLL_ONLY",
-      );
-      ensure(a.pricing_mode !== "CASH_ONLY", "CASH_ONLY_SESSION");
-      return reserveSession(c, a, c.u.student_id!, {
-        preview: path.endsWith("preview"),
-      });
-    });
+  async function reserve(
+    c: Ctx,
+    sid: string,
+    student: string,
+    preview: boolean,
+    admin = false,
+  ) {
+    const a = await loadSessionForBooking(c, sid);
+    ensure(
+      a.session_kind !== "COHORT" || a.allow_drop_in,
+      "COHORT_ENROLL_ONLY",
+    );
+    ensure(a.pricing_mode !== "CASH_ONLY", "CASH_ONLY_SESSION");
+    if (admin) await counterStudent(c.s, student);
+    return reserveSession(c, a, student, { preview });
+  }
+  const counter = req.extend({ student_id: id });
+  route("POST", "/bookings", "STUDENT", req, (c, b) =>
+    reserve(c, b.session_id, c.u.student_id!, false),
+  );
+  route("POST", "/bookings/preview", "STUDENT", req, (c, b) =>
+    reserve(c, b.session_id, c.u.student_id!, true),
+  );
+  route(
+    "POST",
+    "/admin/bookings",
+    "ADMIN",
+    counter.extend({ reason: str }),
+    (c, b) => reserve(c, b.session_id, b.student_id, false, true),
+  );
+  route("POST", "/admin/bookings/preview", "ADMIN", counter, (c, b) =>
+    reserve(c, b.session_id, b.student_id, true, true),
+  );
   route("GET", "/me/bookings", "STUDENT", empty, async ({ s, u }) =>
     s.rows(
-      "select b.*,c.name course_name,a.special_title,a.session_kind,r.name room_name from bookings b join class_sessions a on a.id=b.session_id join courses c on c.id=a.course_id left join rooms r on r.id=a.room_id where b.student_id=$1 and b.status<>'VOIDED' order by b.starts_at desc",
+      "select b.*,t.name teacher_name,c.name course_name,a.special_title,a.session_kind,r.name room_name from bookings b join class_sessions a on a.id=b.session_id join courses c on c.id=a.course_id join teachers t on t.id=a.actual_teacher_id left join rooms r on r.id=a.room_id where b.student_id=$1 and b.status<>'VOIDED' order by b.starts_at desc",
       u.student_id,
     ),
   );
-  route("POST", "/sessions/:id/waitlist", "STUDENT", empty, async (c) => {
+  async function joinQueue(c: Ctx, student: string, admin = false) {
     const a = await loadSessionForBooking(c, c.ref);
+    if (admin) await counterStudent(c.s, student);
     ensure(
       a.session_kind !== "COHORT" || a.allow_drop_in,
       "COHORT_ENROLL_ONLY",
@@ -393,14 +420,42 @@ export function bookings(route: Route) {
         !(await c.s.maybe(
           "select from bookings where session_id=$1 and student_id=$2 and status='CONFIRMED'",
           a.id,
-          c.u.student_id,
+          student,
         )),
     );
     return c.s.insert("waitlist_entries", {
       session_id: c.ref,
-      student_id: c.u.student_id,
+      student_id: student,
     });
-  });
+  }
+  route("POST", "/sessions/:id/waitlist", "STUDENT", empty, (c) =>
+    joinQueue(c, c.u.student_id!),
+  );
+  route(
+    "POST",
+    "/admin/sessions/:id/waitlist",
+    "ADMIN",
+    z.strictObject({ student_id: id, reason: str }),
+    (c, b) => joinQueue(c, b.student_id, true),
+  );
+  route("GET", "/admin/sessions/:id/waitlist", "ADMIN", empty, ({ s, ref }) =>
+    s.rows(
+      "select w.*,d.name student_name,u.email,u.phone from waitlist_entries w join students d on d.id=w.student_id join users u on u.id=d.user_id where session_id=$1 order by queue_no",
+      ref,
+    ),
+  );
+  route(
+    "DELETE",
+    "/admin/waitlist/:id",
+    "ADMIN",
+    z.strictObject({ reason: str.optional() }),
+    ({ s, ref }) =>
+      s.one(
+        "update waitlist_entries set status='CANCELLED' where id=$1 and status='WAITING' returning *",
+        ref,
+      ),
+  );
+
   route("GET", "/me/waitlist", "STUDENT", empty, async ({ s, u }) =>
     s.rows("select * from waitlist_entries where student_id=$1", u.student_id),
   );
@@ -411,18 +466,15 @@ export function bookings(route: Route) {
       u.student_id,
     ),
   );
-  route("POST", "/bookings/:id/cancel", "STUDENT", empty, async (c) => {
+  async function cancelBooking(c: Ctx, admin = false, waive = false) {
     const { s, u, ref } = c;
-    const a = await loadSessionForBooking(
-      c,
-      (
-        await s.one(
-          "select session_id from bookings where id=$1 and student_id=$2",
-          ref,
-          u.student_id,
-        )
-      ).session_id,
+    const target = await s.one(
+      "select b.session_id,d.user_id from bookings b join students d on d.id=b.student_id where b.id=$1 and ($2::boolean or b.student_id=$3)",
+      ref,
+      admin,
+      u.student_id,
     );
+    const a = await loadSessionForBooking(c, target.session_id);
     const b = await s.one(
       "select * from bookings where id=$1 and status='CONFIRMED' for update",
       ref,
@@ -435,10 +487,10 @@ export function bookings(route: Route) {
     const out = await settleBooking(
       c,
       b,
-      new Date() <= b.free_cancel_until ? "CANCELLED" : "LATE_CANCEL",
+      waive || new Date() <= b.free_cancel_until ? "CANCELLED" : "LATE_CANCEL",
     );
     await enqueueNotification(s, {
-      user_id: u.id,
+      user_id: target.user_id,
       event_type: "BOOKING_CANCELLED",
       dedupe_key: "booking_cancelled:" + out.id,
       title: out.status === "LATE_CANCEL" ? "遲取消預約通知" : "預約已取消通知",
@@ -455,7 +507,17 @@ export function bookings(route: Route) {
     a.booked_count--;
     await promoteWaitlist(c, a);
     return out;
-  });
+  }
+  route("POST", "/bookings/:id/cancel", "STUDENT", empty, (c) =>
+    cancelBooking(c),
+  );
+  route(
+    "POST",
+    "/admin/bookings/:id/cancel",
+    "ADMIN",
+    z.strictObject({ reason: str, waive_late_fee: z.boolean().optional() }),
+    (c, b) => cancelBooking(c, true, b.waive_late_fee),
+  );
   route(
     "POST",
     "/admin/sessions/:id/cancel",
@@ -472,7 +534,10 @@ export function bookings(route: Route) {
       role === "ADMIN" ? "/admin/sessions/:id" : "/teachers/me/sessions/:id";
     route("GET", base + "/students", role, empty, async ({ s, u, ref }) =>
       s.rows(
-        "select b.id booking_id,d.name,r.status from class_sessions a join bookings b on b.session_id=a.id join students d on d.id=b.student_id left join attendance_records r on r.booking_id=b.id where a.id=$1 and ($3::boolean or a.actual_teacher_id=$2) and b.status in ('CONFIRMED','ATTENDED','NO_SHOW')",
+        `select b.id booking_id,d.name,d.member_no,d.health_note,r.status,
+         not exists(select from bookings h where h.student_id=d.id and h.status='ATTENDED' and h.starts_at<a.starts_at) is_first_visit,
+         not exists(select from bookings h join class_sessions past on past.id=h.session_id where h.student_id=d.id and h.status='ATTENDED' and h.starts_at<a.starts_at and past.actual_teacher_id=a.actual_teacher_id) is_first_with_teacher
+         from class_sessions a join bookings b on b.session_id=a.id join students d on d.id=b.student_id left join attendance_records r on r.booking_id=b.id where a.id=$1 and ($3::boolean or a.actual_teacher_id=$2) and b.status in ('CONFIRMED','ATTENDED','NO_SHOW')`,
         ref,
         u.teacher_id,
         role === "ADMIN",
@@ -503,7 +568,13 @@ export function bookings(route: Route) {
             x.booking_id,
             a.id,
           );
-          await c.s.insert("attendance_records", { ...x, checked_by: c.u.id });
+          await c.s.rows(
+            `insert into attendance_records(booking_id,status,checked_by) values($1,$2,$3)
+            on conflict(booking_id) do update set status=excluded.status,checked_by=excluded.checked_by`,
+            x.booking_id,
+            x.status,
+            c.u.id,
+          );
         }
         return { count: b.records.length };
       },

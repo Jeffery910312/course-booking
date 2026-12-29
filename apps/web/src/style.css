@@ -358,6 +358,7 @@ button, a, input, select, textarea, summary { -webkit-tap-highlight-color: trans
 .quick-links a svg:last-child { margin-left: auto; }
 .session-card { display: grid; gap: 11px; align-content: start; }
 .session-row { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: start; gap: 10px; padding: 12px 0; }
+.booking-calendar { grid-column: 2 / -1; }
 .session-row + .session-row { border-top: 1px solid var(--line); }
 .session-row > svg { color: var(--glyph-ink); margin-top: 3px; }
 .session-row p { color: var(--muted); margin-top: 3px; font-size: .91rem; }

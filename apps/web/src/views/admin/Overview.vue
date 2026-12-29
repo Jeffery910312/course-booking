@@ -1,53 +1,70 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { onMounted, ref } from 'vue'
 import { RouterLink } from 'vue-router'
-import { Activity, ArrowRight, CreditCard, ShieldCheck, Users } from 'lucide-vue-next'
 import { get } from '../../api/client'
-import type { HealthRun, Order } from '../../api/types'
-import Badge from '../../components/Badge.vue'
+import type { Row } from '../../api/types'
+import DataTable from '../../components/DataTable.vue'
 import Feedback from '../../components/Feedback.vue'
-import { dateTime } from '../../lib/format'
+import { dateTime, money } from '../../lib/format'
 import { allowed, useAction } from '../../lib/state'
 
 type Ops = { node: string; epoch: string; lease: { holder_node_id: string; epoch: string; scope: string; state: string; lease_until: string } }
+type Summary = { action_items: Record<string, number> & { pending_refunds_minor?: string }; kpis: Record<string, number> & { month_cash_in_minor?: string; month_recognized_revenue_minor?: string }; expiring_cards_7d: Row[] }
 const ops = ref<Ops>()
-const orders = ref<Order[]>()
-const claims = ref<unknown[]>()
-const runs = ref<HealthRun[]>()
-const checks = ref<Record<string, boolean | undefined>>({})
-const latest = computed(() => [...(runs.value ?? [])].sort((a, b) => Date.parse(b.created_at ?? '') - Date.parse(a.created_at ?? ''))[0])
-const health = [{ key: 'live', label: '服務存活' }, { key: 'ready', label: '資料庫就緒' }, { key: 'writer', label: '寫入租約' }]
+const ready = ref<{ ok: boolean; writer?: boolean; state?: string }>()
+const summary = ref<Summary>()
 const { busy, error, run } = useAction()
+const actions = [
+  { key: 'pending_review_orders', name: '待審轉帳單', permission: '/admin/orders', to: '/admin/orders?tab=review' },
+  { key: 'unmatched_bank_entries', name: '未配對網銀流水', permission: '/admin/bank', to: '/admin/orders?tab=matches' },
+  { key: 'pending_refunds_count', name: '待打款退款', permission: '/admin/refunds', to: '/admin/orders?tab=refunds' },
+  { key: 'needs_refund_review_orders', name: '待退費審查訂單', permission: '/admin/orders', to: '/admin/orders?tab=refund-review' },
+  { key: 'under_min_cohorts', name: '低於開班門檻期班', permission: '/admin/cohorts/under-minimum', to: '/admin/programs' },
+  { key: 'overdue_uncompleted_sessions', name: '逾期未完課場次', permission: '/admin/sessions', to: '/admin/schedule?tab=overdue' },
+  { key: 'pending_claims', name: '待認領帳號', permission: '/admin/claims', to: '/admin/people?tab=claims' },
+  { key: 'failed_notifications', name: 'LINE 推播失敗', permission: '/admin/notifications', to: '/admin/engagement?tab=line' },
+]
+const rate = (n: number, total: number) => total > 0 ? new Intl.NumberFormat('zh-TW', { style: 'percent', maximumFractionDigits: 1 }).format(n / total) : '—'
 function refresh() {
   return run(async () => {
-    const requests = [
-      ...(allowed('/ops/status') ? [get<Ops>('/ops/status').then(value => { ops.value = value })] : []),
-      ...(allowed('/admin/orders') ? [get<Order[]>('/admin/orders').then(value => { orders.value = value })] : []),
-      ...(allowed('/admin/claims') ? [get<unknown[]>('/admin/claims').then(value => { claims.value = value })] : []),
-      ...(allowed('/admin/reconciliation-runs') ? [get<HealthRun[]>('/admin/reconciliation-runs').then(value => { runs.value = value })] : []),
-      ...health.map(async ({ key }) => { checks.value[key] = (await get<{ ok: boolean }>('/health/' + key)).ok }),
-    ]
-    if ((await Promise.allSettled(requests)).some(result => result.status === 'rejected')) throw new Error('部分狀態暫時無法讀取，請重新整理。')
+    const requests = [get<Summary>('/admin/dashboard/summary').then(value => { summary.value = value })]
+    if (allowed('/ops/status')) requests.push(
+      get<Ops>('/ops/status').then(value => { ops.value = value }),
+      get<NonNullable<typeof ready.value>>('/health/ready').then(value => { ready.value = value }),
+    )
+    const failed = (await Promise.allSettled(requests)).find(result => result.status === 'rejected')
+    if (failed?.status === 'rejected') throw failed.reason
   })
 }
 onMounted(refresh)
 </script>
 
 <template>
-  <div class="section-head"><h2>今日營運狀態</h2><button class="secondary small" :disabled="busy" @click="refresh">重新整理</button></div>
+  <div class="section-head"><h2>今日待辦行動清單</h2><button class="secondary small" :disabled="busy" @click="refresh">重新整理</button></div>
   <Feedback :busy="busy" :error="error" />
-  <div class="dashboard-grid">
-    <RouterLink v-if="allowed('/admin/orders')" class="panel stat-card" to="/admin/orders"><CreditCard :size="20" /><span>待審訂單</span><strong>{{ orders?.filter(order => order.status === 'PENDING_REVIEW').length ?? '—' }}</strong><span class="quiet">查看對帳 <ArrowRight :size="14" /></span></RouterLink>
-    <RouterLink v-if="allowed('/admin/claims')" class="panel stat-card" to="/admin/people"><Users :size="20" /><span>待認領請求</span><strong>{{ claims?.length ?? '—' }}</strong><span class="quiet">查看認領 <ArrowRight :size="14" /></span></RouterLink>
-    <RouterLink v-if="allowed('/admin/reconciliation-runs')" class="panel stat-card" to="/admin/accounting"><ShieldCheck :size="20" /><span>最新帳務健檢</span><strong v-if="latest"><Badge :value="latest.result" /></strong><strong v-else>—</strong><span class="quiet">{{ latest ? dateTime(latest.created_at) : '尚無健檢紀錄' }}</span></RouterLink>
-  </div>
-  <div class="card-grid">
-    <section class="panel stack"><div class="section-head"><h2>服務健康</h2><Activity :size="20" /></div>
-      <div v-for="item in health" :key="item.key" class="section-head health-row"><span>{{ item.label }}</span><span class="health-status"><i :class="{ healthy: checks[item.key] === true, unhealthy: checks[item.key] === false }"></i>{{ checks[item.key] === undefined ? '待確認' : checks[item.key] ? '正常' : '異常' }}</span></div>
+  <template v-if="summary">
+    <div class="dashboard-grid">
+      <component :is="allowed(item.permission) ? RouterLink : 'div'" v-for="item in actions" :key="item.key" class="panel stat-card" v-bind="allowed(item.permission) ? { to: item.to } : {}">
+        <span>{{ item.name }}</span><strong>{{ summary.action_items[item.key] }}</strong><small v-if="item.key === 'pending_refunds_count' && summary.action_items.pending_refunds_minor !== undefined">{{ money(summary.action_items.pending_refunds_minor) }}</small>
+      </component>
+    </div>
+    <section class="panel stack">
+      <h2>今日與當月 KPI</h2>
+      <div class="metrics">
+        <div><small>今日開課</small><strong>{{ summary.kpis.today_sessions }}</strong></div>
+        <div><small>今日滿班率</small><strong>{{ rate(summary.kpis.today_booked, summary.kpis.today_capacity) }}</strong></div>
+        <div><small>本月滿班率</small><strong>{{ rate(summary.kpis.month_booked, summary.kpis.month_capacity) }}</strong></div>
+        <div><small>本月實際出席率</small><strong>{{ rate(summary.kpis.month_attended, summary.kpis.month_attended + summary.kpis.month_no_show) }}</strong></div>
+        <div v-if="summary.kpis.month_cash_in_minor !== undefined"><small>本月實收</small><strong>{{ money(summary.kpis.month_cash_in_minor) }}</strong></div>
+        <div v-if="summary.kpis.month_recognized_revenue_minor !== undefined"><small>本月認列收入</small><strong>{{ money(summary.kpis.month_recognized_revenue_minor) }}</strong></div>
+      </div>
     </section>
-    <section class="panel stack"><h2>寫入節點與租約</h2>
-      <dl v-if="ops" class="details"><dt>目前節點</dt><dd>{{ ops.node }}</dd><dt>節點 epoch</dt><dd>{{ ops.epoch }}</dd><dt>租約持有者</dt><dd>{{ ops.lease.holder_node_id }}</dd><dt>租約 epoch</dt><dd>{{ ops.lease.epoch }}</dd><dt>範圍／狀態</dt><dd>{{ ops.lease.scope }}／{{ ops.lease.state }}</dd><dt>租約期限</dt><dd>{{ dateTime(ops.lease.lease_until) }}</dd></dl>
-      <p v-else class="quiet">目前沒有租約資訊。</p>
-    </section>
-  </div>
+    <section class="panel stack"><h2>7 天內到期課卡</h2><DataTable searchable :rows="summary.expiring_cards_7d" :columns="{ student_name: '學員', phone: '電話', balance_points: '剩餘點數', expires_at: '到期日' }" /></section>
+  </template>
+  <section v-if="allowed('/ops/status')" class="panel stack">
+    <h2>系統健康與寫入租約</h2>
+    <dl class="details"><dt>資料庫就緒</dt><dd>{{ ready ? ready.ok ? '正常' : '異常' : '待確認' }}</dd><dt>寫入狀態</dt><dd>{{ ready ? ready.writer ? '可寫入' : '唯讀' : '待確認' }} {{ ready?.state }}</dd>
+      <template v-if="ops"><dt>目前節點／epoch</dt><dd>{{ ops.node }}／{{ ops.epoch }}</dd><dt>租約持有者／epoch</dt><dd>{{ ops.lease.holder_node_id }}／{{ ops.lease.epoch }}</dd><dt>範圍／狀態</dt><dd>{{ ops.lease.scope }}／{{ ops.lease.state }}</dd><dt>租約期限</dt><dd>{{ dateTime(ops.lease.lease_until) }}</dd></template>
+    </dl>
+  </section>
 </template>

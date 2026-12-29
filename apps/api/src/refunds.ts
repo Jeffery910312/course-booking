@@ -10,9 +10,62 @@ import {
   ledger,
   journal,
   type Route,
+  type Sql,
+  type Ctx,
 } from "./core.ts";
 import { dedicated, validity } from "./cards.ts";
 import { lockBank } from "./sales.ts";
+import { loadSessionForBooking, promoteWaitlist } from "./bookings.ts";
+
+// Call with the order locked. Only the release trigger mutates redeemed_count.
+export async function cancelPendingOrder(
+  s: Sql,
+  orderId: string,
+  reason: string,
+) {
+  await s.one(
+    `update orders set status='CANCELLED', cancelled_at=clock_timestamp(),
+    cancel_reason=$2, needs_refund_review=false
+    where id=$1 and status in ('PENDING_PAYMENT','PENDING_REVIEW') returning id`,
+    orderId,
+    reason,
+  );
+  await s.rows(
+    `insert into coupon_releases(redemption_id,order_id,coupon_id,student_id,reason)
+    select id,order_id,coupon_id,student_id,$2 from active_coupon_redemptions
+    where order_id=$1`,
+    orderId,
+    reason,
+  );
+}
+
+// A seat may already have been taken after its deadline. Re-read capacity
+// under the reservation lock for each released seat, including repeated IDs.
+export async function promoteReleasedSeats(c: Ctx, ids: string[]) {
+  if (!ids.length) return;
+  const released = new Map<string, number>();
+  for (const id of ids) released.set(id, (released.get(id) ?? 0) + 1);
+  const sessions = await c.s.rows(
+    `select a.id from class_sessions a
+    where a.id=any($1::uuid[]) and a.status='PUBLISHED'
+    and a.starts_at-a.cancel_hours*interval '1 hour'>clock_timestamp()
+    and exists(select from waitlist_entries w where w.session_id=a.id and w.status='WAITING')
+    order by a.starts_at,a.id for update of a`,
+    ids,
+  );
+  for (const { id } of sessions) {
+    for (let remaining = released.get(id) ?? 0; remaining > 0; remaining--) {
+      const session = await loadSessionForBooking(c, id);
+      const { held } = await c.s.one("select active_holds($1) held", id);
+      if (
+        session.booked_count + held >= session.capacity ||
+        session.deadline <= new Date()
+      )
+        break;
+      await promoteWaitlist(c, session);
+    }
+  }
+}
 
 export function refunds(route: Route) {
   route("GET", "/admin/refunds", "ADMIN", empty, ({ s }) =>
@@ -29,7 +82,18 @@ export function refunds(route: Route) {
     "POST",
     "/admin/bank/:id/unallocated-refund",
     "FINANCE",
-    z.strictObject({ student_id: id, order_id: id.optional(), reason: str }),
+    z.strictObject({
+      student_id: id,
+      order_id: id.optional(),
+      reason: str,
+      disposition: z
+        .enum([
+          "CANCEL_ORDER_AND_REFUND",
+          "REFUND_EXCESS_ONLY",
+          "UNRELATED_RECEIPT",
+        ])
+        .optional(),
+    }),
     async (c, b) => {
       const { s, ref, u } = c;
       await lockBank(s);
@@ -38,23 +102,51 @@ export function refunds(route: Route) {
         ref,
       );
       ensure(entry.status === "UNMATCHED", "BANK_ALREADY_ALLOCATED");
-      if (b.order_id) {
-        const order = await s.one(
-          "select student_id from orders where id=$1 for share",
-          b.order_id,
-        );
+      const order = b.order_id
+        ? await s.one(
+            "select id,student_id,status from orders where id=$1 for update",
+            b.order_id,
+          )
+        : null;
+      if (order)
         ensure(
           order.student_id === b.student_id.toLowerCase(),
           "ORDER_STUDENT_MISMATCH",
         );
+      const pending =
+        order && ["PENDING_PAYMENT", "PENDING_REVIEW"].includes(order.status);
+      const disposition =
+        b.disposition ??
+        (!order
+          ? "UNRELATED_RECEIPT"
+          : pending
+            ? "CANCEL_ORDER_AND_REFUND"
+            : "REFUND_EXCESS_ONLY");
+      ensure(
+        (disposition === "UNRELATED_RECEIPT") === !order,
+        "INVALID_REFUND_DISPOSITION",
+      );
+      if (disposition === "CANCEL_ORDER_AND_REFUND") {
+        ensure(pending, "ORDER_NOT_CANCELLABLE");
+        const released = await s.rows(
+          `update order_seat_holds set status='RELEASED'
+          where order_id=$1 and status='ACTIVE' returning session_id`,
+          order.id,
+        );
+        await promoteReleasedSeats(
+          c,
+          released.map((h) => h.session_id),
+        );
+        await cancelPendingOrder(s, order.id, b.reason);
       }
       await s.one(
         "select id from students where id=$1 for update",
         b.student_id,
       );
-      c.before = { id: entry.id, status: entry.status };
+      c.before = { id: entry.id, status: entry.status, order };
       const request = await s.insert("refund_requests", {
         ...b,
+        disposition,
         kind: "UNALLOCATED_BANK",
         bank_entry_id: entry.id,
         points: 0n,

@@ -1,3 +1,4 @@
+import { allocate } from "@booking/shared";
 import {
   z,
   id,
@@ -202,7 +203,8 @@ export async function snapshot(c: Ctx, a: any, bs: any[]) {
   const teacher_id = a.actual_teacher_id;
   const rule = await s.one(
     `select r.* from teacher_pay_rules r join courses k on k.id=$2 where r.teacher_id=$1 and r.active and r.rule_type<>'BASE_SALARY' and (r.course_id is null or r.course_id=$2) and (r.category is null or r.category=k.category)
- and daterange(r.effective_from,r.effective_until,'[)') @> ($3::timestamptz at time zone 'Asia/Taipei')::date
+        and r.effective_from <= ($3::timestamptz at time zone 'Asia/Taipei')::date
+        and (r.effective_until is null or r.effective_until > ($3::timestamptz at time zone 'Asia/Taipei')::date)
  order by r.course_id nulls last,r.category nulls last,r.created_at desc limit 1`,
     teacher_id,
     a.course_id,
@@ -265,19 +267,99 @@ async function draft(s: Sql, ref: string) {
   await s.rows("select check_period($1::date)", r.period_start);
   return r;
 }
+interface BaseContract {
+  id: string;
+  teacher_id: string;
+  rate_minor: bigint | string;
+  effective_from: string;
+  effective_until: string | null;
+  active: boolean;
+  rule_type: string;
+}
+
+// PostgreSQL DATE values are calendar labels. Use UTC solely to count days.
+const dayIndex = (date: string) =>
+  BigInt(Date.parse(date + "T00:00:00Z")) / 86400000n;
+
+export function prorateBaseContracts<T extends BaseContract>(
+  contracts: readonly T[],
+  periodStart: string,
+  periodEnd: string,
+) {
+  const start = dayIndex(periodStart),
+    days = dayIndex(periodEnd) - start;
+  ensure(days > 0n, "INVALID_PAY_PERIOD");
+  return contracts.flatMap((b) => {
+    if (!b.active || b.rule_type !== "BASE_SALARY") return [];
+    const from =
+      b.effective_from > periodStart ? b.effective_from : periodStart;
+    const until =
+      b.effective_until && b.effective_until < periodEnd
+        ? b.effective_until
+        : periodEnd;
+    if (from >= until) return [];
+    // Shared month origin preserves the fractional remainder across a rate split.
+    const through = (d: string) =>
+      d === periodStart
+        ? 0n
+        : allocate(BigInt(b.rate_minor), dayIndex(d) - start, days);
+    const amount = through(until) - through(from);
+    if (amount <= 0n) return [];
+    return [
+      {
+        teacher_id: b.teacher_id,
+        source_id: b.id,
+        item_type: "BASE",
+        amount_minor: amount.toString(),
+        detail: {
+          ...b,
+          rate_minor: b.rate_minor.toString(),
+          service_from: from,
+          service_until: until,
+          effective_days: (dayIndex(until) - dayIndex(from)).toString(),
+          period_days: days.toString(),
+        },
+      },
+    ];
+  });
+}
+
+async function baseItems(s: Sql, start: string, end: string) {
+  const contracts = await s.rows(
+    `select b.* from teacher_pay_rules b join teachers t on t.id=b.teacher_id
+    where b.active and b.rule_type='BASE_SALARY' and b.effective_from<$2::date
+      and (b.effective_until is null or b.effective_until>$1::date)
+      and (t.active or exists(select from class_sessions a join session_pay_snapshots p on p.session_id=a.id
+        where p.teacher_id=t.id and ${day} >= $1::date and ${day} < $2::date))`,
+    start,
+    end,
+  );
+  return prorateBaseContracts(contracts as BaseContract[], start, end);
+}
+
+export async function hasActiveBaseSalaryInPeriod(
+  s: Sql,
+  start: string,
+  end: string,
+) {
+  return (await baseItems(s, start, end)).length > 0;
+}
+
 async function sources(s: Sql, run: string) {
-  return s.rows(
-    `select p.teacher_id,p.id source_id,'SESSION' item_type,p.amount_minor,to_jsonb(p)::text detail from payroll_runs r join class_sessions a on ${period} join session_pay_snapshots p on p.session_id=a.id where r.id=$1
- union all select teacher_id,id,'ADJUSTMENT',amount_minor,to_jsonb(j)::text from payroll_adjustments j where run_id=$1
- union all select b.teacher_id,b.id,'BASE',b.rate_minor,to_jsonb(b)::text
- from payroll_runs r join teacher_pay_rules b on b.effective_from<=r.period_start
-   and (b.effective_until is null or b.effective_until>r.period_start)
- join teachers t on t.id=b.teacher_id
- where r.id=$1 and b.active and b.rule_type='BASE_SALARY'
-   and (t.active or exists(select from class_sessions a join session_pay_snapshots p on p.session_id=a.id
-     where a.actual_teacher_id=t.id and ${period}))
- order by 1,2`,
+  const r = await s.one(
+    "select period_start,period_end from payroll_runs where id=$1",
     run,
+  );
+  const items = await s.rows(
+    `select p.teacher_id,p.id source_id,'SESSION' item_type,p.amount_minor,to_jsonb(p)::text detail from payroll_runs r join class_sessions a on ${period} join session_pay_snapshots p on p.session_id=a.id where r.id=$1
+ union all select teacher_id,id,'ADJUSTMENT',amount_minor,to_jsonb(j)::text from payroll_adjustments j where run_id=$1`,
+    run,
+  );
+  items.push(...(await baseItems(s, r.period_start, r.period_end)));
+  return items.sort(
+    (a, b) =>
+      a.teacher_id.localeCompare(b.teacher_id) ||
+      a.source_id.localeCompare(b.source_id),
   );
 }
 export function payroll(route: Route) {
@@ -322,7 +404,12 @@ export function payroll(route: Route) {
               base && old.teacher_id === b.teacher_id.toLowerCase(),
               "BASE_RULE_IDENTITY",
             );
-          } else {
+          } else if (
+            base ||
+            old.teacher_id !== b.teacher_id.toLowerCase() ||
+            old.course_id !== (b.course_id?.toLowerCase() ?? null) ||
+            old.category !== (b.category ?? null)
+          ) {
             await s.rows(
               "update teacher_pay_rules set active=false where id=$1",
               ref,
@@ -350,12 +437,24 @@ export function payroll(route: Route) {
             data.effective_until,
           );
         } else {
-          await s.rows(
-            `update teacher_pay_rules set active=false where active and teacher_id=$1
-             and course_id is not distinct from $2 and category is not distinct from $3 and rule_type<>'BASE_SALARY'`,
+          const scope = `teacher_id=$1 and active and rule_type<>'BASE_SALARY'
+            and course_id is not distinct from $2 and category is not distinct from $3`;
+          const args = [
             b.teacher_id,
             b.course_id,
             b.category,
+            data.effective_from,
+          ];
+          await s.rows(
+            `update teacher_pay_rules set effective_until=$4
+            where ${scope} and effective_from<$4 and (effective_until is null or effective_until>$4)`,
+            ...args,
+          );
+          await s.rows(
+            `update teacher_pay_rules set active=false
+            where ${scope} and effective_from>=$4 and ($5::date is null or effective_from<$5)`,
+            ...args,
+            data.effective_until,
           );
         }
         if (b.rule_type === "ATTENDANCE_TIER" || b.rule_type === "POINT_TIER")

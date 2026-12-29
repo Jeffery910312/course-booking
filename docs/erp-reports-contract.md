@@ -1,11 +1,11 @@
-# v0.2 業界 ERP 財務報表 API 合約（ERP Financial Reports Contract）
+# v0.4.0 ERP 財務報表 API 合約（ERP Financial Reports Contract）
 
-本文件定義 `apps/api/src/erpReports.ts` 匯出之 `erpReports(route)` 5 支唯讀財務報表端點，供前端管理後台與財務核對工具直接對接。
+本文件定義 `apps/api/src/erpReports.ts` 的五支唯讀財務報表端點，供管理後台、日結與月結核對使用。
 
 ## 共通規範
 
 - **Base Path**：`/api/v1`
-- **權限**：全部端點皆需 `ADMIN` 角色（Cookie `sid` 認證，唯讀 `GET`，無需 CSRF / Re-auth / Idempotency-Key）。
+- **權限**：`ADMIN` 或 `FINANCE_ADMIN`。使用 Cookie `sid` 認證，唯讀 GET 無需 CSRF、重驗密碼或 Idempotency-Key。
 - **金額與點數格式**：
   - 所有金額欄位（`*_minor`）與點數欄位（`*_points`）皆為 **整數字串（`IntegerString`，十進位整數，單位：新台幣分／百分之一點）**，全流程使用 PostgreSQL `bigint`/`numeric` 與 TypeScript `BigInt`，絕不經過 JS `Number` 浮點運算。
   - 例如：`"100000"` 代表 NT$ 1,000.00；`"100"` 點代表 `1.00` 點。
@@ -25,6 +25,7 @@
 | `AVAILABLE` | 預收課程款（可用） | `LIABILITY` | `CREDIT` |
 | `RESERVED` | 預收課程款（預約保留） | `LIABILITY` | `CREDIT` |
 | `EXPIRY_HOLD` | 逾期預收暫估負債 | `LIABILITY` | `CREDIT` |
+| `REFUND_PAYABLE` | 應付退款 | `LIABILITY` | `CREDIT` |
 | `PAYABLE` | 應付薪資 | `LIABILITY` | `CREDIT` |
 | `OPENING` | 期初開帳結轉 | `EQUITY` | `CREDIT` |
 | `REVENUE` | 課程認列收入 | `REVENUE` | `CREDIT` |
@@ -108,19 +109,25 @@
 |---|---|---|---|
 | `from` | `YYYY-MM-DD` | 否 | 期間起日（含），預設台北本月 1 日 |
 | `to` | `YYYY-MM-DD` | 否 | 期間迄日（含），預設台北今日 |
+| `basis` | `POSTING` 或 `SERVICE` | 否 | 指定過帳日或實際服務日。省略時保留既有底薪與調整項的服務期間口徑 |
 
 ### 計算邏輯
 
-- `recognized_revenue_minor`：期間內 `REVENUE` 科目淨貸方（`credit_minor - debit_minor`）。
+- `recognized_revenue_minor` 在 `POSTING` 時按傳票過帳日計算 `REVENUE` 科目淨貸方（`credit_minor - debit_minor`），在 `SERVICE` 時按場次台北開始日期加總已出席、缺席及遲取消預約的認列價值。
   - 細分：`attended_revenue_minor`（`kind = 'ATTENDED'`）、`no_show_revenue_minor`（`kind = 'NO_SHOW'`）、`late_cancel_revenue_minor`（`kind = 'LATE_CANCEL'`）、`other_revenue_minor`（其餘類型，維持加總恆等）。
-- `teacher_session_cost_minor`：已完課場次（`class_sessions.status = 'COMPLETED'`）且台北開始日期 `(starts_at at time zone 'Asia/Taipei')::date` 落於 `[from, to]` 之 `session_pay_snapshots.amount_minor` 加總。
-- `teacher_base_and_adj_minor`：已核定或已發放（`payroll_runs.status in ('CONFIRMED', 'PAID')`）且薪資期間 `[period_start, period_end)` 與 `[from, to]` 重疊（`period_start <= to AND period_end > from`）之最新修訂（`st.revision = r.revision`）薪資單中，`item_type in ('BASE', 'BASE_SALARY', 'ADJUSTMENT')` 項目加總。
+- `teacher_session_cost_minor` 在 `POSTING` 時使用查詢期間內 `SALARY` 傳票對應的已核定／已發放薪資單之場次項目；在 `SERVICE` 時使用查詢期間內已完課場次的計薪快照。
+- `teacher_base_and_adj_minor` 依 `base_and_adjustment_basis` 計算。明確指定 `basis=POSTING` 時以 `SALARY` 傳票過帳日取已核定／已發放薪資單的 `BASE`、`BASE_SALARY`、`ADJUSTMENT`。指定 `SERVICE` 或省略 `basis` 時，底薪按已核定薪資版本的有效服務區間與查詢區間交集分攤，加減項以薪資期最後一日歸屬。
+- 底薪以完整薪資期的日數為分母。計算 `[薪資期起日, 薪資期迄日)`、`[生效日, 迄日)` 與 `[from, to + 1 日)` 的交集，再以兩邊界的累計整數分攤相減。薪資明細的 `service_from`、`service_until` 與 `rate_minor` 提供核對依據；舊明細缺服務區間時使用薪資期。以 31 天月份為例，月薪 NT$31,000 自 22 日生效，在該月列支 NT$10,000。
+- 回應的 `base_salary_prorated` 表示有底薪項目採部分期間分攤，`posted_base_and_adj_minor` 另提供實際過帳口徑。省略 `basis` 時，`basis="POSTING"`、`base_and_adjustment_basis="SERVICE"`，財務報表請明確選擇所需口徑。未來授課費率按場次台北服務日選版，報表使用完課快照或已核定薪資項目，沿用當時已鎖定的金額。
 - `total_payroll_cost_minor` = `teacher_session_cost_minor + teacher_base_and_adj_minor`。
 - `gross_profit_minor` = `recognized_revenue_minor - total_payroll_cost_minor`。
 - `gross_margin_bps`：若 `recognized_revenue_minor === 0n` 則為 `0`，否則為 `(gross_profit_minor * 10000n) / recognized_revenue_minor`。
 - `cash_flow_memo`：
   - 期間內已開卡訂單（`orders.status = 'FULFILLED'`，依對應 `SALE` 傳票 `posting_date`，無傳票時回退 `payments.created_at` 台北日期）之原價（`gross_sales_subtotal_minor`）、折價券折讓（`coupon_discount_minor`）、實收總額（`net_cash_in_minor`）、現金（`cash_in_minor`）、銀行轉帳（`bank_in_minor`）。
   - `payroll_paid_out_minor`：期間內實際發薪流出（`payroll_payments`，依對應 `SALARY_PAID` 傳票 `posting_date`，無傳票時回退 `paid_at` 台北日期）。
+  - `unallocated_bank_in_minor` 為 `UNALLOCATED_BANK_IN` 傳票借記銀行的金額，獨立於售卡實收 `bank_in_minor`。無論選擇取消訂單並退款、只退超額或無關來款，都先認列銀行入款與應付退款。建立退款請求當日不列退款流出。
+  - `card_refunds_paid_minor` 為已付款的課卡退款，`unallocated_refunds_paid_minor` 為已付款的未歸屬退款，兩者合計為 `refunds_paid_out_minor`。`bank_refunds_paid_minor` 僅含出自銀行科目的退款。
+  - `net_bank_movement_minor = bank_in_minor + unallocated_bank_in_minor - bank_refunds_paid_minor - payroll_paid_out_minor`。本欄涵蓋本報表納入的交易，核對銀行帳單時仍須考量其他入出款。現金流備查使用過帳日期口徑，改選服務日不改備查期間。
 
 ### Response `200 OK`
 
@@ -128,6 +135,10 @@
 {
   "from": "2026-12-01",
   "to": "2026-12-29",
+  "basis": "SERVICE",
+  "base_and_adjustment_basis": "SERVICE",
+  "posted_base_and_adj_minor": "0",
+  "base_salary_prorated": true,
   "recognized_revenue_minor": "250000",
   "attended_revenue_minor": "200000",
   "no_show_revenue_minor": "30000",
@@ -144,7 +155,13 @@
     "net_cash_in_minor": "300000",
     "cash_in_minor": "100000",
     "bank_in_minor": "200000",
-    "payroll_paid_out_minor": "100000"
+    "payroll_paid_out_minor": "100000",
+    "unallocated_bank_in_minor": "15000",
+    "card_refunds_paid_minor": "8000",
+    "unallocated_refunds_paid_minor": "5000",
+    "bank_refunds_paid_minor": "9000",
+    "refunds_paid_out_minor": "13000",
+    "net_bank_movement_minor": "106000"
   }
 }
 ```
@@ -173,6 +190,7 @@ closing_total_minor
   + additions_opening_migration_minor
   - deductions_revenue_minor
   - deductions_expiry_hold_minor
+  - deductions_refund_minor
   + other_adjustments_minor
 ```
 
@@ -180,6 +198,7 @@ closing_total_minor
 - `additions_opening_migration_minor`：`kind in ('IMPORT', 'IMPORT_RESERVED', 'ROLLBACK', 'OPENING', 'MIGRATION')` 淨貸方。
 - `deductions_revenue_minor`：`kind in ('ATTENDED', 'NO_SHOW', 'LATE_CANCEL')` 淨借方（正數表示認列轉收入減少預收負債）。
 - `deductions_expiry_hold_minor`：`kind in ('EXPIRY', 'RESTORE')` 淨借方（逾期移出減去展延復原回補之淨額）。
+- `deductions_refund_minor`：`REFUND_APPROVE` 在可用及保留預收科目的淨借方。未歸屬銀行入款與實際退款付款由應付退款及現金／銀行科目處理。
 - `other_adjustments_minor`：其餘所有傳票（如 `ADJUST`、`ADJUST_REVERSAL`；註：`BOOK`、`CANCELLED` 於 `AVAILABLE + RESERVED` 合計淨影響恆為 `0`）。
 - `internal_transfers_volume_minor`：期間內 `card_transfers`（`ROLLOVER` / `TRANSFER`）移轉金額加總備查，對預收款總負債淨影響恆為 `"0"`。
 - **即時帳實相符驗證**：當 `to >= taipei_today`（`as_of_today: true`）時，計算目前 `student_cards` 未作廢卡片（`status <> 'VOIDED'`）之 `available_value_minor + reserved_value_minor` 總和填入 `live_cards_total_minor`，並計算 `variance_minor = closing_total_minor - live_cards_total_minor`（帳實相符時為 `"0"`）；若查詢歷史區間（`to < taipei_today`）則兩欄皆為 `null`。
@@ -199,6 +218,7 @@ closing_total_minor
   "additions_opening_migration_minor": "0",
   "deductions_revenue_minor": "150000",
   "deductions_expiry_hold_minor": "10000",
+  "deductions_refund_minor": "0",
   "other_adjustments_minor": "0",
   "internal_transfers_volume_minor": "40000",
   "closing_available_minor": "210000",

@@ -34,12 +34,17 @@ const demo = import.meta.env.VITE_DEMO_MODE === 'true'
 
 // === 分頁 A：新舊系統並行對帳（互作備份） ===
 const parallelFields: CsvField[] = [
+  { key: 'remaining_value', name: '剩餘價值（依金額單位）', optional: true },
+  { key: 'remaining_value_minor', name: '剩餘價值（分）', optional: true },
+  { key: 'reserved_value', name: '保留價值（依金額單位）', optional: true },
+  { key: 'reserved_value_minor', name: '保留價值（分）', optional: true },
   { key: 'email', name: '電子郵件', optional: true },
   { key: 'legacy_id', name: '舊系統編號', optional: true },
   { key: 'name', name: '學員姓名', optional: true },
   { key: 'remaining_points', name: '剩餘點數' },
   { key: 'reserved_points', name: '預約保留點數', optional: true },
 ]
+const exportLimit = ref('5000')
 const parallelStatus = ref<ParallelStatus>()
 const parallelChecks = ref<ParallelCheckSummary[]>([])
 const parallelDraft = ref<CsvDraft>(blankCsv())
@@ -79,7 +84,7 @@ async function fillParallelSample(variant: 'parallel_drift' | 'parallel_clean') 
 
 function exportBackup(exportKind: ParallelExportKind) {
   return parallelAction.run(async () => {
-    const res = await get<ParallelExportResult>('/admin/parallel/export?kind=' + encodeURIComponent(exportKind))
+    const res = await get<ParallelExportResult>('/admin/parallel/export?kind=' + encodeURIComponent(exportKind) + (exportKind === 'students_cards_detail' ? '&limit=' + exportLimit.value : ''))
     downloadCsv(res.filename, res.headers, res.rows)
     parallelAction.notice.value = '已匯出備份檔案：' + res.filename + '（共 ' + res.rows.length + ' 筆）。' + (res.truncated ? ' 已達逐卡匯出上限，檔案僅含前段資料。' : '')
   })
@@ -225,7 +230,7 @@ function step(operation: 'dry-run' | 'commit' | 'rollback') {
         </div>
         <div class="actions">
           <span class="badge" :class="parallelStatus.cutover_ready ? 'good' : 'warning'">
-            {{ parallelStatus.cutover_ready ? '已達切轉門檻' : '並行驗證中' }}
+            {{ statusLabel(parallelStatus.cutover_grade || 'NOT_READY') }}
           </span>
           <button type="button" class="secondary small" :disabled="parallelAction.busy.value" @click="loadParallel">重新整理</button>
         </div>
@@ -233,10 +238,10 @@ function step(operation: 'dry-run' | 'commit' | 'rollback') {
 
       <div class="message" :class="parallelStatus.cutover_ready ? 'success' : 'warning'">
         <template v-if="parallelStatus.cutover_ready">
-          <strong>已達切轉門檻（連續 {{ parallelStatus.consecutive_clean_days }} 日零差異且六大健檢通過）</strong>，可安心安排停止舊系統並正式切轉。
+          <strong>已達切轉門檻（連續 {{ parallelStatus.consecutive_cutover_days }} 日通過完整核驗且六大健檢通過）</strong>，可安心安排停止舊系統並正式切轉。
         </template>
         <template v-else>
-          <strong>尚未達切轉門檻：</strong>連續零差異天數 <strong>{{ parallelStatus.consecutive_clean_days }} / 3 天</strong>；最新六大帳務健檢：
+          <strong>完整核驗 {{ parallelStatus.consecutive_cutover_days ?? 0 }} / 3 天</strong> · 連續點數零差異天數 <strong>{{ parallelStatus.consecutive_clean_days }} / 3 天</strong>；最新六大帳務健檢：
           <strong>{{ parallelStatus.latest_reconciliation ? (parallelStatus.latest_reconciliation.result === 'PASS' ? '通過（PASS）' : '異常（FAIL）') : '尚未執行' }}</strong>。
           <ul v-if="parallelStatus.cutover_blockers?.length" style="margin: 6px 0 0; padding-left: 18px;">
             <li v-for="blocker in parallelStatus.cutover_blockers" :key="blocker">{{ statusLabel(blocker) }}</li>
@@ -263,6 +268,7 @@ function step(operation: 'dry-run' | 'commit' | 'rollback') {
       </div>
       <div class="actions">
         <button type="button" class="secondary" :disabled="parallelAction.busy.value" @click="exportBackup('students_balances')">匯出學員點數餘額 CSV</button>
+        <label>逐卡匯出上限<select v-model="exportLimit" :disabled="parallelAction.busy.value"><option value="5000">5,000 筆</option><option value="10000">10,000 筆</option></select></label>
         <button type="button" class="secondary" :disabled="parallelAction.busy.value" @click="exportBackup('students_cards_detail')">逐卡效期與價值明細 CSV</button>
         <button type="button" class="secondary" :disabled="parallelAction.busy.value" @click="exportBackup('upcoming_bookings')">匯出未來預約清單 CSV</button>
         <button type="button" class="secondary" :disabled="parallelAction.busy.value" @click="exportBackup('recent_orders')">匯出近期訂單核帳 CSV</button>
@@ -330,17 +336,21 @@ function step(operation: 'dry-run' | 'commit' | 'rollback') {
                 <th>Email ／ 舊鍵</th>
                 <th class="num">舊系統點數</th>
                 <th class="num">新系統點數</th>
-                <th class="num">差額（新 − 舊）</th><th class="num">價值差額</th>
+                <th class="num">差額（新 − 舊）</th><th class="num">舊系統價值</th><th class="num">新系統價值</th><th class="num">價值差額</th>
               </tr>
             </thead>
             <tbody>
               <tr v-for="(item, idx) in filteredCompareItems" :key="(item.student_id ?? item.email ?? idx) + '-' + idx">
                 <td><Badge :value="item.classification" /></td>
-                <td>{{ item.name ?? '—' }}<small v-if="item.csv_line" class="quiet"> · CSV 第 {{ item.csv_line }} 列</small></td>
+                <td>{{ item.name ?? '—' }}<small v-if="item.csv_line" class="quiet"> · CSV 第 {{ item.csv_line }} 列</small>
+                  <div v-if="item.classification === 'IDENTITY_CONFLICT'" class="quiet wrap">舊編號：{{ item.legacy_student_id ?? item.legacy_id_student_id ?? '—' }}<br />Email：{{ item.email_student_id ?? '—' }}</div>
+                </td>
                 <td>{{ item.email ?? '—' }}<br v-if="item.legacy_id" /><small v-if="item.legacy_id" class="quiet">{{ item.legacy_id }}</small></td>
                 <td class="num">{{ points(item.legacy_points) }}</td>
                 <td class="num">{{ points(item.new_points) }}</td>
                 <td class="num">{{ item.classification === 'IDENTITY_CONFLICT' ? '—' : points(item.diff_points ?? '0') }}</td>
+                <td class="num">{{ item.legacy_value_minor == null ? '—' : money(item.legacy_value_minor) }}</td>
+                <td class="num">{{ item.new_value_minor == null ? '—' : money(item.new_value_minor) }}</td>
                 <td class="num">{{ item.value_diff_minor == null ? '—' : money(item.value_diff_minor) }}</td>
               </tr>
             </tbody>
@@ -407,11 +417,15 @@ function step(operation: 'dry-run' | 'commit' | 'rollback') {
           <tbody>
             <tr v-for="(item, idx) in detailModal.report.items" :key="(item.student_id ?? item.email ?? idx) + '-' + idx">
               <td><Badge :value="item.classification" /></td>
-              <td>{{ item.name ?? '—' }}<small v-if="item.csv_line" class="quiet"> · CSV 第 {{ item.csv_line }} 列</small></td>
+              <td>{{ item.name ?? '—' }}<small v-if="item.csv_line" class="quiet"> · CSV 第 {{ item.csv_line }} 列</small>
+                  <div v-if="item.classification === 'IDENTITY_CONFLICT'" class="quiet wrap">舊編號：{{ item.legacy_student_id ?? item.legacy_id_student_id ?? '—' }}<br />Email：{{ item.email_student_id ?? '—' }}</div>
+                </td>
               <td>{{ item.email ?? '—' }}</td>
               <td class="num">{{ points(item.legacy_points) }}</td>
               <td class="num">{{ points(item.new_points) }}</td>
               <td class="num">{{ item.classification === 'IDENTITY_CONFLICT' ? '—' : points(item.diff_points ?? '0') }}</td>
+                <td class="num">{{ item.legacy_value_minor == null ? '—' : money(item.legacy_value_minor) }}</td>
+                <td class="num">{{ item.new_value_minor == null ? '—' : money(item.new_value_minor) }}</td>
                 <td class="num">{{ item.value_diff_minor == null ? '—' : money(item.value_diff_minor) }}</td>
             </tr>
           </tbody>

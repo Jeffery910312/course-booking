@@ -53,6 +53,10 @@ export interface AutoCancelSettings {
   auto_cancel_at?: string | null
 }
 export interface Session extends AutoCancelSettings {
+  active_holds?: number
+  teacher_name?: string | null
+  category?: string | null
+  course_category?: string | null
   id: string
   name: string
   course_id: string
@@ -94,6 +98,7 @@ export interface Preview extends Omit<PreviewDTO, 'allocations'> {
   allocations: Allocation[]
 }
 export interface Booking extends Omit<Preview, 'allocations'> {
+  teacher_name?: string | null
   id: string
   status: string
   course_name?: string | null
@@ -110,6 +115,8 @@ export interface Order extends Partial<Pick<OrderDTO, 'twqr'>>, Omit<OrderDTO, '
   student_id: string
   plan_name?: string | null
   student_name?: string | null
+  member_no?: string | null
+  needs_refund_review?: boolean
   bank_account_id: string | null
   last5: string | null
   transfer_at: string | null
@@ -147,7 +154,10 @@ export interface Match extends BankMatch {
 export interface Attendance {
   booking_id: string
   name: string
-  status: string
+  status: string | null
+  member_no?: string | null
+  health_note?: string | null
+  is_first_visit?: boolean
 }
 export interface EstimateRuleSnapshot {
   rule_type?: string
@@ -282,6 +292,10 @@ export interface ErpIncomeStatement {
     bank_in_minor: string
     payroll_paid_out_minor: string
     refunds_paid_out_minor?: string
+    unallocated_bank_in_minor: string
+    card_refunds_paid_minor: string
+    unallocated_refunds_paid_minor: string
+    net_bank_movement_minor: string
   }
 }
 export interface ErpDeferredRollforward {
@@ -446,6 +460,7 @@ export interface ParallelCompareItem {
   new_value_minor?: string
   value_diff_minor?: string
   csv_line?: number
+  legacy_student_id?: string
   legacy_id_student_id?: string
   email_student_id?: string
   student_id: string | null
@@ -495,6 +510,8 @@ export interface ParallelStatus {
   latest_check: ParallelCheckSummary | null
   consecutive_clean_days: number
   cutover_ready: boolean
+  cutover_grade: 'OPERATIONAL_CLEAN' | 'CUTOVER_VERIFIED' | 'NOT_READY'
+  consecutive_cutover_days: number
   cutover_blockers?: string[]
   recent_checks: ParallelCheckSummary[]
 }
@@ -626,6 +643,8 @@ export interface PeriodPrecheck {
   missing_pay_snapshots: number
   unconfirmed_payroll_runs: number
   pending_refunds: number
+  unmatched_bank_entries: number
+  needs_refund_review_orders: number
   summary: Record<string, number>
   result: 'PASS' | 'FAIL'
   blockers: string[]

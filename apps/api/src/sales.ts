@@ -1,7 +1,7 @@
 import { parse } from "csv-parse/sync";
 import { coupons, orderInput } from "./coupons.ts";
 import { quote } from "./cohorts.ts";
-import { Failure } from "./core.ts";
+import { Failure, counterStudent } from "./core.ts";
 import { twqr } from "@booking/shared";
 import {
   z,
@@ -117,7 +117,7 @@ async function cancelOrder(c: Ctx, admin: boolean, reason: string) {
   );
   c.before = old;
   const o = await s.one(
-    "update orders set status='CANCELLED',cancelled_at=clock_timestamp(),cancel_reason=$2 where id=$1 returning *",
+    "update orders set status='CANCELLED',needs_refund_review=false,cancelled_at=clock_timestamp(),cancel_reason=$2 where id=$1 returning *",
     ref,
     reason,
   );
@@ -134,6 +134,41 @@ async function cancelOrder(c: Ctx, admin: boolean, reason: string) {
     );
   return o;
 }
+export async function cancelDirectOrders(
+  c: Ctx,
+  cohort: string | null,
+  special: string | null,
+) {
+  const orders = await c.s.rows(
+    `select id,status from orders where (cohort_id=$1 or special_session_id=$2)
+    and status in ('PENDING_PAYMENT','PENDING_REVIEW') order by id for update`,
+    cohort,
+    special,
+  );
+  let cancelled_orders = 0,
+    flagged_review_orders = 0;
+  for (const o of orders) {
+    if (o.status === "PENDING_PAYMENT") {
+      await cancelOrder(
+        { ...c, ref: o.id },
+        true,
+        cohort ? "COHORT_CANCELLED" : "SESSION_CANCELLED",
+      );
+      cancelled_orders++;
+    } else {
+      await c.s.rows(
+        "update orders set needs_refund_review=true where id=$1",
+        o.id,
+      );
+      await c.s.rows(
+        "update order_seat_holds set status='RELEASED' where order_id=$1 and status='ACTIVE'",
+        o.id,
+      );
+      flagged_review_orders++;
+    }
+  }
+  return { cancelled_orders, flagged_review_orders };
+}
 async function settle(
   c: Ctx,
   order: string,
@@ -145,6 +180,7 @@ async function settle(
     "select o.*,st.user_id,i.plan_snapshot p,i.id item_id from orders o join students st on st.id=o.student_id join order_items i on i.order_id=o.id where o.id=$1 for update of o",
     order,
   );
+  ensure(!o.needs_refund_review, "REFUND_REVIEW_REQUIRED");
   ensure(o.status !== "FULFILLED", "ALREADY_PAID");
   ensure(
     o.status === (entry ? "PENDING_REVIEW" : "PENDING_PAYMENT"),
@@ -233,13 +269,52 @@ async function matches(s: Sql) {
  count(*) over(partition by bank_account_id,amount_minor,last5) n
  from bank_statement_entries e where status='UNMATCHED')
  select *,case when cardinality(all_ids)=0 then 'RED_UNMATCHED'
- when cardinality(exact_ids)=1 and n=1 then 'GREEN_EXACT' else 'YELLOW_AMBIGUOUS' end classification,
+ when cardinality(exact_ids)=1 and n=1 and not exists(select from orders o where o.id=any(exact_ids) and o.needs_refund_review) then 'GREEN_EXACT' else 'YELLOW_AMBIGUOUS' end classification,
  case when cardinality(exact_ids)=1 and n=1 then exact_ids else all_ids end candidate_ids from candidates order by created_at`);
 }
 export async function lockBank(s: Sql) {
   await s.rows("select pg_advisory_xact_lock(82008)");
 }
 const last = z.string().regex(/^\d{5}$/);
+async function createOrder(c: Ctx, b: z.infer<typeof orderInput>) {
+  const { s, u } = c,
+    { plan: p, pricing } = await quote(c, b, true),
+    a = bank();
+  ensure(p.plan_kind === "GENERAL", "INTERNAL_PLAN");
+  const { coupon, subtotal_minor, discount_minor, total_minor } = pricing;
+  const o = await s.insert("orders", {
+    student_id: u.student_id,
+    subtotal_minor,
+    discount_minor,
+    total_minor,
+    coupon_id: coupon?.id,
+    coupon_code: coupon?.code,
+    coupon_snapshot: coupon,
+    bank_account_id: a?.key,
+  });
+  await s.insert("order_items", {
+    order_id: o.id,
+    plan_id: p.id,
+    plan_snapshot: p,
+  });
+  // AFTER INSERT checks the immutable order snapshot and increments usage.
+  if (coupon)
+    await s.insert("coupon_redemptions", {
+      coupon_id: coupon.id,
+      order_id: o.id,
+      student_id: u.student_id,
+      discount_minor,
+    });
+  return {
+    ...o,
+    twqr: a ? twqr(a.code, a.account, BigInt(o.total_minor)) : null,
+  };
+}
+async function forStudent(c: Ctx, student: string) {
+  const target = await counterStudent(c.s, student);
+  return { ...c, u: { ...c.u, student_id: target.id } };
+}
+
 export function sales(route: Route) {
   // Keep the existing coupon admin routes. Preview and all three checkout paths
   // use the release-aware quote until the coupon module can be consolidated.
@@ -267,40 +342,34 @@ export function sales(route: Route) {
     z.strictObject({ reason: str }),
     (c, b) => cancelOrder(c, true, b.reason),
   );
-  route("POST", "/orders", "STUDENT", orderInput, async (c, b) => {
-    const { s, u } = c,
-      { plan: p, pricing } = await quote(c, b, true),
-      a = bank();
-    ensure(p.plan_kind === "GENERAL", "INTERNAL_PLAN");
-    const { coupon, subtotal_minor, discount_minor, total_minor } = pricing;
-    const o = await s.insert("orders", {
-      student_id: u.student_id,
-      subtotal_minor,
-      discount_minor,
-      total_minor,
-      coupon_id: coupon?.id,
-      coupon_code: coupon?.code,
-      coupon_snapshot: coupon,
-      bank_account_id: a?.key,
-    });
-    await s.insert("order_items", {
-      order_id: o.id,
-      plan_id: p.id,
-      plan_snapshot: p,
-    });
-    // AFTER INSERT checks the immutable order snapshot and increments usage.
-    if (coupon)
-      await s.insert("coupon_redemptions", {
-        coupon_id: coupon.id,
-        order_id: o.id,
-        student_id: u.student_id,
-        discount_minor,
-      });
-    return {
-      ...o,
-      twqr: a ? twqr(a.code, a.account, BigInt(o.total_minor)) : null,
-    };
-  });
+  route("POST", "/orders", "STUDENT", orderInput, createOrder);
+  const counterInput = orderInput.extend({ student_id: id });
+  const counterOrder = counterInput.extend({ reason: str });
+  route(
+    "POST",
+    "/admin/orders/preview",
+    "ADMIN",
+    counterInput,
+    async (c, b) => {
+      const result = await quote(await forStudent(c, b.student_id), b, false);
+      ensure(result.plan.plan_kind === "GENERAL", "INTERNAL_PLAN");
+      return result.pricing;
+    },
+  );
+  route("POST", "/admin/orders", "ADMIN", counterOrder, async (c, b) =>
+    createOrder(await forStudent(c, b.student_id), b),
+  );
+  route(
+    "POST",
+    "/admin/orders/cash-checkout",
+    "FINANCE",
+    counterOrder.extend({ reference: str }),
+    async (c, b) => {
+      await lockBank(c.s);
+      const o = await createOrder(await forStudent(c, b.student_id), b);
+      return settle(c, o.id, "cash:" + b.reference);
+    },
+  );
   route("GET", "/me/orders", "STUDENT", empty, async ({ s, u }) =>
     s.rows(
       "select o.*,i.plan_snapshot->>'name' plan_name from orders o join order_items i on i.order_id=o.id where o.student_id=$1 order by o.created_at desc",
@@ -309,7 +378,7 @@ export function sales(route: Route) {
   );
   route("GET", "/admin/orders", "ADMIN", empty, async ({ s }) =>
     s.rows(
-      "select o.*,i.plan_snapshot->>'name' plan_name from orders o join order_items i on i.order_id=o.id order by o.created_at desc",
+      "select o.*,i.plan_snapshot->>'name' plan_name,st.name student_name,st.member_no,u.email student_email from orders o join order_items i on i.order_id=o.id join students st on st.id=o.student_id join users u on u.id=st.user_id order by o.created_at desc",
     ),
   );
   route(

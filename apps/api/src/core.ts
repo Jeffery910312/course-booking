@@ -120,7 +120,10 @@ export async function tx<T>(
       return out;
     } catch (e: any) {
       await c.query("rollback").catch(() => {});
-      if (((repeat && e?.code === "40001") || e?.code === "40P01") && attempt < 3) {
+      if (
+        ((repeat && e?.code === "40001") || e?.code === "40P01") &&
+        attempt < 3
+      ) {
         await new Promise((ok) => setTimeout(ok, 25 * (attempt + 1)));
         continue;
       }
@@ -132,10 +135,12 @@ export async function tx<T>(
 }
 export async function renew() {
   const autoReclaim =
-    process.env.AUTO_RECLAIM_LEASE !== "false" ||
-    process.env.LOCAL_DEMO === "1" ||
-    process.env.ISOLATED_TEST === "1" ||
-    process.env.EMBEDDED_LOCAL === "1";
+    process.env.AUTO_RECLAIM_LEASE !== "false" &&
+    (process.env.AUTO_RECLAIM_LEASE === "true" ||
+      process.env.LOCAL_DEMO === "1" ||
+      process.env.ISOLATED_TEST === "1" ||
+      (process.env.NODE_ENV !== "production" &&
+        process.env.EMBEDDED_LOCAL === "1"));
   return pool.query(
     "update write_leases set lease_until=clock_timestamp()+interval '45 seconds' where scope='business' and holder_node_id=$1 and epoch=$2 and state='ACTIVE' and (lease_until>clock_timestamp() or $3)",
     [node(), epoch(), autoReclaim],
@@ -156,11 +161,7 @@ export function clientIp(req: FastifyRequest): string {
     const cf = req.headers["cf-connecting-ip"];
     if (typeof cf === "string") {
       const trimmed = cf.trim();
-      if (
-        trimmed &&
-        trimmed.length <= 64 &&
-        /^[0-9a-fA-F:.]+$/.test(trimmed)
-      ) {
+      if (trimmed && trimmed.length <= 64 && /^[0-9a-fA-F:.]+$/.test(trimmed)) {
         return trimmed;
       }
     }
@@ -229,6 +230,17 @@ export async function ledger(
     reason,
     reversal_of_id,
   });
+}
+export function canSeeFinance(roles: readonly string[]) {
+  return roles.includes("ADMIN") || roles.includes("FINANCE_ADMIN");
+}
+
+export async function counterStudent(s: Sql, id: string) {
+  return s.one(
+    `select d.id,d.user_id from students d join users u on d.user_id=u.id
+    where d.id=$1 and u.status in ('ACTIVE','PENDING_CLAIM') for share of u`,
+    id,
+  );
 }
 export async function lockTeacher(s: Sql, t: string) {
   await s.one("select id from teachers where id=$1 and active for update", t);

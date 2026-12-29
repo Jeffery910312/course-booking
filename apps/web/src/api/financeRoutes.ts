@@ -6,6 +6,7 @@ const financeRoutes: [string, RegExp][] = [
   ['POST', /^\/admin\/session-series\/[^/]+\/cancel-future$/],
   ['POST', /^\/admin\/cohorts(?:\/[^/]+\/(?:withdraw|cancel))?$/],
   ['POST', /^\/admin\/special-classes$/],
+  ['POST', /^\/admin\/orders\/cash-checkout$/],
   ['POST', /^\/admin\/orders\/[^/]+\/(?:confirm-payment|cancel)$/],
   ['POST', /^\/admin\/bank\/(?:import|settle-green|[^/]+\/(?:match|unallocated-refund))$/],
   ['POST', /^\/admin\/cards\/(?:expire|rollover|transfer|[^/]+\/(?:extend|adjustments|refund|convert-to-general))$/],
@@ -21,5 +22,6 @@ const financeRoutes: [string, RegExp][] = [
   ['POST', /^\/admin\/migrations(?:\/[^/]+\/(?:files|dry-run|commit|rollback))?$/],
 ]
 
-export const needsReauth = (method: string, path: string) =>
+export const needsReauth = (method: string, path: string, body?: { waive_late_fee?: unknown }) =>
+  (method === 'POST' && /^\/admin\/bookings\/[^/]+\/cancel$/.test(path) && body?.waive_late_fee === true) ||
   financeRoutes.some(([verb, route]) => verb === method && route.test(path))

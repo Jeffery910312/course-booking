@@ -479,7 +479,19 @@ it("prevents stale parallel_sync_checks from marking cutover_ready=true and repo
 
   // Insert 3 consecutive CLEAN checks from 5, 4, 3 days ago (stale!)
   const optsJson = JSON.stringify({
-    options: { source: "OMCEAN", include_reserved: false, points_scale: "DECIMAL", csv_row_count: 1 },
+    options: {
+      source: "OMCEAN",
+      include_reserved: true,
+      points_scale: "DECIMAL",
+      value_scale: "TWD",
+      csv_row_count: 1,
+    },
+    value_checked: true,
+    value_drift_count: 0,
+    identity_conflict_count: 0,
+    legacy_total_value_minor: "10000",
+    new_total_value_minor: "10000",
+    value_diff_minor: "0",
     items: [],
   });
   for (const daysAgo of [5, 4, 3]) {

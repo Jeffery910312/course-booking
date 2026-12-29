@@ -239,7 +239,7 @@ function convertToGeneral(card: Card) {
   <section v-else-if="tab === 'transfers'" class="panel stack">
     <div class="section-head"><h2>課卡移轉紀錄</h2><div class="actions"><button class="secondary small" :disabled="busy" @click="refreshTransfers">重新整理</button><button class="primary small" :disabled="!transfers.length" @click="exportTransfers">匯出 CSV</button></div></div>
     <Feedback :busy="busy" :error="error" :notice="notice" />
-    <DataTable :rows="transferRows" :columns="{ created_at: '時間', kind: '類型', from_card: '原卡', to_card: '新卡', points: '點數', amount_minor: '移轉價值', reason: '原因' }" empty="目前沒有移轉紀錄" />
+    <DataTable searchable :rows="transferRows" :columns="{ created_at: '時間', kind: '類型', from_card: '原卡', to_card: '新卡', points: '點數', amount_minor: '移轉價值', reason: '原因' }" empty="目前沒有移轉紀錄" />
   </section>
   <section v-else class="panel stack">
     <div class="section-head"><h2>全站學生課卡</h2><div class="actions"><button class="secondary small" :disabled="busy" @click="refresh">重新整理</button><button class="secondary small" @click="reverse()">沖正調整</button><button class="primary small" @click="expire">到期結清</button></div></div>
@@ -274,7 +274,7 @@ function convertToGeneral(card: Card) {
             <td>
               <div class="actions nowrap">
                 <button type="button" class="secondary small" @click="copyLedgerId(entry.id)">{{ copiedLedgerId === entry.id ? '已複製' : '複製 UUID' }}</button>
-                <button v-if="['MANUAL_ADJUST', 'ADJUSTMENT'].includes(entry.event_type) && ledgerCard.status === 'ACTIVE'" type="button" class="danger small" @click="reverseFromLedger(entry.id)">帶入沖正</button>
+                <button v-if="['MANUAL_CREDIT', 'MANUAL_DEBIT', 'MANUAL_ADJUST', 'ADJUSTMENT'].includes(entry.event_type) && ledgerCard.status === 'ACTIVE'" type="button" class="danger small" @click="reverseFromLedger(entry.id)">帶入沖正</button>
               </div>
             </td>
           </tr>

@@ -1,5 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
+import { useRoute } from 'vue-router'
+import CounterOrder from '../../components/CounterOrder.vue'
 import { get, previewCsv, write } from '../../api/client'
 import type { Row, Match, Order, RefundRequest } from '../../api/types'
 import Badge from '../../components/Badge.vue'
@@ -14,7 +16,10 @@ import { dateTime, money, points, shortId, statusLabel } from '../../lib/format'
 import { option, reason, select, textField } from '../../lib/forms'
 import { allowed, useAction } from '../../lib/state'
 
-const tab = ref('orders')
+const initialTab = String(useRoute().query.tab ?? '')
+const tab = ref(['matches', 'refunds'].includes(initialTab) ? initialTab : 'orders')
+const orderFilter = ref(['review', 'refund-review'].includes(initialTab) ? initialTab : '')
+const counter = ref(false)
 const orders = ref<Order[]>([])
 const matches = ref<Match[]>([])
 const students = ref<Row[]>([])
@@ -44,6 +49,15 @@ const columns = [
 const { command, confirm, post } = useCommand()
 const { busy, error, notice, run } = useAction()
 const load = useAction()
+const refundRows = computed(() => refunds.value.map(item => ({
+  ...item, kind_label: item.kind === 'UNALLOCATED_BANK' ? '未歸屬入帳退款' : '課卡退款',
+  student: [item.student_name ?? shortId(item.student_id), item.email].filter(Boolean).join(' · '),
+  payment: [item.payment_method ? statusLabel(item.payment_method) : '', item.reference].filter(Boolean).join(' · '),
+})))
+const orderRows = computed(() => orders.value.filter(item =>
+  orderFilter.value === 'review' ? item.status === 'PENDING_REVIEW' :
+    orderFilter.value === 'refund-review' ? item.needs_refund_review && item.status === 'PENDING_REVIEW' : true))
+const orderLabel = (item: Order) => [item.student_name, item.member_no, item.plan_name, money(item.total_minor), '#' + shortId(item.id)].filter(Boolean).join(' · ')
 const ordersById = computed(() => new Map(orders.value.map(order => [order.id, order])))
 const green = computed(() => matches.value.filter(match => match.classification === 'GREEN_EXACT'))
 const rowsByClass = computed(() => Object.fromEntries(columns.map(column => [column.key, matches.value.filter(match => match.classification === column.key)])))
@@ -51,15 +65,15 @@ async function refresh() {
   await load.run(async () => {
     const jobs = [
       ...(allowed('/admin/students') ? [get<Row[]>('/admin/students').then(value => { students.value = value })] : []),
-      get<Order[]>('/admin/orders').then(value => { orders.value = value }),
-      get<Match[]>('/admin/bank/matches').then(value => {
+      ...(allowed('/admin/orders') ? [get<Order[]>('/admin/orders').then(value => { orders.value = value })] : []),
+      ...(allowed('/admin/bank/matches') ? [get<Match[]>('/admin/bank/matches').then(value => {
         matches.value = value
         selection.value = selection.value.filter(id => green.value.some(match => match.id === id))
-      }),
-      get<RefundRequest[]>('/admin/refunds').then(value => { refunds.value = value }).catch(() => {}),
+      })] : []),
+      ...(allowed('/admin/refunds') ? [get<RefundRequest[]>('/admin/refunds').then(value => { refunds.value = value }).catch(error => { refunds.value = []; throw new Error('無法載入退款清單：' + (error instanceof Error ? error.message : '請重新整理。')) })] : []),
     ]
-    const failed = (await Promise.allSettled(jobs)).find(result => result.status === 'rejected')
-    if (failed?.status === 'rejected') throw failed.reason
+    const failures = (await Promise.allSettled(jobs)).flatMap(result => result.status === 'rejected' ? [String(result.reason?.message ?? result.reason)] : [])
+    if (failures.length) throw new Error(failures.join('；'))
   })
 }
 onMounted(refresh)
@@ -87,23 +101,27 @@ function cancelOrder(order: Order) {
   }, async () => { await refresh(); notice.value = '已取消訂單並釋放相關資源。' })
 }
 function unallocated(match: Match) {
-  const directory = new Map(orders.value.map(item => [item.student_id, item.student_name ?? item.student_id]))
-  for (const student of students.value) directory.set(student.id, String(student.name ?? student.id))
+  const directory = students.value.map(student => option(student.id, [student.name, student.member_no, student.email].filter(Boolean).join(' · ')))
   confirm({
     title: '改列待退款', button: '確認改列',
     description: match.reference + ' · ' + money(match.amount_minor) + '。請先核對實際匯款人與應退學員。',
     fields: [
-      select('student_id', '對應學員', [...directory].map(([id, name]) => option(id, name)), true),
-      { ...textField('student_uuid', '學員 UUID', true), visible: values => !values.student_id },
-      select('order_id', '關聯訂單', orders.value.map(item => option(item.id, '#' + shortId(item.id) + ' · ' + (directory.get(item.student_id) ?? item.student_id) + ' · ' + money(item.total_minor))), true),
+      select('student_id', '對應學員', directory),
+      { ...select('disposition', '處置模式', [
+        option('UNRELATED_RECEIPT', '無對應訂單入帳'),
+        option('REFUND_EXCESS_ONLY', '重複匯款僅退溢付，保留原訂單'),
+        option('CANCEL_ORDER_AND_REFUND', '取消原訂單並退款，退回優惠券'),
+      ]), initial: 'UNRELATED_RECEIPT' },
+      { ...select('order_id', '關聯訂單', orders.value.map(item => option(item.id, orderLabel(item)))), visible: values => values.disposition !== 'UNRELATED_RECEIPT' },
       reason,
     ],
   }, async body => {
-    const student_id = String(body.student_id ?? body.student_uuid ?? '')
-    if (!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(student_id)) throw new Error('請選擇學員或填寫有效學員 UUID。')
+    const student_id = String(body.student_id)
+    const disposition = String(body.disposition)
     const order = orders.value.find(item => item.id === body.order_id)
-    if (order && order.student_id !== student_id.toLowerCase()) throw new Error('關聯訂單與對應學員不一致。')
-    await write('/admin/bank/' + match.id + '/unallocated-refund', { student_id, ...(order ? { order_id: order.id } : {}), reason: body.reason })
+    if (disposition === 'CANCEL_ORDER_AND_REFUND' && order && !['PENDING_PAYMENT', 'PENDING_REVIEW'].includes(order.status)) throw new Error('此訂單已無法取消，請核對是否為溢付。')
+    if (order && order.student_id !== student_id) throw new Error('關聯訂單與對應學員不一致。')
+    await write('/admin/bank/' + match.id + '/unallocated-refund', { student_id, disposition, ...(order ? { order_id: order.id } : {}), reason: body.reason })
     await refresh()
     tab.value = 'refunds'
     notice.value = '已將銀行入帳改列待退款。'
@@ -135,7 +153,7 @@ function manual(match: Match) {
   const candidates = match.candidate_ids.map(id => {
     const order = ordersById.value.get(id)
     return {
-      value: id, label: '#' + id + (order ? ' · ' + money(order.total_minor) + ' · 末五碼 ' + (order.last5 ?? '—') + ' · ' + dateTime(order.transfer_at) : ' · 訂單詳細資料未載入'),
+      value: id, label: (order ? orderLabel(order) + ' · 末五碼 ' + (order.last5 ?? '—') + ' · ' + dateTime(order.transfer_at) : '#' + shortId(id) + ' · 訂單詳細資料未載入'),
     }
   })
   post('/admin/bank/' + match.id + '/match', {
@@ -145,12 +163,14 @@ function manual(match: Match) {
 }
 </script>
 <template>
-  <div class="tabs"><button :class="{ active: tab === 'orders' }" @click="tab = 'orders'">訂單紀錄</button><button :class="{ active: tab === 'import' }" @click="tab = 'import'">匯入網銀 CSV</button><button :class="{ active: tab === 'matches' }" @click="tab = 'matches'">對帳看板</button><button :class="{ active: tab === 'refunds' }" @click="tab = 'refunds'; refresh()">退款管理（{{ refunds.filter(r => r.status === 'APPROVED').length }}）</button></div>
+  <div v-if="allowed('/admin/orders', 'POST')" class="actions"><button class="primary" @click="counter = true">＋現場代建單{{ allowed('/admin/orders/cash-checkout', 'POST') ? '／一鍵現金開卡' : '' }}</button></div>
+  <div v-if="allowed('/admin/orders')" class="tabs"><button :class="{ active: tab === 'orders' }" @click="tab = 'orders'">訂單紀錄</button><button :class="{ active: tab === 'import' }" @click="tab = 'import'">匯入網銀 CSV</button><button :class="{ active: tab === 'matches' }" @click="tab = 'matches'">對帳看板</button><button :class="{ active: tab === 'refunds' }" @click="tab = 'refunds'; refresh()">退款管理（{{ refunds.filter(r => r.status === 'APPROVED').length }}）</button></div>
   <Feedback :busy="load.busy.value" :error="load.error.value" />
   <Feedback :busy="busy" :error="error" :notice="notice" />
-  <section v-if="tab === 'orders'" class="panel stack">
+  <section v-if="allowed('/admin/orders') && tab === 'orders'" class="panel stack">
     <div class="section-head"><h2>全站訂單</h2><button class="secondary small" :disabled="load.busy.value" @click="refresh">重新整理</button></div>
-    <DataTable :rows="orders" :columns="{ plan_name: '方案名稱', student_id: '學生', status: '狀態', subtotal_minor: '原價', discount_minor: '折抵', coupon_code: '優惠碼', total_minor: '實付', last5: '末五碼', transfer_at: '轉帳時間', created_at: '建立時間' }">
+    <label>訂單篩選<select v-model="orderFilter"><option value="">全部</option><option value="review">待審轉帳單</option><option value="refund-review">待退費審查</option></select></label>
+    <DataTable searchable :rows="orderRows" :columns="{ plan_name: '方案名稱', student_name: '學員', member_no: '會員編號', status: '狀態', subtotal_minor: '原價', discount_minor: '折抵', coupon_code: '優惠碼', total_minor: '實付', last5: '末五碼', transfer_at: '轉帳時間', created_at: '建立時間' }">
       <template #actions="{ row }">
         <button v-if="(row as Order).status === 'PENDING_PAYMENT'" class="primary small" @click="cash(row as Order)">收據核帳開卡</button>
         <button v-if="['PENDING_PAYMENT', 'PENDING_REVIEW'].includes((row as Order).status)" class="danger small" @click="cancelOrder(row as Order)">取消訂單</button>
@@ -158,28 +178,13 @@ function manual(match: Match) {
       </template>
     </DataTable>
   </section>
-  <section v-else-if="tab === 'refunds'" class="panel stack">
+  <section v-else-if="allowed('/admin/refunds') && tab === 'refunds'" class="panel stack">
     <div class="section-head"><h2>實體退款管理</h2><button class="secondary small" :disabled="load.busy.value" @click="refresh">重新整理</button></div>
-    <Empty v-if="!refunds.length && !load.busy.value" text="目前沒有退款申請紀錄" />
-    <div v-else class="table-scroll">
-      <table>
-        <thead><tr><th>申請時間</th><th>種類</th><th>學員</th><th class="num">退還點數</th><th class="num">退款金額</th><th>狀態</th><th>打款方式／參考號</th><th>原因</th><th>操作</th></tr></thead>
-        <tbody>
-          <tr v-for="r in refunds" :key="r.id">
-            <td>{{ dateTime(r.created_at) }}</td><td>{{ r.kind === 'UNALLOCATED_BANK' ? '未歸屬入帳退款' : '課卡退款' }}<br v-if="r.bank_reference" /><small>{{ r.bank_reference }}</small></td>
-            <td><strong>{{ r.student_name ?? shortId(r.student_id) }}</strong><br /><small class="quiet">{{ r.email ?? '' }}</small></td>
-            <td class="num">{{ points(r.points) }}</td>
-            <td class="num">{{ money(r.amount_minor) }}</td>
-            <td><Badge :value="r.status" /></td>
-            <td>{{ r.payment_method ? statusLabel(r.payment_method) : '—' }}<br v-if="r.reference" /><small v-if="r.reference" class="quiet">{{ r.reference }}</small></td>
-            <td>{{ r.reason }}</td>
-            <td><button v-if="r.status === 'APPROVED'" type="button" class="primary small" @click="payRefund(r)">登記已退款</button></td>
-          </tr>
-        </tbody>
-      </table>
-    </div>
+    <DataTable searchable :rows="refundRows" :columns="{ created_at: '申請時間', kind_label: '種類', bank_reference: '銀行流水', student: '學員', points: '退還點數', amount_minor: '退款金額', status: '狀態', payment: '打款方式／參考號', reason: '原因' }" empty="目前沒有退款申請紀錄">
+      <template #actions="{ row }"><button v-if="(row as RefundRequest).status === 'APPROVED'" type="button" class="primary small" @click="payRefund(row as RefundRequest)">登記已退款</button></template>
+    </DataTable>
   </section>
-  <section v-else-if="tab === 'import'" class="panel stack">
+  <section v-else-if="allowed('/admin/bank/import', 'POST') && tab === 'import'" class="panel stack">
     <div class="section-head"><h2>匯入網銀收入明細</h2><button v-if="demo" type="button" class="secondary small" :disabled="busy" @click="fillSample">填入示範 CSV</button></div>
     <p class="quiet">日期使用 YYYY-MM-DD，預設金額為整數分。末五碼可空，請保留前導零。交易流水號須為銀行的穩定識別碼。單份最多 5,000 筆及 4 MiB。</p>
     <label>套用銀行預設範本
@@ -191,7 +196,7 @@ function manual(match: Match) {
     <p class="quiet">範本會填入欄位對應，可依實際網銀表頭微調。金額若以新台幣元匯出（如 8,000 或 8000），勾選自動轉分後會去除逗號，再用 <code>units()</code> 以純整數運算轉為 800000 分。CSV 中含逗號的金額須加雙引號，例如 <code>"8,000"</code>。</p>
     <form class="stack" @submit.prevent="importBank"><CsvInput v-model="draft" :fields="fields" :disabled="busy" bank /><div><button class="primary" :disabled="busy" type="submit">驗證身分並匯入</button></div></form>
   </section>
-  <template v-else>
+  <template v-else-if="allowed('/admin/bank/matches') && tab === 'matches'">
     <div class="section-head"><h2>尚未核銷的銀行明細</h2><button class="secondary small" :disabled="load.busy.value" @click="refresh">重新整理</button></div>
     <div class="match-board">
       <section v-for="column in columns" :key="column.key" class="panel stack" :class="column.tone">
@@ -205,7 +210,7 @@ function manual(match: Match) {
         <article v-for="item in rowsByClass[column.key]" :key="item.id" class="match-item stack">
           <div class="section-head"><strong class="wrap">{{ item.reference }}</strong><strong>{{ money(item.amount_minor) }}</strong></div>
           <small>{{ item.tx_date }} · 末五碼 {{ item.last5 ?? '—' }} · 候選 {{ item.candidate_ids.length }} 筆</small>
-          <details v-if="item.candidate_ids.length"><summary>候選訂單</summary><ul><li v-for="id in item.candidate_ids" :key="id" class="wrap">{{ id }} <Badge v-if="ordersById.get(id)" :value="ordersById.get(id)!.status" /></li></ul></details>
+          <details v-if="item.candidate_ids.length"><summary>候選訂單</summary><ul><li v-for="id in item.candidate_ids" :key="id" class="wrap">{{ ordersById.has(id) ? orderLabel(ordersById.get(id)!) : '#' + shortId(id) }} <Badge v-if="ordersById.get(id)" :value="ordersById.get(id)!.status" /></li></ul></details>
           <label v-if="column.key === 'GREEN_EXACT'" class="check-label"><input v-model="selection" type="checkbox" :value="item.id" :disabled="selection.length >= 200 && !selection.includes(item.id)" /> 批量核銷</label>
           <button v-if="column.key !== 'GREEN_EXACT'" type="button" class="secondary small" @click="unallocated(item)">改列待退款</button>
           <button v-if="column.key === 'YELLOW_AMBIGUOUS'" class="secondary small" :disabled="!item.candidate_ids.length" @click="manual(item)">選擇訂單核銷</button>
@@ -213,5 +218,6 @@ function manual(match: Match) {
       </section>
     </div>
   </template>
+  <CounterOrder v-if="counter" @close="counter = false" @saved="refresh" />
   <Command v-if="command" v-bind="command" @close="command = undefined" />
 </template>

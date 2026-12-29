@@ -50,6 +50,7 @@ export const users = pgTable("users", {
   password_hash: text("password_hash"),
   status: text("status").notNull(),
   batch_id: uuid("batch_id"),
+  credential_version: integer("credential_version").notNull().default(1),
 });
 export const roles = pgTable("roles", {
   id: uuid("id").defaultRandom().primaryKey(),
@@ -94,6 +95,12 @@ export const students = pgTable("students", {
   user_id: uuid("user_id").notNull(),
   name: text("name").notNull(),
   member_no: text("member_no"),
+  health_note: text("health_note").notNull().default(""),
+  admin_note: text("admin_note").notNull().default(""),
+  emergency_contact_name: text("emergency_contact_name"),
+  emergency_contact_phone: text("emergency_contact_phone"),
+  birth_date: date("birth_date"),
+  tags: text("tags").array().notNull().default(sql`'{}'::text[]`),
 });
 export const student_dependents = pgTable("student_dependents", {
   id: uuid("id").defaultRandom().primaryKey(),
@@ -102,6 +109,8 @@ export const student_dependents = pgTable("student_dependents", {
     .defaultNow(),
   student_id: uuid("student_id").notNull(),
   name: text("name").notNull(),
+  relationship: text("relationship").notNull().default(""),
+  notes: text("notes").notNull().default(""),
 });
 export const teachers = pgTable("teachers", {
   id: uuid("id").defaultRandom().primaryKey(),
@@ -298,6 +307,7 @@ export const orders = pgTable("orders", {
   transfer_at: timestamp("transfer_at", { withTimezone: true }),
   cohort_id: uuid("cohort_id"),
   special_session_id: uuid("special_session_id"),
+  needs_refund_review: boolean("needs_refund_review").notNull().default(false),
 });
 export const coupon_redemptions=pgTable("coupon_redemptions",{
  id:uuid("id").defaultRandom().primaryKey(),
@@ -762,6 +772,8 @@ export const announcements = pgTable("announcements", {
     .defaultNow(),
   ends_at: timestamp("ends_at", { withTimezone: true }),
   active: boolean("active").notNull().default(true),
+  broadcast_line: boolean("broadcast_line").notNull().default(false),
+  broadcast_sent_at: timestamp("broadcast_sent_at", { withTimezone: true, precision: 3 }),
   created_by: uuid("created_by"),
   created_at: timestamp("created_at", { withTimezone: true })
     .notNull()
@@ -859,6 +871,7 @@ export const refund_requests=pgTable("refund_requests",{
  student_id:uuid("student_id").notNull().references(()=>students.id),
  order_id:uuid("order_id").references(()=>orders.id),
  kind:text("kind",{enum:["CARD_REFUND","UNALLOCATED_BANK"]}).notNull().default("CARD_REFUND"),
+ disposition:text("disposition").notNull().default("CARD_REFUND"),
  bank_entry_id:uuid("bank_entry_id").unique().references(()=>bank_statement_entries.id),
  payment_id:uuid("payment_id").references(()=>payments.id),
  card_id:uuid("card_id").references(()=>student_cards.id),

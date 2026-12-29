@@ -50,10 +50,10 @@ function loadAll() {
     const [courseRows, teacherRows, roomRows, cohortRows, specialRows, warnings] = await Promise.all([
       get<Row[]>('/admin/courses'),
       get<Row[]>('/admin/teachers'),
-      get<(Room & Row)[]>('/admin/rooms'),
+      allowed('/admin/rooms') ? get<(Room & Row)[]>('/admin/rooms') : Promise.resolve([]),
       get<Cohort[]>('/admin/cohorts'),
-      get<SpecialClass[]>('/admin/special-classes'),
-      get<typeof underMinimum.value>('/admin/cohorts/under-minimum'),
+      allowed('/admin/special-classes') ? get<SpecialClass[]>('/admin/special-classes') : Promise.resolve([]),
+      allowed('/admin/cohorts/under-minimum') ? get<typeof underMinimum.value>('/admin/cohorts/under-minimum') : Promise.resolve([]),
     ])
     courses.value = courseRows
     teachers.value = teacherRows
@@ -140,8 +140,8 @@ function buildCohortPreviewPayload() {
   if (!cohortForm.course_id) throw new Error('請選擇課程。')
   if (!cohortForm.scheduled_teacher_id) throw new Error('請選擇老師。')
   if (!cohortForm.weekdays.length) throw new Error('請至少選擇一個上課星期。')
-  const capacity = Number(cohortForm.capacity)
-  const duration = Number(cohortForm.duration_minutes)
+  const capacity = Number(String(cohortForm.capacity ?? '').trim())
+  const duration = Number(String(cohortForm.duration_minutes ?? '').trim())
   if (!Number.isInteger(capacity) || capacity < 1) throw new Error('名額上限須為正整數。')
   if (!Number.isInteger(duration) || duration < 1 || duration > 1440) throw new Error('課程時長無效。')
   if (!cohortForm.start_date || !cohortForm.end_date || cohortForm.start_date > cohortForm.end_date) {
@@ -153,7 +153,7 @@ function buildCohortPreviewPayload() {
     room_id: cohortForm.room_id || null,
     capacity,
     weekdays: [...cohortForm.weekdays].sort((a, b) => a - b),
-    start_minute: parseMinute(cohortForm.start_time, '開始時間'),
+    start_minute: parseMinute(String(cohortForm.start_time ?? '').trim(), '開始時間'),
     duration_minutes: duration,
     start_date: cohortForm.start_date,
     end_date: cohortForm.end_date,
@@ -167,15 +167,15 @@ function previewCohort() {
 function createCohort() {
   return cohortAction.run(async () => {
     const base = buildCohortPreviewPayload()
-    if (!cohortForm.name.trim()) throw new Error('請填寫期班名稱。')
-    const totalPoints = decimalToMinor(cohortForm.total_points)
+    if (!String(cohortForm.name ?? '').trim()) throw new Error('請填寫期班名稱。')
+    const totalPoints = decimalToMinor(String(cohortForm.total_points ?? '').trim())
     if (BigInt(totalPoints) <= 0n) throw new Error('整期總點數須大於 0。')
-    const directMinor = cohortForm.pricing_mode === 'POINTS_ONLY' ? null : decimalToMinor(cohortForm.direct_price)
+    const directMinor = cohortForm.pricing_mode === 'POINTS_ONLY' ? null : decimalToMinor(String(cohortForm.direct_price ?? '').trim())
     if (directMinor !== null && (BigInt(directMinor) <= 0n || BigInt(directMinor) % 100n !== 0n)) {
       throw new Error('直購原價須為正整元。')
     }
-    const ebMinor = cohortForm.pricing_mode !== 'POINTS_ONLY' && cohortForm.early_bird_price.trim()
-      ? decimalToMinor(cohortForm.early_bird_price) : null
+    const ebMinor = cohortForm.pricing_mode !== 'POINTS_ONLY' && String(cohortForm.early_bird_price ?? '').trim()
+      ? decimalToMinor(String(cohortForm.early_bird_price ?? '').trim()) : null
     if (ebMinor !== null) {
       if (!directMinor || BigInt(ebMinor) >= BigInt(directMinor) || BigInt(ebMinor) % 100n !== 0n) {
         throw new Error('早鳥價須為正整元且低於直購原價。')
@@ -184,9 +184,9 @@ function createCohort() {
     }
     const payload = {
       ...base,
-      name: cohortForm.name.trim(),
-      description: cohortForm.description.trim(),
-      min_students: Number(cohortForm.min_students || 0),
+      name: String(cohortForm.name ?? '').trim(),
+      description: String(cohortForm.description ?? '').trim(),
+      min_students: Number(String(cohortForm.min_students ?? '').trim() || '0'),
       pricing_mode: cohortForm.pricing_mode,
       total_points: totalPoints,
       direct_price_minor: directMinor,
@@ -194,7 +194,7 @@ function createCohort() {
       early_bird_until: ebMinor !== null && cohortForm.early_bird_until ? taipeiISO(cohortForm.early_bird_until) : null,
       enrollment_deadline: cohortForm.enrollment_deadline ? taipeiISO(cohortForm.enrollment_deadline) : null,
       allow_drop_in: cohortForm.allow_drop_in,
-      cancel_hours: Number(cohortForm.cancel_hours || 24),
+      cancel_hours: Number(String(cohortForm.cancel_hours ?? '').trim() || '24'),
       conflict_policy: cohortForm.conflict_policy,
     }
     const res = await write<{ cohort: Cohort; created_count: number; skipped: { date: string; reason: string }[] }>('/admin/cohorts', payload)
@@ -297,13 +297,13 @@ function saveEditSpecial() {
   if (!editSpecialTarget.value) return
   const id = editSpecialTarget.value.id
   return editSpecialAction.run(async () => {
-    if (!editSpecialForm.special_title.trim()) throw new Error('請填寫特別課標題。')
-    const cancelHours = Number(editSpecialForm.cancel_hours)
+    if (!String(editSpecialForm.special_title ?? '').trim()) throw new Error('請填寫特別課標題。')
+    const cancelHours = Number(String(editSpecialForm.cancel_hours ?? '').trim())
     if (!Number.isInteger(cancelHours) || cancelHours < 0 || cancelHours > 720) throw new Error('免費取消時數須為 0 至 720。')
     await write('/admin/special-classes/' + id, {
-      special_title: editSpecialForm.special_title.trim(),
-      special_description: editSpecialForm.special_description.trim(),
-      guest_teacher_name: editSpecialForm.guest_teacher_name.trim() || null,
+      special_title: String(editSpecialForm.special_title ?? '').trim(),
+      special_description: String(editSpecialForm.special_description ?? '').trim(),
+      guest_teacher_name: String(editSpecialForm.guest_teacher_name ?? '').trim() || null,
       cancel_hours: cancelHours,
     }, 'PATCH')
     editSpecialTarget.value = undefined
@@ -368,20 +368,20 @@ function openSpecialModal() {
 }
 function createSpecial() {
   return specialAction.run(async () => {
-    if (!specialForm.special_title.trim()) throw new Error('請填寫特別課標題。')
+    if (!String(specialForm.special_title ?? '').trim()) throw new Error('請填寫特別課標題。')
     if (!specialForm.course_id || !specialForm.scheduled_teacher_id) throw new Error('請選擇課程與授課老師。')
-    const duration = Number(specialForm.duration_minutes)
-    const capacity = Number(specialForm.capacity)
+    const duration = Number(String(specialForm.duration_minutes ?? '').trim())
+    const capacity = Number(String(specialForm.capacity ?? '').trim())
     if (!Number.isInteger(duration) || duration < 1 || duration > 1440) throw new Error('時長格式錯誤。')
     if (!Number.isInteger(capacity) || capacity < 1) throw new Error('名額須為正整數。')
     const startsIso = taipeiISO(specialForm.date + 'T' + specialForm.start_time)
     const endsIso = new Date(Date.parse(startsIso) + duration * 60000).toISOString()
-    const directMinor = specialForm.pricing_mode === 'POINTS_ONLY' ? null : decimalToMinor(specialForm.direct_price)
+    const directMinor = specialForm.pricing_mode === 'POINTS_ONLY' ? null : decimalToMinor(String(specialForm.direct_price ?? '').trim())
     if (directMinor !== null && (BigInt(directMinor) <= 0n || BigInt(directMinor) % 100n !== 0n)) {
       throw new Error('直購價須為正整元。')
     }
-    const ebMinor = specialForm.pricing_mode !== 'POINTS_ONLY' && specialForm.early_bird_price.trim()
-      ? decimalToMinor(specialForm.early_bird_price) : null
+    const ebMinor = specialForm.pricing_mode !== 'POINTS_ONLY' && String(specialForm.early_bird_price ?? '').trim()
+      ? decimalToMinor(String(specialForm.early_bird_price ?? '').trim()) : null
     if (ebMinor !== null && (!directMinor || BigInt(ebMinor) >= BigInt(directMinor) || !specialForm.early_bird_until)) {
       throw new Error('早鳥價須低於直購原價且填寫早鳥截止時間。')
     }
@@ -392,31 +392,31 @@ function createSpecial() {
       starts_at: startsIso,
       ends_at: endsIso,
       capacity,
-      special_title: specialForm.special_title.trim(),
-      special_description: specialForm.special_description.trim(),
-      guest_teacher_name: specialForm.guest_teacher_name.trim() || null,
+      special_title: String(specialForm.special_title ?? '').trim(),
+      special_description: String(specialForm.special_description ?? '').trim(),
+      guest_teacher_name: String(specialForm.guest_teacher_name ?? '').trim() || null,
       pricing_mode: specialForm.pricing_mode,
-      points_cost_override: specialForm.pricing_mode !== 'CASH_ONLY' && specialForm.points_cost_override.trim()
-        ? decimalToMinor(specialForm.points_cost_override) : null,
+      points_cost_override: specialForm.pricing_mode !== 'CASH_ONLY' && String(specialForm.points_cost_override ?? '').trim()
+        ? decimalToMinor(String(specialForm.points_cost_override ?? '').trim()) : null,
       direct_price_minor: directMinor,
       early_bird_price_minor: ebMinor,
       early_bird_until: ebMinor !== null && specialForm.early_bird_until ? taipeiISO(specialForm.early_bird_until) : null,
-      cancel_hours: Number(specialForm.cancel_hours || 24),
+      cancel_hours: Number(String(specialForm.cancel_hours ?? '').trim() || '24'),
     }
-    if (specialForm.min_attendees.trim() !== '') payload.min_attendees = Number(specialForm.min_attendees)
+    if (String(specialForm.min_attendees ?? '').trim() !== '') payload.min_attendees = Number(String(specialForm.min_attendees ?? '').trim())
     if (specialForm.auto_cancel_mode) {
       payload.auto_cancel_mode = specialForm.auto_cancel_mode
-      if (specialForm.auto_cancel_mode === 'HOURS_BEFORE' && specialForm.auto_cancel_hours.trim() !== '') {
-        payload.auto_cancel_hours = Number(specialForm.auto_cancel_hours)
+      if (specialForm.auto_cancel_mode === 'HOURS_BEFORE' && String(specialForm.auto_cancel_hours ?? '').trim() !== '') {
+        payload.auto_cancel_hours = Number(String(specialForm.auto_cancel_hours ?? '').trim())
       } else if (specialForm.auto_cancel_mode === 'FIXED_TIME') {
-        if (specialForm.auto_cancel_days_before.trim() !== '') payload.auto_cancel_days_before = Number(specialForm.auto_cancel_days_before)
-        if (specialForm.auto_cancel_minute.trim() !== '') payload.auto_cancel_minute = parseMinute(specialForm.auto_cancel_minute, '固定檢核時間')
+        if (String(specialForm.auto_cancel_days_before ?? '').trim() !== '') payload.auto_cancel_days_before = Number(String(specialForm.auto_cancel_days_before ?? '').trim())
+        if (String(specialForm.auto_cancel_minute ?? '').trim() !== '') payload.auto_cancel_minute = parseMinute(String(specialForm.auto_cancel_minute ?? '').trim(), '固定檢核時間')
       }
     }
     await write('/admin/special-classes', payload)
     specialOpen.value = false
     await loadAll()
-    notice.value = '已建立特別課「' + specialForm.special_title.trim() + '」。'
+    notice.value = '已建立特別課「' + String(specialForm.special_title ?? '').trim() + '」。'
   })
 }
 function cancelSpecial(sp: SpecialClass) {
@@ -436,7 +436,7 @@ function cancelSpecial(sp: SpecialClass) {
 <template>
   <div class="tabs">
     <button type="button" :class="{ active: tab === 'cohorts' }" @click="tab = 'cohorts'">期班管理（Cohorts）</button>
-    <button type="button" :class="{ active: tab === 'special' }" @click="tab = 'special'">特別課管理（Special Classes）</button>
+    <button v-if="allowed('/admin/special-classes')" type="button" :class="{ active: tab === 'special' }" @click="tab = 'special'">特別課管理（Special Classes）</button>
   </div>
   <Feedback :busy="busy" :error="error" :notice="notice" />
 
@@ -495,8 +495,8 @@ function cancelSpecial(sp: SpecialClass) {
             <td><Badge :value="item.status" /></td>
             <td>
               <div class="actions nowrap">
-                <button v-if="item.status !== 'CANCELLED'" type="button" class="secondary small" @click="openEditCohort(item)">編輯</button>
-                <button type="button" class="secondary small" @click="openEnrollments(item)">學員名單</button>
+                <button v-if="item.status !== 'CANCELLED' && allowed('/admin/cohorts/' + item.id, 'PATCH')" type="button" class="secondary small" @click="openEditCohort(item)">編輯</button>
+                <button v-if="allowed('/admin/cohorts/' + item.id + '/enrollments')" type="button" class="secondary small" @click="openEnrollments(item)">學員名單</button>
                 <button v-if="item.status === 'OPEN' && allowed('/admin/cohorts/' + item.id + '/cancel', 'POST')" type="button" class="danger small" @click="cancelCohort(item)">流班取消</button>
               </div>
             </td>

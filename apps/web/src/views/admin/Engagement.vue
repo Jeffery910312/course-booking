@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref } from 'vue'
+import { useRoute } from 'vue-router'
 import { get, write } from '../../api/client'
 import type {
   AdminLineStatus,
@@ -16,7 +17,7 @@ import Modal from '../../components/Modal.vue'
 import { dateTime, localInput, statusLabel, taipeiISO } from '../../lib/format'
 import { allowed, useAction } from '../../lib/state'
 
-const tab = ref<'announcements' | 'line'>(allowed('/admin/announcements') ? 'announcements' : 'line')
+const tab = ref<'announcements' | 'line'>(useRoute().query.tab === 'line' ? 'line' : allowed('/admin/announcements') ? 'announcements' : 'line')
 const announcements = ref<Announcement[]>([])
 const lineStatus = ref<AdminLineStatus>()
 const notifications = ref<NotificationOutboxItem[]>([])
