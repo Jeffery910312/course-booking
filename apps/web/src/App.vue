@@ -7,6 +7,7 @@ import { get, maintenance, resetPreview } from './api/client'
 import { statusLabel } from './lib/format'
 import { navigation } from './lib/navigation'
 import ReauthModal from './components/ReauthModal.vue'
+import ThemeCycle from './components/ThemeCycle.vue'
 import { defaultPath } from './lib/state'
 
 const route = useRoute()
@@ -63,7 +64,10 @@ onUnmounted(() => {
           <button v-if="role === 'ADMIN'" class="icon-button mobile-menu" :aria-expanded="drawer" aria-label="開啟管理選單" @click="drawer = !drawer"><Menu /></button>
           <RouterLink v-if="role !== 'ADMIN'" class="brand" :to="links[0].path"><img :src="icon" alt="" />日常教室</RouterLink>
           <span v-else class="top-location">管理後台 <ChevronRight :size="14" /> {{ active?.name }}</span>
-          <RouterLink class="role-pill" :to="role === 'ADMIN' ? '/admin/account' : links[4].path">{{ statusLabel(role) }}視角</RouterLink>
+          <div class="topbar-actions">
+            <ThemeCycle />
+            <RouterLink class="role-pill" :to="role === 'ADMIN' ? '/admin/account' : links[4].path">{{ statusLabel(role) }}視角</RouterLink>
+          </div>
         </div>
       </header>
       <main class="content">
@@ -77,7 +81,10 @@ onUnmounted(() => {
     </div>
   </div>
   <main v-else class="auth-shell">
-    <RouterLink class="brand" :to="defaultPath()"><img :src="icon" alt="" />日常教室</RouterLink>
+    <header class="auth-header">
+      <RouterLink class="brand" :to="defaultPath()"><img :src="icon" alt="" />日常教室</RouterLink>
+      <ThemeCycle />
+    </header>
     <p v-if="offline" class="message warning" role="status">目前離線，請恢復網路後再登入。</p>
     <p v-if="maintenance" class="message warning" role="alert">系統正在唯讀維護，請稍後再試。</p>
     <RouterView v-if="route.matched.length" :key="route.path" />
