@@ -52,20 +52,42 @@ export function segments<T extends { starts_at: string; ends_at: string }>(items
   }).sort((a, b) => a.start - b.start || b.end - a.end)
 }
 
-export function layoutDay<T extends { start: number; end: number }>(entries: T[], max: number) {
-  const positioned: (T & { shownEnd: number; lane: number; lanes: number })[] = []
+export interface PositionedEvent<T> {
+  item: T
+  start: number
+  end: number
+  shownEnd: number
+  lane: number
+  lanes: number
+  group: number
+}
+
+export interface OverflowSlot<T> {
+  key: string
+  start: number
+  shownEnd: number
+  lane: number
+  lanes: number
+  hiddenCount: number
+  items: { item: T; start: number; end: number }[]
+}
+
+export function layoutDay<T extends { start: number; end: number; item: unknown }>(entries: T[], max: number) {
+  const positioned: (T & { shownEnd: number; lane: number; lanes: number; group: number })[] = []
   let groupStart = 0
+  let groupId = 0
   let ends: number[] = []
   let groupEnd = -1
   function finishGroup() {
     for (let index = groupStart; index < positioned.length; index++) positioned[index].lanes = ends.length
   }
   for (const entry of entries) {
-    // Reserve enough height for the name and details even for short events.
-    const shownEnd = Math.min(max, Math.max(entry.end, entry.start + 50))
+    // Reserve enough height for time, title and room without crowding adjacent slots.
+    const shownEnd = Math.min(max, Math.max(entry.end, entry.start + 52))
     if (entry.start >= groupEnd) {
       finishGroup()
       groupStart = positioned.length
+      groupId++
       ends = []
       groupEnd = -1
     }
@@ -73,8 +95,49 @@ export function layoutDay<T extends { start: number; end: number }>(entries: T[]
     const lane = free < 0 ? ends.length : free
     ends[lane] = shownEnd
     groupEnd = Math.max(groupEnd, shownEnd)
-    positioned.push({ ...entry, shownEnd, lane, lanes: 1 })
+    positioned.push({ ...entry, shownEnd, lane, lanes: 1, group: groupId })
   }
   finishGroup()
   return positioned
+}
+
+export function compactDay<T>(
+  entries: ({ item: T; start: number; end: number })[],
+  max: number,
+  maxLanes = 2,
+): { visible: PositionedEvent<T>[]; overflows: OverflowSlot<T>[] } {
+  const all = layoutDay(entries, max) as PositionedEvent<T>[]
+  const groups = new Map<number, PositionedEvent<T>[]>()
+  for (const entry of all) {
+    const list = groups.get(entry.group) ?? []
+    list.push(entry)
+    groups.set(entry.group, list)
+  }
+  const visible: PositionedEvent<T>[] = []
+  const overflows: OverflowSlot<T>[] = []
+  for (const [group, list] of groups) {
+    const lanes = list[0]?.lanes ?? 1
+    if (lanes <= maxLanes) {
+      visible.push(...list)
+      continue
+    }
+    const keepLanes = Math.max(1, maxLanes - 1)
+    const kept = list.filter(entry => entry.lane < keepLanes)
+    const hidden = list.filter(entry => entry.lane >= keepLanes)
+    for (const entry of kept) visible.push({ ...entry, lanes: maxLanes })
+    if (hidden.length) {
+      const start = Math.min(...hidden.map(entry => entry.start))
+      const shownEnd = Math.max(...hidden.map(entry => entry.shownEnd))
+      overflows.push({
+        key: 'overflow-' + group,
+        start,
+        shownEnd,
+        lane: keepLanes,
+        lanes: maxLanes,
+        hiddenCount: hidden.length,
+        items: list.map(({ item, start: s, end: e }) => ({ item, start: s, end: e })),
+      })
+    }
+  }
+  return { visible, overflows }
 }
