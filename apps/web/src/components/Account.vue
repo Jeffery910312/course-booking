@@ -3,7 +3,8 @@ import { computed, onMounted, ref } from 'vue'
 import { useRoute, useRouter, RouterLink } from 'vue-router'
 import { LogOut } from 'lucide-vue-next'
 import { get, write } from '../api/client'
-import type { MyLineStatus } from '../api/types'
+import { inLine, liffToken } from '../lib/liff'
+import type { LineConfig, MyLineStatus } from '../api/types'
 import { logout, rolePaths, useAction, user } from '../lib/state'
 import { dateTime, statusLabel } from '../lib/format'
 import Badge from './Badge.vue'
@@ -46,6 +47,14 @@ function bindLine() {
   return lineAction.run(async () => {
     if (demoMode) {
       await write('/auth/line/liff', { id_token: 'demo-line-link', mode: 'link' })
+      lineStatus.value = await get<MyLineStatus>('/me/line')
+      lineAction.notice.value = '已完成 LINE 帳號綁定。'
+      return
+    }
+    const config = inLine() ? await get<LineConfig>('/auth/line/config').catch(() => undefined) : undefined
+    const token = await liffToken(config)
+    if (token) {
+      await write('/auth/line/liff', { id_token: token, mode: 'link' })
       lineStatus.value = await get<MyLineStatus>('/me/line')
       lineAction.notice.value = '已完成 LINE 帳號綁定。'
       return
@@ -144,7 +153,7 @@ onMounted(() => {
       </dl>
       <div class="actions">
         <button
-          v-if="!lineStatus.linked && (demoMode || lineStatus.login_enabled)"
+          v-if="!lineStatus.linked && (demoMode || lineStatus.login_enabled || (lineStatus.liff_enabled && inLine()))"
           type="button"
           class="line-btn"
           :disabled="lineAction.busy.value"

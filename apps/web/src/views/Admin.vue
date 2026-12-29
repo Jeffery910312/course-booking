@@ -1,9 +1,12 @@
 <script setup lang="ts">
-import { computed, defineAsyncComponent } from 'vue'
-import { useRoute } from 'vue-router'
+import { computed, defineAsyncComponent, watchEffect } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
 import Account from '../components/Account.vue'
+import { canOpenAdmin } from '../lib/permissions'
+import { defaultPath, user } from '../lib/state'
+const router = useRouter()
 const route = useRoute()
-const page = computed(() => String(route.params.page ?? 'overview'))
+const page = computed(() => String(route.params.page || 'overview'))
 const pages = {
   overview: { title: '營運總覽', view: defineAsyncComponent(() => import('./admin/Overview.vue')) },
   schedule: { title: '課程、排班與代課', view: defineAsyncComponent(() => import('./admin/Schedule.vue')) },
@@ -18,9 +21,11 @@ const pages = {
   migration: { title: 'Omcean CSV 轉移', view: defineAsyncComponent(() => import('./admin/Migration.vue')) },
   account: { title: '', view: Account },
 }
+const permitted = computed(() => canOpenAdmin(user.value?.roles ?? [], page.value))
 const current = computed(() => pages[page.value as keyof typeof pages] ?? pages.overview)
+watchEffect(() => { if (route.meta.role === 'ADMIN' && !permitted.value) void router.replace(defaultPath()) })
 </script>
 <template>
-  <header v-if="current.title" class="page-head"><h1>{{ current.title }}</h1></header>
-  <component :is="current.view" />
+  <header v-if="permitted && current.title" class="page-head"><h1>{{ current.title }}</h1></header>
+  <component v-if="permitted" :is="current.view" />
 </template>

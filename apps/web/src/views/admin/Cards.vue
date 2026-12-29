@@ -14,7 +14,7 @@ import { useCommand } from '../../lib/commands'
 import { downloadCsv } from '../../lib/export'
 import { dateTime, money, points, shortId, statusLabel, today } from '../../lib/format'
 import { dateTimeField, decimal, integer, option, reason, select, textField, type Field, type FormState } from '../../lib/forms'
-import { useAction } from '../../lib/state'
+import { allowed, useAction } from '../../lib/state'
 
 const tab = ref('plans')
 const cards = ref<Card[]>([])
@@ -65,7 +65,7 @@ const planFields: Field[] = [
 ]
 function refresh() {
   return run(async () => {
-    const [cardRows, studentRows] = await Promise.all([get<Card[]>('/admin/cards'), get<Row[]>('/admin/students')])
+    const [cardRows, studentRows] = await Promise.all([get<Card[]>('/admin/cards'), allowed('/admin/students') ? get<Row[]>('/admin/students') : Promise.resolve([] as Row[])])
     cards.value = cardRows
     students.value = studentRows
   })
@@ -75,7 +75,7 @@ function refreshTransfers() {
     const [transferList, cardRows, studentRows] = await Promise.all([
       get<CardTransfer[]>('/admin/cards/transfers'),
       get<Card[]>('/admin/cards'),
-      get<Row[]>('/admin/students'),
+      allowed('/admin/students') ? get<Row[]>('/admin/students') : Promise.resolve([] as Row[]),
     ])
     transfers.value = transferList
     cards.value = cardRows

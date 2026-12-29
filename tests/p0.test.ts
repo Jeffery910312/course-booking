@@ -229,7 +229,7 @@ it("transfer splits only available value, keeps the original refund path and fun
     b = await newStudent();
   const from = await buy(await plan(), a.headers);
   const reserved = await call(a.headers, "/bookings", {
-    session_id: (await slot(100)).id,
+    session_id: (await slot(200)).id,
   });
   const source = await cardById(from);
   const body = {
@@ -291,7 +291,7 @@ it("transfer splits only available value, keeps the original refund path and fun
     },
   ]);
   const booking = await call(b.headers, "/bookings", {
-    session_id: (await slot(105)).id,
+    session_id: (await slot(205)).id,
   });
   expect(booking.allocations).toMatchObject([
     { card_id: r.to_card_id, amount_minor: "3333" },
@@ -663,7 +663,7 @@ it("expiry at exact start allowed, +1 ms prohibited, first session activates, ex
 
 it("substitute attendance tier, settle once on completion, salary revision locked, teacher privacy", async () => {
   await buy(await plan());
-  const a = await slot(62);
+  const a = await slot(210);
   await call(admin, "/admin/sessions/" + a.id + "/substitute", {
     actual_teacher_id: sub,
     reason: "代班",
@@ -739,7 +739,7 @@ it("substitute attendance tier, settle once on completion, salary revision locke
   await health();
 }, 60000);
 it("Omcean dry run, remapped import, repeat batch, reserved opening, safe rollback", async () => {
-  const a = await slot(68, "200");
+  const a = await slot(220, "200");
   const base = "/admin/migrations";
   const dates = [iso(-50), iso(-49), iso(700)].join(",");
   async function stage() {

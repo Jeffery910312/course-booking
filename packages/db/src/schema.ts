@@ -1,5 +1,7 @@
 import { sql } from "drizzle-orm";
 import {
+  check,
+  type AnyPgColumn,
   unique,
   customType,
   pgTable,
@@ -337,18 +339,26 @@ export const bank_statement_entries = pgTable("bank_statement_entries", {
   last5: text("last5"),
   reference: text("reference").notNull(),
   status: text("status").notNull(),
-  matched_payment_id: uuid("matched_payment_id"),
-});
+  matched_payment_id: uuid("matched_payment_id").unique().references(() => payments.id),
+  unallocated_refund_request_id: uuid("unallocated_refund_request_id")
+    .unique().references((): AnyPgColumn => refund_requests.id),
+}, t => [
+  unique().on(t.id,t.unallocated_refund_request_id),
+  check("bank_state",sql`(${t.status}='UNMATCHED' and ${t.matched_payment_id} is null and ${t.unallocated_refund_request_id} is null)
+    or (${t.status}='MATCHED' and ${t.matched_payment_id} is not null and ${t.unallocated_refund_request_id} is null)
+    or (${t.status}='UNALLOCATED_REFUND' and ${t.matched_payment_id} is null and ${t.unallocated_refund_request_id} is not null)`),
+]);
 export const refunds = pgTable("refunds", {
   id: uuid("id").defaultRandom().primaryKey(),
   created_at: timestamp("created_at", { withTimezone: true })
     .notNull()
     .defaultNow(),
-  payment_id: uuid("payment_id").notNull(),
+  payment_id: uuid("payment_id").references(() => payments.id),
+  bank_entry_id: uuid("bank_entry_id").unique().references(() => bank_statement_entries.id),
   amount_minor: bigint("amount_minor", { mode: "bigint" }).notNull(),
   reference: text("reference").notNull(),
   reason: text("reason").notNull(),
-});
+}, t => [check("payout_source",sql`num_nonnulls(${t.payment_id},${t.bank_entry_id})=1`)]);
 export const migration_batches = pgTable("migration_batches", {
   rollback_at: timestamp("rollback_at", { withTimezone: true }),
   id: uuid("id").defaultRandom().primaryKey(),
@@ -551,6 +561,8 @@ export const journal_lines = pgTable("journal_lines", {
   credit_minor: bigint("credit_minor", { mode: "bigint" }).notNull(),
 });
 export const teacher_pay_rules = pgTable("teacher_pay_rules", {
+  effective_from: date("effective_from").notNull().default("2000-01-01"),
+  effective_until: date("effective_until"),
   id: uuid("id").defaultRandom().primaryKey(),
   created_at: timestamp("created_at", { withTimezone: true })
     .notNull()
@@ -572,7 +584,7 @@ export const teacher_pay_rules = pgTable("teacher_pay_rules", {
   guarantee_mode: text("guarantee_mode").notNull().default("IF_ATTENDED"),
   pay_no_show: boolean("pay_no_show").notNull(),
   active: boolean("active").notNull(),
-});
+}, t => [check("rule_dates",sql`${t.effective_until} is null or ${t.effective_until}>${t.effective_from}`)]);
 export const teacher_pay_tiers = pgTable("teacher_pay_tiers", {
   id: uuid("id").defaultRandom().primaryKey(),
   created_at: timestamp("created_at", { withTimezone: true })
@@ -584,6 +596,8 @@ export const teacher_pay_tiers = pgTable("teacher_pay_tiers", {
   amount_minor: bigint("amount_minor", { mode: "bigint" }).notNull(),
 });
 export const teacher_salary_contracts = pgTable("teacher_salary_contracts", {
+  effective_from: date("effective_from").notNull().default("2000-01-01"),
+  effective_until: date("effective_until"),
   id: uuid("id").defaultRandom().primaryKey(),
   created_at: timestamp("created_at", { withTimezone: true })
     .notNull()
@@ -591,7 +605,7 @@ export const teacher_salary_contracts = pgTable("teacher_salary_contracts", {
   rule_id: uuid("rule_id").notNull(),
   teacher_id: uuid("teacher_id").notNull(),
   base_minor: bigint("base_minor", { mode: "bigint" }).notNull(),
-});
+}, t => [check("contract_dates",sql`${t.effective_until} is null or ${t.effective_until}>${t.effective_from}`)]);
 export const session_pay_snapshots = pgTable("session_pay_snapshots", {
   id: uuid("id").defaultRandom().primaryKey(),
   created_at: timestamp("created_at", { withTimezone: true })
@@ -844,8 +858,10 @@ export const refund_requests=pgTable("refund_requests",{
  created_at: timestamp("created_at",{withTimezone:true,precision:3}).notNull().defaultNow(),
  student_id:uuid("student_id").notNull().references(()=>students.id),
  order_id:uuid("order_id").references(()=>orders.id),
- payment_id:uuid("payment_id").notNull().references(()=>payments.id),
- card_id:uuid("card_id").notNull().references(()=>student_cards.id),
+ kind:text("kind",{enum:["CARD_REFUND","UNALLOCATED_BANK"]}).notNull().default("CARD_REFUND"),
+ bank_entry_id:uuid("bank_entry_id").unique().references(()=>bank_statement_entries.id),
+ payment_id:uuid("payment_id").references(()=>payments.id),
+ card_id:uuid("card_id").references(()=>student_cards.id),
  points:bigint("points",{mode:"bigint"}).notNull(),
  amount_minor:bigint("amount_minor",{mode:"bigint"}).notNull(),
  status:text("status").notNull().default("APPROVED"),
@@ -854,7 +870,12 @@ export const refund_requests=pgTable("refund_requests",{
  paid_at:timestamp("paid_at",{withTimezone:true,precision:3}),
  payment_method:text("payment_method"),
  refund_id:uuid("refund_id").unique().references(()=>refunds.id)
-});
+}, t=>[
+ unique().on(t.bank_entry_id,t.refund_id),
+ check("refund_requests_points_check",sql`${t.points}>=0`),
+ check("refund_source",sql`(${t.kind}='CARD_REFUND' and ${t.payment_id} is not null and ${t.card_id} is not null and ${t.points}>0 and ${t.bank_entry_id} is null)
+    or (${t.kind}='UNALLOCATED_BANK' and ${t.bank_entry_id} is not null and ${t.payment_id} is null and ${t.card_id} is null and ${t.points}=0)`),
+]);
 export const coupon_releases=pgTable("coupon_releases",{
  id: uuid("id").defaultRandom().primaryKey(),
  created_at: timestamp("created_at",{withTimezone:true,precision:3}).notNull().defaultNow(),

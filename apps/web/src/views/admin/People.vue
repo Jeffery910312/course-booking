@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onMounted, ref } from 'vue'
+import { computed, ref } from 'vue'
 import { get, write } from '../../api/client'
 import type { Row } from '../../api/types'
 import Command from '../../components/Command.vue'
@@ -9,8 +9,18 @@ import Modal from '../../components/Modal.vue'
 import ResourceEditor from '../../components/ResourceEditor.vue'
 import { useCommand } from '../../lib/commands'
 import { reason, textField, type Field } from '../../lib/forms'
-import { useAction } from '../../lib/state'
-const tab = ref('students')
+import { allowed, defaultPath, refreshIdentity, useAction, user } from '../../lib/state'
+import { managementRoles, roleCodes } from '../../lib/permissions'
+import { statusLabel } from '../../lib/format'
+import { useRouter } from 'vue-router'
+const router = useRouter()
+const roster = computed(() => allowed('/admin/students'))
+const canAssign = computed(() => allowed('/admin/users/account/roles', 'POST'))
+const tab = ref(roster.value ? 'students' : 'roles')
+const tabs = computed(() => [
+  ...(roster.value ? [{ id: 'students', name: '學生' }, { id: 'teachers', name: '老師' }, { id: 'claims', name: '認領申請' }] : []),
+  ...(canAssign.value ? [{ id: 'roles', name: '調整角色' }] : []),
+])
 const claims = ref<{ user_id: string; email: string; created_at: string }[]>([])
 const code = ref<string>()
 const codeTitle = ref('一次性認領碼')
@@ -22,7 +32,30 @@ const { command, confirm, post } = useCommand()
 const editFields = [textField('name', '姓名'), textField('phone', '電話', true)]
 const fields: Field[] = [{ key: 'email', label: '電子郵件', type: 'email' }, ...editFields]
 function refresh() { return run(async () => { claims.value = await get<typeof claims.value>('/admin/claims') }) }
-onMounted(refresh)
+function assignRoles(row?: Row) {
+  const current = row?.user_id === user.value?.id ? user.value?.roles : Array.isArray(row?.roles) ? row.roles : undefined
+  const choices = roleCodes.filter(role => role !== 'ADMIN' || user.value?.roles.includes('ADMIN'))
+    .filter(role => role !== 'SYSTEM_ADMIN' || user.value?.roles.some(value => value === 'SYSTEM_ADMIN' || value === 'ADMIN'))
+  confirm({
+    title: '調整角色', button: '確認調整',
+    description: '請先核對帳號，再勾選應保留的全部管理角色。未勾選的管理角色會被移除，現有師生身分會保留。',
+    fields: [
+      ...(!row ? [textField('user_id', '帳號 UUID')] : []),
+      ...choices.map((role): Field => ({ key: role, label: statusLabel(role), type: 'check', initial: current?.includes(role) ?? false })),
+      reason,
+    ],
+  }, async body => {
+    const id = String(row?.user_id ?? body.user_id)
+    if (!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(id)) throw new Error('請輸入有效帳號 UUID。')
+    const roles = choices.filter(role => body[role] === true)
+    if (!roles.length) throw new Error('請至少勾選一個角色。')
+    if (id.toLowerCase() === user.value?.id && !managementRoles.some(role => roles.includes(role))) throw new Error('自身帳號須保留至少一個管理角色。')
+    const changed = await write<{ id: string; roles: string[] }>('/admin/users/' + id + '/roles', { roles, reason: body.reason })
+    if (row) row.roles = changed.roles
+    if (changed.id === user.value?.id) { await refreshIdentity(); await router.replace(defaultPath()) }
+    notice.value = '已更新帳號角色。'
+  })
+}
 function issue(id: string, email: string) {
   post<{ code: string | null }>('/admin/claims/' + id + '/issue', {
     title: '核發一次性認領碼', description: '請先核對 ' + email + ' 的身分。重新核發後，先前的認領碼會失效。', fields: [reason], button: '核發認領碼',
@@ -80,20 +113,21 @@ async function copyCode() {
 }
 </script>
 <template>
-  <div class="tabs"><button v-for="item in [{ id: 'students', name: '學生' }, { id: 'teachers', name: '老師' }, { id: 'claims', name: '認領申請' }]" :key="item.id" type="button" :class="{ active: tab === item.id }" @click="tab = item.id; if (tab === 'claims') refresh()">{{ item.name }}</button></div>
+  <div class="tabs"><button v-for="item in tabs" :key="item.id" type="button" :class="{ active: tab === item.id }" @click="tab = item.id; if (tab === 'claims') refresh()">{{ item.name }}</button></div>
   <Feedback v-if="notice" :busy="false" error="" :notice="notice" />
-  <ResourceEditor v-if="tab !== 'claims'" :key="tab" :title="tab === 'students' ? '學生名冊' : '老師名冊'" :path="'/admin/' + tab" :fields="fields" :edit-fields="editFields" :columns="{ name: '姓名', email: '電子郵件', phone: '電話', status: '狀態' }">
-    <template #actions="{ row, refresh: reloadRows }">
-      <button v-if="row.status === 'ACTIVE'" type="button" class="secondary small" @click="resetPassword(row)">重設密碼</button>
-      <button v-if="row.status === 'ACTIVE'" type="button" class="danger small" @click="setUserStatus(row, 'SUSPENDED', reloadRows)">停權</button>
-      <button v-if="row.status === 'SUSPENDED'" type="button" class="primary small" @click="setUserStatus(row, 'ACTIVE', reloadRows)">恢復啟用</button>
+  <ResourceEditor v-if="tab === 'students' || tab === 'teachers'" :key="tab" :title="tab === 'students' ? '學生名冊' : '老師名冊'" :path="'/admin/' + tab" :fields="fields" :edit-fields="editFields" :columns="{ name: '姓名', email: '電子郵件', phone: '電話', status: '狀態' }">
+    <template #actions="{ row, refresh: reloadRows }"><button v-if="canAssign && row.user_id" class="secondary small" @click="assignRoles(row)">調整角色</button>
+      <button v-if="canAssign && row.status === 'ACTIVE'" type="button" class="secondary small" @click="resetPassword(row)">重設密碼</button>
+      <button v-if="canAssign && row.status === 'ACTIVE'" type="button" class="danger small" @click="setUserStatus(row, 'SUSPENDED', reloadRows)">停權</button>
+      <button v-if="canAssign && row.status === 'SUSPENDED'" type="button" class="primary small" @click="setUserStatus(row, 'ACTIVE', reloadRows)">恢復啟用</button>
     </template>
   </ResourceEditor>
+  <section v-else-if="tab === 'roles'" class="panel stack"><h2>調整帳號角色</h2><div><button class="primary" @click="assignRoles()">調整角色</button></div></section>
   <section v-else class="panel stack">
     <div class="section-head"><h2>待認領申請</h2><button class="secondary small" :disabled="busy" @click="refresh">重新整理</button></div>
     <Feedback :busy="busy" :error="error" />
     <DataTable :rows="claims" :columns="{ email: '電子郵件', created_at: '申請時間' }">
-      <template #actions="{ row }"><button class="primary small" @click="issue(String((row as { user_id: string }).user_id), String((row as { email: string }).email))">核發認領碼</button></template>
+      <template #actions="{ row }"><button v-if="allowed('/admin/claims/account/issue', 'POST')" class="primary small" @click="issue(String((row as { user_id: string }).user_id), String((row as { email: string }).email))">核發認領碼</button></template>
     </DataTable>
   </section>
   <Command v-if="command" v-bind="command" @close="command = undefined" />

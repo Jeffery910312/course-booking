@@ -2,6 +2,7 @@ import {
   Activity, Bell, BookOpen, Calendar, CalendarCheck, CircleUserRound, ClipboardCheck,
   CreditCard, FileSpreadsheet, FileUp, LayoutDashboard, ListChecks, Search, Sparkles, Users, Wallet,
 } from 'lucide-vue-next'
+import { canManage, canOpenAdmin } from './permissions'
 
 export const navigation = {
   STUDENT: [
@@ -32,4 +33,10 @@ export const navigation = {
     { key: 'migration', path: '/admin/migration', name: 'Omcean 轉移', icon: FileUp },
     { key: 'account', path: '/admin/account', name: '我的帳戶', icon: CircleUserRound },
   ],
+}
+export function adminNavigation(roles: readonly string[]) {
+  return navigation.ADMIN.filter(item => canOpenAdmin(roles, item.key)).map(item => ({ ...item, name:
+    item.key === 'people' && !canManage(roles, '/admin/students') ? '帳號角色' :
+    item.key === 'accounting' && !canManage(roles, '/admin/accounting') ? '稽核日誌' : item.name,
+  }))
 }

@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { allocate } from "@booking/shared";
 import {
   z,
+  id,
   empty,
   str,
   pos,
@@ -11,14 +12,72 @@ import {
   type Route,
 } from "./core.ts";
 import { dedicated, validity } from "./cards.ts";
+import { lockBank } from "./sales.ts";
 
 export function refunds(route: Route) {
   route("GET", "/admin/refunds", "ADMIN", empty, ({ s }) =>
     s.rows(`
- select r.*,d.name student_name,u.email,p.amount_minor original_amount_minor,p.method original_payment_method,
+ select r.*,d.name student_name,u.email,coalesce(p.amount_minor,b.amount_minor) original_amount_minor,
+ coalesce(p.method,'BANK') original_payment_method,b.reference bank_reference,b.tx_date,
  o.total_minor,f.reference from refund_requests r join students d on d.id=r.student_id
- join users u on u.id=d.user_id join payments p on p.id=r.payment_id join orders o on o.id=p.order_id
+ join users u on u.id=d.user_id left join payments p on p.id=r.payment_id left join orders o on o.id=r.order_id
+ left join bank_statement_entries b on b.id=r.bank_entry_id
  left join refunds f on f.id=r.refund_id order by r.created_at desc`),
+  );
+
+  route(
+    "POST",
+    "/admin/bank/:id/unallocated-refund",
+    "FINANCE",
+    z.strictObject({ student_id: id, order_id: id.optional(), reason: str }),
+    async (c, b) => {
+      const { s, ref, u } = c;
+      await lockBank(s);
+      const entry = await s.one(
+        "select * from bank_statement_entries where id=$1 for update",
+        ref,
+      );
+      ensure(entry.status === "UNMATCHED", "BANK_ALREADY_ALLOCATED");
+      if (b.order_id) {
+        const order = await s.one(
+          "select student_id from orders where id=$1 for share",
+          b.order_id,
+        );
+        ensure(
+          order.student_id === b.student_id.toLowerCase(),
+          "ORDER_STUDENT_MISMATCH",
+        );
+      }
+      await s.one(
+        "select id from students where id=$1 for update",
+        b.student_id,
+      );
+      c.before = { id: entry.id, status: entry.status };
+      const request = await s.insert("refund_requests", {
+        ...b,
+        kind: "UNALLOCATED_BANK",
+        bank_entry_id: entry.id,
+        points: 0n,
+        amount_minor: entry.amount_minor,
+        status: "APPROVED",
+        requested_by: u.id,
+      });
+      await s.one(
+        `update bank_statement_entries set status='UNALLOCATED_REFUND',unallocated_refund_request_id=$2
+         where id=$1 and status='UNMATCHED' returning id`,
+        entry.id,
+        request.id,
+      );
+      await journal(
+        s,
+        "UNALLOCATED_BANK_IN",
+        request.id,
+        "BANK",
+        "REFUND_PAYABLE",
+        BigInt(entry.amount_minor),
+      );
+      return request;
+    },
   );
 
   route(
@@ -106,6 +165,7 @@ export function refunds(route: Route) {
       c.before = request;
       const paid = await s.insert("refunds", {
         payment_id: request.payment_id,
+        bank_entry_id: request.bank_entry_id,
         amount_minor: request.amount_minor,
         reference: b.reference,
         reason: b.reason,

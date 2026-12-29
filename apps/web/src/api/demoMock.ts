@@ -1,5 +1,6 @@
 import { allocate, calculateCouponDiscount, formatUnits, twqr, units, type OrderPreviewDTO, type Principal, type Role } from '@booking/shared'
 import Papa from 'papaparse'
+import { canManage, managementRoles, roleCodes } from '../lib/permissions.ts'
 import { needsReauth } from './financeRoutes.ts'
 import { monday, slotAt, taipeiDay } from '../lib/calendar.ts'
 
@@ -200,6 +201,11 @@ export function resetDemo() {
       direct_plan_id: cohortDirectPlan.id, early_bird_plan_id: cohortEbPlan.id,
     })
   }
+  const warning = insert('cohorts', { ...demoCohort, id: uuid(), name: '候補開班示範期班', enrollment_deadline: offset(-1), pricing_mode: 'POINTS_ONLY', direct_plan_id: null, early_bird_plan_id: null })
+  const warningSlot = slotAt(today + 4, 11 * 60)
+  insert('sessions', { course_id: coreCourse.id, scheduled_teacher_id: t.id, actual_teacher_id: t.id, room_id: room.id,
+    cohort_id: warning.id, starts_at: warningSlot.startsAt, ends_at: warningSlot.endsAt, capacity: warning.capacity,
+    cancel_hours: 24, status: 'PUBLISHED', session_kind: 'COHORT', pricing_mode: 'POINTS_ONLY', allow_drop_in: false })
   const sp1Start = slotAt(today + 5, 14 * 60).startsAt
   const sp1 = insert('sessions', {
     course_id: coreCourse.id, scheduled_teacher_id: t.id, actual_teacher_id: t.id, room_id: room.id,
@@ -890,7 +896,7 @@ function csvRows(body: Data) {
 }
 function bankMatches() {
   const orders = table('orders').filter(item => item.status === 'PENDING_REVIEW' && item.bank_account_id === 'demo-012')
-  const entries = table('bank').filter(item => !item.matched_order_id)
+  const entries = table('bank').filter(item => !item.matched_order_id && !item.unallocated_refund_request_id)
   const candidates = (entry: Row) => orders.filter(order => order.total_minor === entry.amount_minor)
   const exact = (entry: Row, order: Row) => !!entry.last5 && entry.last5 === order.last5 &&
     Math.abs(Date.parse(entry.tx_date) - Date.parse(day(order.transfer_at))) <= DAY
@@ -1000,13 +1006,23 @@ for (const entity of catalog) {
         if (checkAt && date(checkAt) > date(next.starts_at)) conflict('自動停課檢核時間須在開課時間或之前。')
       }
       if (entity === 'pay-rules') {
+        next.effective_from = body.effective_from ?? (body.rule_type === 'BASE_SALARY' ? day() : '2000-01-01')
+        next.effective_until = body.effective_until ?? null
+        if (next.effective_until && text(next.effective_until) <= text(next.effective_from)) conflict('生效迄日須晚於起日。')
         if (['BASE_PLUS_HEAD', 'BASE_PLUS_POINT', 'BASE_SALARY', 'PER_SESSION', 'HOURLY', 'PER_POINT'].includes(text(body.rule_type))) assert(minor(body.rate_minor ?? '0') >= 0n, '費率不可為負。')
         if (['ATTENDANCE_TIER', 'POINT_TIER'].includes(text(body.rule_type))) assert(Array.isArray(body.tiers) && body.tiers.length > 0, '至少需要一筆階梯。')
         next.tiers = body.tiers ?? []
         next.min_guarantee_minor = body.min_guarantee_minor ?? '0'
         next.guarantee_mode = body.guarantee_mode ?? 'IF_ATTENDED'
         next.threshold_points = body.threshold_points ?? '0'
-        if (current) current.active = false
+        if (body.rule_type === 'BASE_SALARY') {
+          for (const rule of only('pay-rules', 'teacher_id', body.teacher_id)) {
+            if (!rule.active || rule.rule_type !== 'BASE_SALARY') continue
+            const from = rule.effective_from ?? '2000-01-01'
+            if (from < text(next.effective_from) && (!rule.effective_until || rule.effective_until > next.effective_from!)) rule.effective_until = next.effective_from
+            else if (from >= text(next.effective_from) && (!next.effective_until || from < next.effective_until)) rule.active = false
+          }
+        } else if (current) current.active = false
         return insert(entity, next)
       }
       const saved = current
@@ -1201,6 +1217,34 @@ read('/admin/cards/:id/ledger', admin, ({ args }) => {
   row('cards', args[0])
   return only('ledger', 'card_id', args[0]).slice().sort((a, b) => Number(a.sequence_no) - Number(b.sequence_no))
 })
+post('/admin/users/:id/roles', admin, ({ args, body, actor }) => {
+  const target = row('accounts', args[0])
+  if (target.status === 'ARCHIVED') return missing()
+  const own: readonly string[] = actor!.roles
+  const requested = body.roles
+  assert(Array.isArray(requested) && requested.length && requested.every(role => roleCodes.includes(role)) && text(body.reason).trim(), '請填寫角色與原因。')
+  if (!own.includes('ADMIN') && (target.roles.includes('ADMIN') || requested.includes('ADMIN'))) return forbidden()
+  if (!own.includes('ADMIN') && !own.includes('SYSTEM_ADMIN') && (target.roles.includes('SYSTEM_ADMIN') || requested.includes('SYSTEM_ADMIN'))) return forbidden()
+  const roles = new Set<string>([...requested, ...target.roles.filter((role: string) => role === 'TEACHER' || role === 'STUDENT')])
+  if (target.id === actor!.id && !managementRoles.some(role => roles.has(role))) conflict('自身帳號須保留管理角色。')
+  if ((roles.has('TEACHER') && !target.teacher_id) || (roles.has('STUDENT') && !target.student_id)) conflict('帳號缺少對應的師生資料。')
+  target.roles = [...roles]
+  return { id: target.id, roles: target.roles }
+})
+post('/admin/bank/:id/unallocated-refund', admin, ({ args, body, actor }) => {
+  const entry = row('bank', args[0])
+  if (entry.matched_order_id || entry.unallocated_refund_request_id) conflict('此筆銀行入帳已處理。')
+  assert(text(body.reason).trim(), '請填寫原因。')
+  const pupil = row('students', body.student_id)
+  if (body.order_id && row('orders', body.order_id).student_id !== pupil.id) conflict('關聯訂單與學員不一致。')
+  const req = insert('refund-requests', { kind: 'UNALLOCATED_BANK', bank_entry_id: entry.id, bank_reference: entry.reference,
+    student_id: pupil.id, order_id: body.order_id ?? null, card_id: null, payment_id: null,
+    points: '0', amount_minor: entry.amount_minor, status: 'APPROVED', reason: body.reason, requested_by: actor!.id })
+  entry.status = 'UNALLOCATED_REFUND'
+  entry.unallocated_refund_request_id = req.id
+  journal('UNALLOCATED_BANK_IN', req.id, 'BANK', 'REFUND_PAYABLE', minor(req.amount_minor))
+  return req
+})
 read('/admin/refunds', admin, () => table('refund-requests').map(r => {
   const stu = table('students').find(s => s.id === r.student_id)
   return { ...r, student_name: text(stu?.name), email: text(stu?.email) }
@@ -1216,7 +1260,7 @@ post('/admin/cards/:id/refund', admin, ({ args, body, actor }) => {
   if (val <= 0n) conflict('可退金額須大於 0。')
   const entry = ledger(card, 'REFUND_DEBIT', -pts, 0n, -val, 0n, body.reason)
   const req = insert('refund-requests', {
-    id: entry.id, order_id: null, payment_id: null, card_id: card.id, student_id: card.student_id,
+    id: entry.id, kind: 'CARD_REFUND', order_id: null, payment_id: null, card_id: card.id, student_id: card.student_id,
     points: pts.toString(), amount_minor: val.toString(), status: 'APPROVED',
     reason: text(body.reason).trim(), requested_by: actor!.id, payment_method: null, reference: null, paid_at: null,
   })
@@ -1228,6 +1272,7 @@ post('/admin/refunds/:id/pay', admin, ({ args, body }) => {
   const method = text(body.method)
   assert(method === 'CASH' || method === 'BANK', '退款方式須為 CASH 或 BANK。')
   const req = row('refund-requests', args[0])
+  if (req.kind === 'UNALLOCATED_BANK' && method !== 'BANK') conflict('未歸屬入帳以銀行方式退款。')
   if (req.status !== 'APPROVED') conflict('此退款申請已結清。')
   req.status = 'PAID'
   req.payment_method = method
@@ -1532,7 +1577,7 @@ post('/admin/payroll-runs/:id/adjustments', admin, ({ args, body }) => {
 function payrollItems(run: Row, teacherId: string) {
   return [
     ...only('estimates', 'teacher_id', teacherId).filter(item => insideRun(item.starts_at, run)).map(item => ({ item_type: 'SESSION', source_id: item.session_id, amount_minor: item.amount_minor })),
-    ...only('pay-rules', 'teacher_id', teacherId).filter(item => item.active && item.rule_type === 'BASE_SALARY').map(item => ({ item_type: 'BASE_SALARY', source_id: item.id, amount_minor: item.rate_minor })),
+    ...only('pay-rules', 'teacher_id', teacherId).filter(item => item.active && item.rule_type === 'BASE_SALARY' && (item.effective_from ?? '2000-01-01') <= run.period_start && (!item.effective_until || item.effective_until > run.period_start)).map(item => ({ item_type: 'BASE_SALARY', source_id: item.id, amount_minor: item.rate_minor })),
     ...only('payroll-adjustments', 'run_id', run.id).filter(item => item.teacher_id === teacherId).map(item => ({ item_type: 'ADJUSTMENT', source_id: item.id, amount_minor: item.amount_minor })),
   ]
 }
@@ -1704,7 +1749,9 @@ read('/admin/erp/income-statement', admin, ({ query }) => {
   const { from, to } = erpRange(query)
   const inRange = (d: string) => d >= from && d <= to
   let attended = 0n, noShow = 0n, lateCancel = 0n, otherRev = 0n
-  for (const line of table('journals')) {
+  const basis = query.get('basis') ?? 'POSTING'
+  assert(basis === 'POSTING' || basis === 'SERVICE', '未知損益口徑。')
+  for (const line of basis === 'POSTING' ? table('journals') : []) {
     if (line.account !== 'REVENUE' || !inRange(text(line.posting_date))) continue
     const net = minor(line.credit_minor) - minor(line.debit_minor)
     if (line.kind === 'ATTENDED') attended += net
@@ -1712,20 +1759,34 @@ read('/admin/erp/income-statement', admin, ({ query }) => {
     else if (line.kind === 'LATE_CANCEL') lateCancel += net
     else otherRev += net
   }
+  if (basis === 'SERVICE') for (const booking of table('bookings')) {
+    if (!inRange(day(row('sessions', booking.session_id).starts_at))) continue
+    if (booking.status === 'ATTENDED') attended += minor(booking.value_charged_minor)
+    if (booking.status === 'NO_SHOW') noShow += minor(booking.value_charged_minor)
+    if (booking.status === 'LATE_CANCEL') lateCancel += minor(booking.value_charged_minor)
+  }
   const recognized = attended + noShow + lateCancel + otherRev
   let sessionCost = 0n
   for (const est of table('estimates')) {
     const sess = table('sessions').find(s => s.id === est.session_id)
     if (sess?.status === 'COMPLETED' && inRange(day(est.starts_at))) sessionCost += minor(est.amount_minor)
   }
-  let baseAndAdj = 0n
+  let baseAndAdj = 0n, baseSalaryProrated = false
   for (const run of table('payroll-runs')) {
     if (!['CONFIRMED', 'PAID'].includes(run.status)) continue
     if (!(text(run.period_start) <= to && text(run.period_end) > from)) continue
     for (const st of only('payroll-statements', 'run_id', run.id)) {
       if (st.revision !== run.revision) continue
       for (const item of (st.items ?? []) as { item_type: string; amount_minor: string }[]) {
-        if (['BASE', 'BASE_SALARY', 'ADJUSTMENT'].includes(item.item_type)) baseAndAdj += minor(item.amount_minor)
+        const origin = date(run.period_start), end = date(run.period_end)
+        if (item.item_type === 'ADJUSTMENT' && date(from) <= end - DAY && date(to) >= end - DAY) baseAndAdj += minor(item.amount_minor)
+        if (item.item_type === 'BASE' || item.item_type === 'BASE_SALARY') {
+          const days = BigInt((end - origin) / DAY)
+          const start = BigInt((Math.max(origin, date(from)) - origin) / DAY)
+          const stop = BigInt((Math.min(end, date(to) + DAY) - origin) / DAY)
+          baseAndAdj += minor(item.amount_minor) * stop / days - minor(item.amount_minor) * start / days
+          baseSalaryProrated ||= start > 0n || stop < days
+        }
       }
     }
   }
@@ -1755,6 +1816,7 @@ read('/admin/erp/income-statement', admin, ({ query }) => {
     .reduce((acc, j) => acc + minor(j.debit_minor), 0n)
   return {
     from, to,
+    basis, base_salary_prorated: baseSalaryProrated,
     recognized_revenue_minor: recognized.toString(),
     attended_revenue_minor: attended.toString(),
     no_show_revenue_minor: noShow.toString(),
@@ -2175,111 +2237,110 @@ read('/admin/parallel/checks', admin, () =>
 read('/admin/parallel/checks/:id', admin, ({ args }) => row('parallel-checks', args[0]))
 post('/admin/parallel/compare', admin, ({ actor, body }) => {
   const scale = body.points_scale === 'UNITS' ? 'UNITS' : 'DECIMAL'
-  const includeRes = body.include_reserved === true
+  const valueScale = body.value_scale === 'MINOR' ? 'MINOR' : 'TWD'
+  const includeReserved = body.include_reserved === true
   const source = text(body.source).trim() || 'OMCEAN'
-  const note = text(body.note).trim().slice(0, 500)
-  const rawCsv = text(body.csv).replace(/^\uFEFF/, '')
-  assert(rawCsv.trim().length > 0, '請提供舊系統 CSV 內容。')
-  const rows = csvRows({ csv: rawCsv, mapping: body.mapping && Object.keys(body.mapping as Data).length ? body.mapping : undefined })
-  const parsePts = (val: unknown) => {
-    const s = text(val).trim()
-    if (!s) return 0n
-    const n = scale === 'UNITS' ? minor(s) : units(s)
-    assert(n >= 0n, '點數不可為負數。')
-    return n
+  const rows = csvRows(body)
+  assert(rows.length, '請提供舊系統 CSV 內容。')
+  const valueChecked = ['remaining_value','remaining_value_minor'].some(key => Object.hasOwn(rows[0], key))
+  function parse(raw: unknown, rawUnits: boolean) {
+    const value = rawUnits ? minor(text(raw).trim()) : units(text(raw).trim())
+    assert(value >= 0n, '點數與價值須為非負數。')
+    return value
   }
-  const newMap = new Map<string, { student: Row; avail: bigint; res: bigint; total: bigint; legacyId: string | null }>()
-  for (const stu of table('students')) {
-    if (stu.status === 'ARCHIVED') continue
-    let avail = 0n, res = 0n
-    for (const c of only('cards', 'student_id', stu.id)) {
-      if (c.status === 'VOIDED' || c.status === 'VOID') continue
-      avail += minor(c.balance_points); res += minor(c.reserved_points)
-    }
-    const keyRow = table('migration-keys').find(k => k.source === source && k.kind === 'students' && k.target_id === stu.id)
-    newMap.set(stu.id, { student: stu, avail, res, total: includeRes ? avail + res : avail, legacyId: keyRow ? text(keyRow.legacy_id) : null })
+  function parseValue(record: Data, key: string, required: boolean) {
+    const direct = text(record[key + '_value_minor']).trim()
+    const decimal = text(record[key + '_value']).trim()
+    assert(!(direct && decimal) && (!required || direct || decimal), '請為每列填寫剩餘價值，並選擇一種單位。')
+    return direct ? parse(direct, true) : decimal ? parse(decimal, valueScale === 'MINOR') : 0n
   }
-  const byEmail = new Map([...newMap.values()].map(v => [text(v.student.email).toLowerCase(), v.student.id]))
-  const byLegacy = new Map([...newMap.values()].filter(v => v.legacyId).map(v => [v.legacyId!, v.student.id]))
-  const legacyGroups = new Map<string, { studentId: string | null; legacyId: string | null; email: string | null; name: string | null; pts: bigint; count: number }>()
-  for (const r of rows) {
-    const email = text(r.email).trim().toLowerCase() || null
-    const legacyId = text(r.legacy_id).trim() || null
-    assert(email || legacyId, '每列 CSV 須至少提供 email 或 legacy_id。')
-    assert(text(r.remaining_points).trim() !== '', '每列 CSV 須提供 remaining_points。')
-    let pts = parsePts(r.remaining_points)
-    if (includeRes && r.reserved_points) pts += parsePts(r.reserved_points)
-    const matchedSid = (legacyId ? byLegacy.get(legacyId) : undefined) ?? (email ? byEmail.get(email) : undefined) ?? null
-    const groupKey = matchedSid ? 'S:' + matchedSid : (legacyId ? 'L:' + legacyId : 'E:' + email)
-    const cur = legacyGroups.get(groupKey)
-    if (cur) {
-      cur.pts += pts; cur.count++
-      cur.legacyId ??= legacyId; cur.email ??= email; cur.name ??= (text(r.name).trim() || null)
-    } else {
-      legacyGroups.set(groupKey, { studentId: matchedSid, legacyId, email, name: text(r.name).trim() || null, pts, count: 1 })
-    }
+  const profiles = table('students').filter(item => item.status !== 'ARCHIVED')
+  const newData = new Map(profiles.map(student => {
+    const cards = only('cards','student_id',student.id).filter(card => ['ACTIVE','PENDING_ACTIVATION','UNACTIVATED'].includes(card.status))
+    const sum = (key: string) => cards.reduce((n, card) => n + minor(card[key]), 0n)
+    const available = sum('balance_points'), reserved = sum('reserved_points')
+    const keys = only('migration-keys','target_id',student.id).filter(row => row.source === source && row.kind === 'students')
+    return [student.id, { student, keys, available, reserved, points: available + (includeReserved ? reserved : 0n),
+      value: valueChecked ? sum('available_value_minor') + (includeReserved ? sum('reserved_value_minor') : 0n) : 0n }]
+  }))
+  const byEmail = new Map(profiles.map(student => [text(student.email).toLowerCase(), student.id]))
+  const byLegacy = new Map([...newData.values()].flatMap(item => item.keys.map(key => [text(key.legacy_id), item.student.id] as const)))
+  type Group = { id?: string; email: string; legacy: string; name: string; points: bigint; value: bigint; count: number; conflict?: Data }
+  const groups = new Map<string, Group>()
+  for (const [index, row] of rows.entries()) {
+    const email = text(row.email).trim().toLowerCase(), legacy = text(row.legacy_id).trim()
+    assert(email || legacy, '每列 CSV 須至少提供 email 或 legacy_id。')
+    const points = parse(row.remaining_points, scale === 'UNITS') + (includeReserved && row.reserved_points ? parse(row.reserved_points, scale === 'UNITS') : 0n)
+    const value = valueChecked ? parseValue(row, 'remaining', true) + (includeReserved ? parseValue(row, 'reserved', false) : 0n) : 0n
+    const legacyId = byLegacy.get(legacy), emailId = byEmail.get(email)
+    const collision = legacyId && emailId && legacyId !== emailId
+    const id = collision ? undefined : legacyId ?? emailId
+    const key = collision ? 'conflict:' + index : id ? 'student:' + id : legacy ? 'legacy:' + legacy : 'email:' + email
+    const item = groups.get(key)
+    if (item) { item.points += points; item.value += value; item.count++ }
+    else groups.set(key, { id, email, legacy, name: text(row.name), points, value, count: 1,
+      ...(collision ? { conflict: { csv_line: index + 2, legacy_id_student_id: legacyId, email_student_id: emailId } } : {}) })
   }
+  const seen = new Set<string>()
+  let legacyPoints = 0n, newPoints = 0n, legacyValue = 0n, newValue = 0n
   const items: Data[] = []
-  const seenSids = new Set<string>()
-  let legacyTotal = 0n, newTotal = 0n, matched = 0, drift = 0, onlyLegacy = 0, onlyNew = 0
-  for (const g of legacyGroups.values()) {
-    legacyTotal += g.pts
-    if (g.studentId) {
-      seenSids.add(g.studentId)
-      const nv = newMap.get(g.studentId)!
-      newTotal += nv.total
-      const diff = nv.total - g.pts
-      const cls = diff === 0n ? 'MATCHED' : 'POINT_DRIFT'
-      if (cls === 'MATCHED') matched++; else drift++
-      items.push({
-        classification: cls, student_id: g.studentId, legacy_id: g.legacyId ?? nv.legacyId,
-        email: text(nv.student.email), name: text(nv.student.name),
-        legacy_points: g.pts.toString(), new_points: nv.total.toString(),
-        new_available_points: nv.avail.toString(), new_reserved_points: nv.res.toString(),
-        diff_points: diff.toString(), legacy_rows_merged: g.count,
-      })
-    } else {
-      onlyLegacy++
-      items.push({
-        classification: 'ONLY_IN_LEGACY', student_id: null, legacy_id: g.legacyId, email: g.email, name: g.name,
-        legacy_points: g.pts.toString(), new_points: '0', new_available_points: '0', new_reserved_points: '0',
-        diff_points: (-g.pts).toString(), legacy_rows_merged: g.count,
-      })
-    }
-  }
-  for (const [sid, nv] of newMap.entries()) {
-    if (seenSids.has(sid) || nv.total <= 0n) continue
-    onlyNew++
-    newTotal += nv.total
+  function output(group?: Group, id?: string) {
+    const next = id ? newData.get(id) : undefined
+    const oldPts = group?.points ?? 0n, oldVal = group?.value ?? 0n
+    const newPts = next?.points ?? 0n, newVal = next?.value ?? 0n
+    const pts = newPts - oldPts, val = newVal - oldVal
+    const classification = group?.conflict ? 'IDENTITY_CONFLICT' : !group ? 'ONLY_IN_NEW' : !next ? 'ONLY_IN_LEGACY'
+      : pts !== 0n ? 'POINT_DRIFT' : val !== 0n ? 'VALUE_DRIFT' : 'MATCHED'
+    legacyPoints += oldPts; newPoints += newPts; legacyValue += oldVal; newValue += newVal
     items.push({
-      classification: 'ONLY_IN_NEW', student_id: sid, legacy_id: nv.legacyId,
-      email: text(nv.student.email), name: text(nv.student.name),
-      legacy_points: '0', new_points: nv.total.toString(),
-      new_available_points: nv.avail.toString(), new_reserved_points: nv.res.toString(),
-      diff_points: nv.total.toString(), legacy_rows_merged: 0,
+      classification, student_id: id ?? null, legacy_id: group?.legacy || next?.keys[0]?.legacy_id || null,
+      email: next?.student.email ?? group?.email ?? null, name: next?.student.name ?? group?.name ?? null,
+      legacy_points: oldPts.toString(), new_points: newPts.toString(), new_available_points: next?.available.toString() ?? '0',
+      new_reserved_points: next?.reserved.toString() ?? '0', diff_points: pts.toString(), legacy_rows_merged: group?.count ?? 0,
+      ...group?.conflict,
+      ...(valueChecked ? { legacy_value_minor: oldVal.toString(), ...(!group?.conflict ? { new_value_minor: newVal.toString(), value_diff_minor: val.toString() } : {}) } : {}),
     })
   }
-  const rank: Record<string, number> = { POINT_DRIFT: 0, ONLY_IN_LEGACY: 1, ONLY_IN_NEW: 2, MATCHED: 3 }
-  const absBig = (v: bigint) => (v < 0n ? -v : v)
-  items.sort((a, b) => rank[text(a.classification)] - rank[text(b.classification)] ||
-    (absBig(minor(b.diff_points)) > absBig(minor(a.diff_points)) ? 1 : absBig(minor(b.diff_points)) < absBig(minor(a.diff_points)) ? -1 : 0))
-  const pointsDiff = newTotal - legacyTotal
-  const status = drift === 0 && onlyLegacy === 0 && onlyNew === 0 && pointsDiff === 0n ? 'CLEAN' : 'DRIFT_DETECTED'
+  for (const group of groups.values()) { if (group.id) seen.add(group.id); output(group, group.id) }
+  for (const [id, item] of newData) if (!seen.has(id) && (item.points || item.value)) output(undefined, id)
+  const priority = ['IDENTITY_CONFLICT','POINT_DRIFT','VALUE_DRIFT','ONLY_IN_LEGACY','ONLY_IN_NEW','MATCHED']
+  const abs = (value: bigint) => value < 0n ? -value : value
+  const diff = (item: Data) => abs(minor(item.classification === 'VALUE_DRIFT' ? item.value_diff_minor : item.diff_points))
+  items.sort((a,b) => priority.indexOf(text(a.classification)) - priority.indexOf(text(b.classification)) || (diff(a) > diff(b) ? -1 : diff(a) < diff(b) ? 1 : 0))
+  const count = (kind: string) => items.filter(item => item.classification === kind).length
+  const matched = count('MATCHED'), onlyNew = count('ONLY_IN_NEW'), valueDrift = count('VALUE_DRIFT')
   return insert('parallel-checks', {
-    check_date: day(), source, actor_id: actor!.id,
-    total_legacy_students: legacyGroups.size, total_new_students: seenSids.size + onlyNew,
-    matched_count: matched, drift_count: drift, only_legacy_count: onlyLegacy, only_new_count: onlyNew,
-    legacy_total_points: legacyTotal.toString(), new_total_points: newTotal.toString(), points_diff: pointsDiff.toString(),
-    status, note,
-    report: { options: { points_scale: scale, include_reserved: includeRes, source, csv_row_count: rows.length }, items },
+    check_date: day(), source, actor_id: actor!.id, note: text(body.note),
+    total_legacy_students: groups.size, total_new_students: seen.size + onlyNew,
+    matched_count: matched, drift_count: count('POINT_DRIFT') + valueDrift, only_legacy_count: count('ONLY_IN_LEGACY'), only_new_count: onlyNew,
+    legacy_total_points: legacyPoints.toString(), new_total_points: newPoints.toString(), points_diff: (newPoints - legacyPoints).toString(),
+    status: items.length === matched ? 'CLEAN' : 'DRIFT_DETECTED',
+    report: { options: { points_scale: scale, value_scale: valueScale, include_reserved: includeReserved, source, csv_row_count: rows.length },
+      value_checked: valueChecked, value_drift_count: valueDrift, identity_conflict_count: count('IDENTITY_CONFLICT'),
+      legacy_total_value_minor: legacyValue.toString(), new_total_value_minor: newValue.toString(), value_diff_minor: (newValue - legacyValue).toString(), items },
   })
 })
 read('/admin/parallel/export', admin, ({ query }) => {
   const kind = query.get('kind')
-  assert(kind === 'students_balances' || kind === 'upcoming_bookings' || kind === 'recent_orders', '不支援的匯出類型。')
+  assert(kind === 'students_balances' || kind === 'students_cards_detail' || kind === 'upcoming_bookings' || kind === 'recent_orders', '不支援的匯出類型。')
   const taipeiToday = day()
   const exported_at = clock()
   const filename = `parallel-${kind}-${taipeiToday}.csv`
+  if (kind === 'students_cards_detail') {
+    const limit = Number(query.get('limit') ?? 5000)
+    assert(Number.isInteger(limit) && limit >= 1 && limit <= 10000, '逐卡匯出上限須介於 1 至 10000。')
+    const headers = ['課卡編號','學員姓名','Email','舊系統編號','方案名稱','課卡分類','課卡狀態','原始點數','可用點數','預約保留點數','實付金額（元）','剩餘可用價值（元）','預約保留價值（元）','購買日（台北）','生效日（台北）','到期日（台北）']
+    const records = table('cards').filter(card => !['VOID','VOIDED'].includes(card.status)).map(card => ({ card, pupil: row('students',card.student_id) }))
+    records.sort((a,b) => text(a.pupil.email).toLowerCase().localeCompare(text(b.pupil.email).toLowerCase()) ||
+      ((a.card.expires_at ? date(a.card.expires_at) : Infinity) - (b.card.expires_at ? date(b.card.expires_at) : Infinity)) || a.card.id.localeCompare(b.card.id))
+    const rows = records.slice(0,limit).map(({card,pupil}) => [
+      card.id,text(pupil.name),text(pupil.email),only('migration-keys','target_id',pupil.id).filter(key => key.kind === 'students').map(key => text(key.legacy_id)).join(';'),
+      text(card.plan_snapshot?.name),text(card.plan_snapshot?.category),text(card.status),
+      ...['original_points','balance_points','reserved_points','paid_amount_minor','available_value_minor','reserved_value_minor'].map(key => formatUnits(minor(card[key]))),
+      ...[card.purchased_at ?? card.created_at,card.valid_from,card.expires_at].map(value => value ? day(value) : ''),
+    ])
+    return { kind, exported_at, taipei_today: taipeiToday, filename, headers, rows, truncated: records.length > limit }
+  }
   if (kind === 'students_balances') {
     const headers = ['學員姓名', 'Email', '電話', '狀態', '舊系統編號', '可用點數', '預約保留點數', '預收剩餘價值（元）', '最早到期日']
     const rows = table('students').map(stu => {
@@ -2441,6 +2502,13 @@ on('PATCH', '/admin/special-classes/:id', admin, ({ args, body }) => {
   }
   return sp
 })
+read('/admin/cohorts/under-minimum', admin, () => demoListCohorts(false).flatMap(cohort => {
+  const stored = row('cohorts', cohort.id)
+  const first = only('sessions','cohort_id',cohort.id).filter(item => item.status !== 'CANCELLED').sort((a,b) => date(a.starts_at) - date(b.starts_at))[0]
+  const deadline = stored.enrollment_deadline ? date(stored.enrollment_deadline) : date(first?.starts_at) - DAY
+  return stored.status === 'OPEN' && cohort.enrolled_count < stored.min_students && deadline <= Date.now()
+    ? [{ ...cohort, first_starts_at: first?.starts_at ?? null }] : []
+}))
 read('/admin/cohorts/:id/enrollments', admin, ({ args }) => {
   row('cohorts', args[0])
   return only('cohort-enrollments', 'cohort_id', args[0]).map(e => {
@@ -2573,7 +2641,7 @@ export function demoRequest(path: string, method: string, headers: Headers, payl
     const account = table('accounts').find(item => item.id === loginId && item.status === 'ACTIVE')
     if (route.role !== 'PUBLIC') {
       if (!account) throw new DemoError(401, 'UNAUTHORIZED')
-      if (route.role !== 'USER' && !account.roles.includes(route.role)) return forbidden()
+      if (route.role !== 'USER' && !(route.role === 'ADMIN' ? canManage(account.roles, pathname, writing, needsReauth(method, pathname)) : account.roles.includes(route.role))) return forbidden()
       if (writing && headers.get('X-CSRF-Token') !== csrf) throw new DemoError(403, 'CSRF')
       if (needsReauth(method, pathname) && headers.get('X-Reauth-Password') !== account.password) throw new DemoError(403, 'REAUTH')
     }

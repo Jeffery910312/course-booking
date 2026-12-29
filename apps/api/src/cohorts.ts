@@ -19,6 +19,7 @@ import { validity } from "./cards.ts";
 import { quote as baseQuote, orderInput } from "./coupons.ts";
 import {
   loadSessionForBooking,
+  promoteWaitlist,
   checkCapacity,
   reserveSession,
   settleBooking,
@@ -707,6 +708,17 @@ export function cohorts(route: Route) {
   route("GET", "/admin/cohorts", "ADMIN", empty, ({ s }) =>
     listCohorts(s, false),
   );
+  route("GET", "/admin/cohorts/under-minimum", "ADMIN", empty, ({ s }) =>
+    s.rows(`select co.*, roster.enrolled_count, first_session.starts_at first_starts_at
+      from cohorts co
+      cross join lateral (select count(*)::int enrolled_count from cohort_enrollments
+        where cohort_id=co.id and status='ENROLLED') roster
+      cross join lateral (select min(starts_at) starts_at from class_sessions
+        where cohort_id=co.id and status<>'CANCELLED') first_session
+      where co.status='OPEN' and roster.enrolled_count<co.min_students
+        and coalesce(co.enrollment_deadline,first_session.starts_at-interval '24 hours')<=now()
+      order by first_session.starts_at,co.id`),
+  );
   route(
     "GET",
     "/admin/cohorts/:id/enrollments",
@@ -1020,14 +1032,15 @@ export function cohorts(route: Route) {
          join class_sessions cs on cs.id = bk.session_id
          where cs.cohort_id = $1
            and bk.student_id = $2
- and (bk.cohort_enrollment_id=$3 or bk.cohort_enrollment_id is null)
+           and (bk.cohort_enrollment_id=$3 or (bk.cohort_enrollment_id is null
+             and not exists(select from bookings where cohort_enrollment_id=$3)))
            and bk.status = 'CONFIRMED'
            and cs.status = 'PUBLISHED'
            and cs.starts_at > now()
            and not exists (
              select 1 from attendance_records r where r.booking_id = bk.id
            )
-         order by cs.starts_at, bk.id`,
+         order by cs.starts_at, cs.id for update of cs`,
         ref,
         b.student_id,
         enrollment.id,
@@ -1038,13 +1051,6 @@ export function cohorts(route: Route) {
       let refunded_value_minor = 0n;
 
       for (const item of candidateBookings) {
-        const sessRow = await s.maybe(
-          `select * from class_sessions
-           where id=$1 and status='PUBLISHED' and starts_at > now()
-           for update`,
-          item.session_id,
-        );
-        if (!sessRow) continue;
         const bkRow = await s.maybe(
           `select * from bookings
            where id=$1 and status='CONFIRMED'
@@ -1057,8 +1063,10 @@ export function cohorts(route: Route) {
         await settleBooking(c, bkRow, "CANCELLED");
         await s.rows(
           "update class_sessions set booked_count = booked_count - 1 where id=$1",
-          sessRow.id,
+          item.session_id,
         );
+        const session = await loadSessionForBooking(c, item.session_id);
+        if (session.allow_drop_in) await promoteWaitlist(c, session);
         cancelled_sessions++;
         refunded_points += BigInt(bkRow.points_charged);
         refunded_value_minor += BigInt(bkRow.value_charged_minor);

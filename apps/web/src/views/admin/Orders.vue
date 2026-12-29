@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
 import { get, previewCsv, write } from '../../api/client'
-import type { Match, Order, RefundRequest } from '../../api/types'
+import type { Row, Match, Order, RefundRequest } from '../../api/types'
 import Badge from '../../components/Badge.vue'
 import Command from '../../components/Command.vue'
 import CsvInput from '../../components/CsvInput.vue'
@@ -12,11 +12,12 @@ import { useCommand } from '../../lib/commands'
 import { bankPresets, blankCsv, prepareCsv } from '../../lib/csv'
 import { dateTime, money, points, shortId, statusLabel } from '../../lib/format'
 import { option, reason, select, textField } from '../../lib/forms'
-import { useAction } from '../../lib/state'
+import { allowed, useAction } from '../../lib/state'
 
 const tab = ref('orders')
 const orders = ref<Order[]>([])
 const matches = ref<Match[]>([])
+const students = ref<Row[]>([])
 const refunds = ref<RefundRequest[]>([])
 const selection = ref<string[]>([])
 const draft = ref(blankCsv())
@@ -49,6 +50,7 @@ const rowsByClass = computed(() => Object.fromEntries(columns.map(column => [col
 async function refresh() {
   await load.run(async () => {
     const jobs = [
+      ...(allowed('/admin/students') ? [get<Row[]>('/admin/students').then(value => { students.value = value })] : []),
       get<Order[]>('/admin/orders').then(value => { orders.value = value }),
       get<Match[]>('/admin/bank/matches').then(value => {
         matches.value = value
@@ -84,12 +86,35 @@ function cancelOrder(order: Order) {
     button: '確認取消訂單',
   }, async () => { await refresh(); notice.value = '已取消訂單並釋放相關資源。' })
 }
+function unallocated(match: Match) {
+  const directory = new Map(orders.value.map(item => [item.student_id, item.student_name ?? item.student_id]))
+  for (const student of students.value) directory.set(student.id, String(student.name ?? student.id))
+  confirm({
+    title: '改列待退款', button: '確認改列',
+    description: match.reference + ' · ' + money(match.amount_minor) + '。請先核對實際匯款人與應退學員。',
+    fields: [
+      select('student_id', '對應學員', [...directory].map(([id, name]) => option(id, name)), true),
+      { ...textField('student_uuid', '學員 UUID', true), visible: values => !values.student_id },
+      select('order_id', '關聯訂單', orders.value.map(item => option(item.id, '#' + shortId(item.id) + ' · ' + (directory.get(item.student_id) ?? item.student_id) + ' · ' + money(item.total_minor))), true),
+      reason,
+    ],
+  }, async body => {
+    const student_id = String(body.student_id ?? body.student_uuid ?? '')
+    if (!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(student_id)) throw new Error('請選擇學員或填寫有效學員 UUID。')
+    const order = orders.value.find(item => item.id === body.order_id)
+    if (order && order.student_id !== student_id.toLowerCase()) throw new Error('關聯訂單與對應學員不一致。')
+    await write('/admin/bank/' + match.id + '/unallocated-refund', { student_id, ...(order ? { order_id: order.id } : {}), reason: body.reason })
+    await refresh()
+    tab.value = 'refunds'
+    notice.value = '已將銀行入帳改列待退款。'
+  })
+}
 function payRefund(req: RefundRequest) {
   post('/admin/refunds/' + req.id + '/pay', {
     title: '登記實體退款已完成',
     description: '退款對象：' + (req.student_name ?? req.student_id) + ' · 退款金額 ' + money(req.amount_minor) + '（' + points(req.points) + '）。',
     fields: [
-      select('method', '退款方式', [option('BANK', '銀行轉帳（BANK）'), option('CASH', '現金（CASH）')]),
+      select('method', '退款方式', [option('BANK', '銀行轉帳（BANK）'), ...(req.kind === 'UNALLOCATED_BANK' ? [] : [option('CASH', '現金（CASH）')])]),
       textField('reference', '匯款流水號／現金收據號'),
       reason,
     ],
@@ -138,10 +163,10 @@ function manual(match: Match) {
     <Empty v-if="!refunds.length && !load.busy.value" text="目前沒有退款申請紀錄" />
     <div v-else class="table-scroll">
       <table>
-        <thead><tr><th>申請時間</th><th>學員</th><th class="num">退還點數</th><th class="num">退款金額</th><th>狀態</th><th>打款方式／參考號</th><th>原因</th><th>操作</th></tr></thead>
+        <thead><tr><th>申請時間</th><th>種類</th><th>學員</th><th class="num">退還點數</th><th class="num">退款金額</th><th>狀態</th><th>打款方式／參考號</th><th>原因</th><th>操作</th></tr></thead>
         <tbody>
           <tr v-for="r in refunds" :key="r.id">
-            <td>{{ dateTime(r.created_at) }}</td>
+            <td>{{ dateTime(r.created_at) }}</td><td>{{ r.kind === 'UNALLOCATED_BANK' ? '未歸屬入帳退款' : '課卡退款' }}<br v-if="r.bank_reference" /><small>{{ r.bank_reference }}</small></td>
             <td><strong>{{ r.student_name ?? shortId(r.student_id) }}</strong><br /><small class="quiet">{{ r.email ?? '' }}</small></td>
             <td class="num">{{ points(r.points) }}</td>
             <td class="num">{{ money(r.amount_minor) }}</td>
@@ -182,6 +207,7 @@ function manual(match: Match) {
           <small>{{ item.tx_date }} · 末五碼 {{ item.last5 ?? '—' }} · 候選 {{ item.candidate_ids.length }} 筆</small>
           <details v-if="item.candidate_ids.length"><summary>候選訂單</summary><ul><li v-for="id in item.candidate_ids" :key="id" class="wrap">{{ id }} <Badge v-if="ordersById.get(id)" :value="ordersById.get(id)!.status" /></li></ul></details>
           <label v-if="column.key === 'GREEN_EXACT'" class="check-label"><input v-model="selection" type="checkbox" :value="item.id" :disabled="selection.length >= 200 && !selection.includes(item.id)" /> 批量核銷</label>
+          <button v-if="column.key !== 'GREEN_EXACT'" type="button" class="secondary small" @click="unallocated(item)">改列待退款</button>
           <button v-if="column.key === 'YELLOW_AMBIGUOUS'" class="secondary small" :disabled="!item.candidate_ids.length" @click="manual(item)">選擇訂單核銷</button>
         </article>
       </section>

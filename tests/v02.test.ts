@@ -303,7 +303,8 @@ it("verifies all 5 ERP financial reports against real cash/bank/coupon sales, co
     BigInt(rf.additions_sales_minor) +
     BigInt(rf.additions_opening_migration_minor) -
     BigInt(rf.deductions_revenue_minor) -
-    BigInt(rf.deductions_expiry_hold_minor) +
+    BigInt(rf.deductions_expiry_hold_minor) -
+    BigInt(rf.deductions_refund_minor ?? "0") +
     BigInt(rf.other_adjustments_minor);
   expect(BigInt(rf.closing_total_minor)).toBe(expectedClosing);
 

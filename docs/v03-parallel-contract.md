@@ -1,4 +1,4 @@
-# v0.3 新舊系統並行互作備份與每日雙向對帳 API 合約
+# v0.3.2 新舊系統並行互作備份與每日雙向對帳 API 合約
 
 本文件定義 `apps/api/src/parallel.ts`（`export function parallel(route: Route)`）與 `packages/db/migrations/013.sql`（`parallel_sync_checks`）之完整 API 規格，供前端管理後台直接對接。
 
@@ -24,7 +24,19 @@
 回傳即時系統摘要、最新財務內部對帳結果、最新雙系統對帳紀錄、連續零差異台北日數（`consecutive_clean_days`）與是否達標切轉（`cutover_ready`）。
 
 - `consecutive_clean_days`：針對 `parallel_sync_checks` 按「不重複台北日期（`check_date`）」取該日最新一筆對帳結果，從最近一筆對帳日依台北日曆日連續遞減計數，統計連續幾日皆滿足 `status = 'CLEAN'` 且 `points_diff = '0'`（遇日期中斷或異常即停止）。
-- `cutover_ready`：`consecutive_clean_days >= 3 && latest_reconciliation?.result === "PASS"`。
+- 連續紀錄須沿用同一 `source` 和 `include_reserved` 口徑。最新並行對帳須為台北今日或昨日，最新內部帳務對帳須於 24 小時內通過。`cutover_ready` 僅在 `cutover_blockers` 為空時為 `true`。
+
+| `cutover_blockers` | 條件 |
+|---|---|
+| `RECONCILIATION_MISSING` | 找不到內部帳務對帳 |
+| `RECONCILIATION_FAILED` | 最新內部帳務對帳未通過 |
+| `RECONCILIATION_STALE` | 最新內部對帳通過但距今超過 24 小時 |
+| `NO_PARALLEL_CHECKS` | 找不到並行對帳 |
+| `LATEST_CHECK_HAS_DRIFT` | 最新並行對帳有差異或缺漏，包含價值差異與身分衝突 |
+| `PARALLEL_CHECK_STALE` | 最新並行對帳通過但日期不是台北今日或昨日 |
+| `CONSECUTIVE_CLEAN_DAYS_BELOW_3` | 最新並行對帳有效，但連續達標少於三日 |
+
+內部帳務和並行對帳各依表列順序最多回傳一個阻擋原因。
 
 ### Response `200 OK`
 
@@ -65,6 +77,7 @@
   },
   "consecutive_clean_days": 3,
   "cutover_ready": true,
+  "cutover_blockers": [],
   "recent_checks": [
     {
       "id": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
@@ -112,6 +125,7 @@
 | `csv` | `string` (min 1) | 必填 | 舊系統匯出 CSV 內容（支援 UTF-8 BOM，單次最多 5,000 列） |
 | `mapping` | `Record<string, string>` | `{}` | 欄位對照表，支援鍵名：`email`、`legacy_id`、`name`、`remaining_points`、`reserved_points`。例如 `{ "email": "電子郵件", "remaining_points": "剩餘點數" }` |
 | `points_scale` | `"DECIMAL" \| "UNITS"` | `"DECIMAL"` | `DECIMAL` 以 `units()` 將 `"8.5"` 轉為 `"850"`；`UNITS` 直接將整數字串視為 100 倍點數單位 |
+| `value_scale` | `"TWD" \| "MINOR"` | `"TWD"` | `remaining_value` 和 `reserved_value` 的單位。`TWD` 接受最多兩位小數的元金額，`MINOR` 接受整數分。帶 `_minor` 後綴的欄位固定使用整數分。 |
 | `include_reserved` | `boolean` | `false` | `false` 僅比對可用餘點（`balance_points`）；`true` 比對 `balance_points + reserved_points`（若 CSV 有 `reserved_points` 亦一併加總） |
 | `source` | `string` | `"OMCEAN"` | 舊系統來源識別碼，對應 `external_mappings.source` |
 | `note` | `string` (max 500) | `""` | 對帳備註 |
@@ -119,14 +133,17 @@
 ### 配對與分類規則
 
 1. 每列 CSV 至少須提供 `email` 或 `legacy_id` 之一，且 `remaining_points` 不可為負。
-2. 優先依 `external_mappings(source, 'students', legacy_id)` 配對新系統學員，其次依小寫 `email` 配對。
-3. 若同一學員在 CSV 有多張課卡（同 `legacy_id` 或 `email`），系統自動以 `BigInt` 加總為該學員之 `legacy_points`。
+2. 分別以 `external_mappings(source, 'students', legacy_id)` 和小寫 `email` 查人。兩者命中不同學員時，隔離該列為 `IDENTITY_CONFLICT`。其餘資料優先用舊編號配對，其次用 Email，僅配對未封存學員。
+3. 同一學員的多張課卡以 BigInt 加總點數與價值。新系統取 `ACTIVE` 和 `PENDING_ACTIVATION` 課卡。CSV 帶 `remaining_value` 或 `remaining_value_minor` 時，每列須提供非負價值。這些欄位和 `reserved_value`、`reserved_value_minor` 均可透過 `mapping` 對照。同一用途同列填入兩種格式會回傳 400。`include_reserved=true` 時加上兩邊保留價值，CSV 未提供保留價值視為零。
 4. 分類優先序（`report.items` 按此順序與差異絕對值降冪排列）：
-   - `POINT_DRIFT`：兩系統皆有但 `new_points !== legacy_points`
+   - `IDENTITY_CONFLICT`：回傳 `csv_line`（首筆資料為 2）、`legacy_id_student_id`、`email_student_id`。列值納入舊系統總計，保留舊系統價值欄位，沒有新系統逐列價值差。若候選學員未被其他列配對，仍可列為 `ONLY_IN_NEW`。
+   - `POINT_DRIFT`：兩系統都有但點數不同。即使價值也不同，仍歸此類，啟用價值比對時附 `legacy_value_minor`、`new_value_minor`、`value_diff_minor`（新減舊）。
+   - `VALUE_DRIFT`：點數相同但價值不同，回傳前述三個金額欄位。
    - `ONLY_IN_LEGACY`：僅舊系統 CSV 有
-   - `ONLY_IN_NEW`：僅新系統有（針對 `new_points > 0` 的未封存學員）
-   - `MATCHED`：兩系統皆有且點數完全一致
-5. `status`：`drift_count === 0 && only_legacy_count === 0 && only_new_count === 0 && points_diff === "0"` 時為 `"CLEAN"`，否則為 `"DRIFT_DETECTED"`。
+   - `ONLY_IN_NEW`：未封存學員只有新系統有餘點，或啟用價值比對時只有剩餘價值。
+   - `MATCHED`：兩系統皆有且所有已比對項目一致。
+5. `drift_count` 包含 `POINT_DRIFT` 與 `VALUE_DRIFT`。身分衝突按列單獨計數並納入舊系統總筆數。各類差異及缺漏皆為零且總點數差為零時才是 `CLEAN`。
+6. `report` 包含 `value_checked`（布林值）、`value_drift_count`、`identity_conflict_count`（計數），以及整數字串 `legacy_total_value_minor`、`new_total_value_minor`、`value_diff_minor`。CSV 未帶剩餘價值時 `value_checked=false`，價值計數及總額為零，逐筆省略金額欄位。既有歷史報表保留原格式。
 
 ### Response `200 OK`
 
@@ -149,8 +166,15 @@
   "status": "DRIFT_DETECTED",
   "note": "2026-12-29 日結雙系統對帳",
   "report": {
+    "value_checked": false,
+    "value_drift_count": 0,
+    "identity_conflict_count": 0,
+    "legacy_total_value_minor": "0",
+    "new_total_value_minor": "0",
+    "value_diff_minor": "0",
     "options": {
       "points_scale": "DECIMAL",
+      "value_scale": "TWD",
       "include_reserved": false,
       "source": "OMCEAN",
       "csv_row_count": 2
@@ -220,13 +244,14 @@
 
 ## 5. 匯出每日互備檔案資料
 
-`GET /api/v1/admin/parallel/export?kind=students_balances|upcoming_bookings|recent_orders`
+`GET /api/v1/admin/parallel/export?kind=students_balances|students_cards_detail|upcoming_bookings|recent_orders`
 
 ### Query Parameters
 
 | 參數 | 型別 | 必填 | 說明 |
 |---|---|---|---|
-| `kind` | `"students_balances" \| "upcoming_bookings" \| "recent_orders"` | 是 | 互備匯出種類 |
+| `kind` | `"students_balances" \| "students_cards_detail" \| "upcoming_bookings" \| "recent_orders"` | 是 | 互備匯出種類 |
+| `limit` | 正整數 | 否 | 逐卡匯出的上限，預設 5000，最大 10000 |
 
 ### 各種類欄位定義
 
@@ -236,6 +261,8 @@
    - `headers`: `["預約編號", "開課日期時間（台北）", "課程名稱", "教室", "授課老師", "學員姓名", "Email", "扣除點數", "預約狀態"]`
 3. **`recent_orders`（近期購卡訂單與核帳紀錄，最近 1,000 筆）**：
    - `headers`: `["訂單編號", "建立時間（台北）", "學員姓名", "Email", "方案名稱", "原價", "折價券折扣", "實付金額", "訂單狀態", "付款方式", "核帳參考號"]`
+4. **`students_cards_detail`（逐卡效期與價值）**。涵蓋未作廢課卡，依學員 Email（小寫）、到期時間及課卡 ID 排序。無到期日排在同一學員最後。日期為台北 `YYYY-MM-DD`，沒有日期的欄位留空。多個舊系統編號以分號分隔。超過 `limit` 時回傳 `truncated: true`，其餘為 `false`。
+   - `headers` 為 `["課卡編號", "學員姓名", "Email", "舊系統編號", "方案名稱", "課卡分類", "課卡狀態", "原始點數", "可用點數", "預約保留點數", "實付金額（元）", "剩餘可用價值（元）", "預約保留價值（元）", "購買日（台北）", "生效日（台北）", "到期日（台北）"]`。
 
 ### Response `200 OK`
 

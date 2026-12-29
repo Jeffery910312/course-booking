@@ -16,11 +16,13 @@
 
 ## 二、每日雙邊備份與對帳流程（建議每日 21:30–22:30 執行）
 
-### 步驟 1：匯出新系統每日互備三表（本地／雲端留底）
-由管理員登入後台「並行對帳中心」，透過 `GET /api/v1/admin/parallel/export` 依序下載以下 3 份 CSV（前端自動套用防 Excel 公式注入保護），存入當日日期資料夾（例如 `backup/2026-12-29/`）：
+### 步驟 1：匯出新系統每日互備四表
+
+由管理員登入後台下載既有三表，另透過管理員工作階段呼叫 `GET /api/v1/admin/parallel/export?kind=students_cards_detail` 取得逐卡表。將四份 CSV 存入當日的受限目錄，例如 `backup/2026-12-29/`。
 1. **`students_balances`**（`parallel-students_balances-YYYY-MM-DD.csv`）：全體學員可用點數、預約保留點數、預收剩餘價值與最早到期日。
 2. **`upcoming_bookings`**（`parallel-upcoming_bookings-YYYY-MM-DD.csv`）：所有尚未開課之已確認預約名單（可供臨時離線點名備援）。
 3. **`recent_orders`**（`parallel-recent_orders-YYYY-MM-DD.csv`）：近期購卡訂單、折價券折讓與收款核帳參考號。
+4. **`students_cards_detail`**（`parallel-students_cards_detail-YYYY-MM-DD.csv`）保存每張未作廢卡的效期、點數、實付與剩餘價值。將回傳的 `headers` 和 `rows` 轉成 UTF-8 CSV，欄位依 CSV 規則跳脫，供試算表開啟時保護以 `=`、`+`、`-`、`@` 等字元開頭的文字。記錄匯出時間及筆數。若 `truncated=true`，以 `limit=10000` 重跑。仍截斷時標記為不完整，交由維運以加密 PostgreSQL 備份保存全量資料。
 
 > 同步確認主機 PostgreSQL 每日自動備份（`scripts/backup-pg.mjs`）已正常完成。
 
@@ -39,9 +41,10 @@
    - 確認 `mapping` 對應正確（`email`、`legacy_id`、`name`、`remaining_points`，若有保留點欄位則對應 `reserved_points`）。
    - 依 Omcean 匯出格式選擇 `points_scale`（一般小數點數如 `8.5` 選 `DECIMAL`；已換算為百倍整數選 `UNITS`）。
    - 若 Omcean 剩餘點數已扣除預約中課程，保持 `include_reserved = false`；若 Omcean 含未完課預約點數，勾選 `include_reserved = true`。
+   - 有剩餘預收價值時，填入 `remaining_value` 並確認 `value_scale` 是元（`TWD`）或分（`MINOR`），也可用固定為分的 `remaining_value_minor`。若納入保留，分別對照可用與預約保留價值，避免重複加總。核對結果中的 `value_checked=true` 才表示已對價值。
    - 於 `note` 填寫日結備註（如「12/29 打烊日結」）。
 3. 檢視比對狀態：
-   - **`CLEAN`**（`drift_count = 0`、`only_legacy_count = 0`、`only_new_count = 0`、`points_diff = 0`）：當日雙系統完全一致，納入連續零差異計數。
+   - **`CLEAN`**：本次已比對項目一致，納入連續零差異計數。若 `value_checked=false`，在日結紀錄標明價值尚待另行核對。
    - **`DRIFT_DETECTED`**：立即進入下方「差異排查步驟」，修正後於 **同日重新執行比對**，直到當日最新一筆對帳轉為 `CLEAN`。
 
 ---
@@ -49,6 +52,17 @@
 ## 三、差異排查步驟（`DRIFT_DETECTED` 處置指引）
 
 比對報表 `report.items` 已自動依異常嚴重度排序，請逐類排查：
+
+### `IDENTITY_CONFLICT`（舊編號與 Email 指向不同學員）
+
+1. 用報表的 `csv_line`、`legacy_id_student_id`、`email_student_id` 核對原始列及兩個候選學員，確認來源、舊編號、Email 和帳號認領紀錄。不要先把點數或預收餘額歸到任一候選。
+2. 由有權限人員確認正確身分後修正來源 CSV 或依遷移程序修正對照。重匯並留存原始檔與處置紀錄。確認 `identity_conflict_count=0`，並重新核對可能同時列為僅新系統有餘額的學員。
+
+### `VALUE_DRIFT`（點數一致、剩餘預收金額不同）
+
+1. 先核對元／分單位與 `include_reserved` 口徑。檢查 `value_diff_minor` 的正負與金額，再用逐卡備份核對各卡可用和保留價值。
+2. 核對實付金額、折價、退款、結轉或轉讓、到期及同日入帳時間。若同時有點數差異，先處理 `POINT_DRIFT` 並檢查該列的價值差。
+3. 依核帳或資料遷移程序修正並保留憑證。禁止直接改寫課卡餘額或帳本。重新比對後核對個別差異已清除、總價值差為零且最新報表為 `CLEAN`。
 
 ### 1. `POINT_DRIFT`（兩系統皆有，但點數不符）
 - **優先檢查「預約中點數（`new_reserved_points`）」**：
@@ -85,5 +99,5 @@
   - `GET /admin/erp/trial-balance` 之 `balanced === true`；
   - `GET /admin/erp/deferred-rollforward` 之 `variance_minor === "0"`（預收負債總帳與未作廢實體課卡 100% 帳實相符）。
 - [ ] **未來預約名單雙邊確認**：匯出 `upcoming_bookings` 與授課老師及教室課表核對無遺漏。
-- [ ] **歷史備份封存完成**：已封存並行期每日 3 份互備 CSV、Omcean 最終匯出檔及一次完整 PostgreSQL 還原演練驗證（`scripts/restore-verify.mjs`）。
+- [ ] **歷史備份封存完成**：已封存並行期每日四份互備 CSV、Omcean 最終匯出檔及一次通過六大帳務健檢的 PostgreSQL 還原演練（`scripts/restore-verify.mjs --restore`）。
 - [ ] **正式切轉公告**：凍結 Omcean 寫入權限（改為唯讀封存），通知櫃檯、老師與學員全面改由新系統預約與核帳。

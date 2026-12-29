@@ -255,8 +255,13 @@ export async function settleBooking(c: Ctx, b: any, status: string) {
     status,
   );
 }
-async function promote(c: Ctx, a: any) {
-  if (a.deadline <= new Date()) return;
+export async function promoteWaitlist(c: Ctx, a: any) {
+  if (
+    a.deadline <= new Date() ||
+    !a.allow_drop_in ||
+    a.pricing_mode === "CASH_ONLY"
+  )
+    return;
   const queue = await c.s.rows(
     "select * from waitlist_entries where session_id=$1 and status='WAITING' order by queue_no for update",
     a.id,
@@ -265,6 +270,7 @@ async function promote(c: Ctx, a: any) {
     await c.s.rows("savepoint try_wait");
     try {
       await reserveSession(c, a, w.student_id, { promoted: true });
+      await c.s.rows("release savepoint try_wait");
       return;
     } catch (e) {
       if (!(
@@ -273,6 +279,7 @@ async function promote(c: Ctx, a: any) {
       ))
         throw e;
       await c.s.rows("rollback to try_wait");
+      await c.s.rows("release savepoint try_wait");
       await c.s.rows(
         "update waitlist_entries set status='SKIPPED' where id=$1",
         w.id,
@@ -420,6 +427,10 @@ export function bookings(route: Route) {
       "select * from bookings where id=$1 and status='CONFIRMED' for update",
       ref,
     );
+    if (b.cohort_enrollment_id && !a.allow_drop_in) {
+      const code = "COHORT_WITHDRAW_REQUIRED";
+      throw Object.assign(new Failure(409, "CONFLICT", code), { code });
+    }
     ensure(a.starts_at > new Date());
     const out = await settleBooking(
       c,
@@ -442,7 +453,7 @@ export function bookings(route: Route) {
       a.id,
     );
     a.booked_count--;
-    await promote(c, a);
+    await promoteWaitlist(c, a);
     return out;
   });
   route(
@@ -514,7 +525,15 @@ export function bookings(route: Route) {
         "update class_sessions set status='COMPLETED' where id=$1",
         a.id,
       );
-      return snapshot(c, a, bs);
+      const pay = await snapshot(c, a, bs);
+      const roles: readonly string[] = c.u.roles;
+      if (
+        role === "ADMIN" &&
+        !roles.includes("ADMIN") &&
+        !roles.includes("FINANCE_ADMIN")
+      )
+        return { session_id: a.id, status: "COMPLETED" };
+      return pay;
     });
   }
 }

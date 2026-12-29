@@ -14,9 +14,9 @@ import Empty from '../../components/Empty.vue'
 import Feedback from '../../components/Feedback.vue'
 import Modal from '../../components/Modal.vue'
 import { dateTime, localInput, statusLabel, taipeiISO } from '../../lib/format'
-import { useAction } from '../../lib/state'
+import { allowed, useAction } from '../../lib/state'
 
-const tab = ref<'announcements' | 'line'>('announcements')
+const tab = ref<'announcements' | 'line'>(allowed('/admin/announcements') ? 'announcements' : 'line')
 const announcements = ref<Announcement[]>([])
 const lineStatus = ref<AdminLineStatus>()
 const notifications = ref<NotificationOutboxItem[]>([])
@@ -63,7 +63,7 @@ function loadLine() {
     const qs = statusFilter.value ? '?status=' + encodeURIComponent(statusFilter.value) + '&limit=100' : '?limit=100'
     const [status, list] = await Promise.all([
       get<AdminLineStatus>('/admin/line/status'),
-      get<NotificationOutboxItem[]>('/admin/notifications' + qs),
+      allowed('/admin/notifications') ? get<NotificationOutboxItem[]>('/admin/notifications' + qs) : Promise.resolve([]),
     ])
     lineStatus.value = status
     notifications.value = list
@@ -176,12 +176,12 @@ function dispatchNow() {
   })
 }
 
-onMounted(loadAnnouncements)
+onMounted(() => { if (tab.value === 'announcements') void loadAnnouncements(); else void loadLine() })
 </script>
 
 <template>
   <div class="tabs">
-    <button type="button" :class="{ active: tab === 'announcements' }" @click="switchTab('announcements')">教室公告管理</button>
+    <button v-if="allowed('/admin/announcements')" type="button" :class="{ active: tab === 'announcements' }" @click="switchTab('announcements')">教室公告管理</button>
     <button type="button" :class="{ active: tab === 'line' }" @click="switchTab('line')">LINE 整合與通知佇列</button>
   </div>
 
@@ -246,7 +246,7 @@ onMounted(loadAnnouncements)
         <h2>LINE 整合狀態總覽</h2>
         <div class="actions">
           <button type="button" class="secondary small" :disabled="busy" @click="loadLine">重新整理</button>
-          <button type="button" class="primary small" :disabled="busy" @click="dispatchNow">立即掃描提醒並派送通知</button>
+          <button v-if="allowed('/admin/notifications/dispatch', 'POST')" type="button" class="primary small" :disabled="busy" @click="dispatchNow">立即掃描提醒並派送通知</button>
         </div>
       </div>
       <div class="metrics">
@@ -266,7 +266,7 @@ onMounted(loadAnnouncements)
       </p>
     </div>
 
-    <div class="panel stack">
+    <div v-if="allowed('/admin/notifications')" class="panel stack">
       <div class="section-head">
         <h2>通知佇列（Notification Outbox）</h2>
         <label class="calendar-filter">

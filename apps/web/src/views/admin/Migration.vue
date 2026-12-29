@@ -43,6 +43,7 @@ const parallelFields: CsvField[] = [
 const parallelStatus = ref<ParallelStatus>()
 const parallelChecks = ref<ParallelCheckSummary[]>([])
 const parallelDraft = ref<CsvDraft>(blankCsv())
+const valueScale = ref<'TWD' | 'MINOR'>('TWD')
 const pointsScale = ref<'DECIMAL' | 'UNITS'>('DECIMAL')
 const includeReserved = ref(false)
 const parallelSource = ref('OMCEAN')
@@ -80,7 +81,7 @@ function exportBackup(exportKind: ParallelExportKind) {
   return parallelAction.run(async () => {
     const res = await get<ParallelExportResult>('/admin/parallel/export?kind=' + encodeURIComponent(exportKind))
     downloadCsv(res.filename, res.headers, res.rows)
-    parallelAction.notice.value = '已匯出備份檔案：' + res.filename + '（共 ' + res.rows.length + ' 筆）。'
+    parallelAction.notice.value = '已匯出備份檔案：' + res.filename + '（共 ' + res.rows.length + ' 筆）。' + (res.truncated ? ' 已達逐卡匯出上限，檔案僅含前段資料。' : '')
   })
 }
 
@@ -91,6 +92,7 @@ function runParallelCompare() {
       csv: prepared.csv,
       mapping: prepared.mapping ?? {},
       points_scale: pointsScale.value,
+      value_scale: valueScale.value,
       include_reserved: includeReserved.value,
       source: parallelSource.value.trim() || 'OMCEAN',
       note: parallelNote.value.trim(),
@@ -261,6 +263,7 @@ function step(operation: 'dry-run' | 'commit' | 'rollback') {
       </div>
       <div class="actions">
         <button type="button" class="secondary" :disabled="parallelAction.busy.value" @click="exportBackup('students_balances')">匯出學員點數餘額 CSV</button>
+        <button type="button" class="secondary" :disabled="parallelAction.busy.value" @click="exportBackup('students_cards_detail')">逐卡效期與價值明細 CSV</button>
         <button type="button" class="secondary" :disabled="parallelAction.busy.value" @click="exportBackup('upcoming_bookings')">匯出未來預約清單 CSV</button>
         <button type="button" class="secondary" :disabled="parallelAction.busy.value" @click="exportBackup('recent_orders')">匯出近期訂單核帳 CSV</button>
       </div>
@@ -283,6 +286,7 @@ function step(operation: 'dry-run' | 'commit' | 'rollback') {
               <option value="UNITS">百分之一點整數（UNITS，如 850）</option>
             </select>
           </label>
+          <label>金額單位<select v-model="valueScale" :disabled="parallelAction.busy.value"><option value="TWD">新台幣元</option><option value="MINOR">分</option></select></label>
           <label>來源識別碼<input v-model="parallelSource" type="text" maxlength="64" :disabled="parallelAction.busy.value" /></label>
           <label>對帳備註<span class="optional">選填</span><input v-model="parallelNote" type="text" maxlength="500" placeholder="例如：2026-12-29 晚間日結對帳" :disabled="parallelAction.busy.value" /></label>
         </div>
@@ -302,12 +306,16 @@ function step(operation: 'dry-run' | 'commit' | 'rollback') {
           <div><small class="quiet">新系統總點數</small><strong>{{ points(compareResult.new_total_points) }}</strong></div>
           <div><small class="quiet">點數差額（新 − 舊）</small><strong>{{ points(compareResult.points_diff) }}</strong></div>
           <div><small class="quiet">完全一致</small><strong>{{ compareResult.matched_count }} 人</strong></div>
-          <div><small class="quiet">點數差異</small><strong>{{ compareResult.drift_count }} 人</strong></div>
+          <div><small class="quiet">點數差異</small><strong>{{ compareResult.drift_count - (compareResult.report.value_drift_count ?? 0) }} 人</strong></div>
+          <div><small class="quiet">預收價值差異</small><strong>{{ compareResult.report.value_drift_count ?? 0 }} 人</strong></div>
+          <div><small class="quiet">身分對應衝突</small><strong>{{ compareResult.report.identity_conflict_count ?? 0 }} 筆</strong></div>
+          <div v-if="compareResult.report.value_checked"><small class="quiet">價值差額（新 − 舊）</small><strong>{{ money(compareResult.report.value_diff_minor ?? '0') }}</strong></div>
           <div><small class="quiet">僅舊／僅新</small><strong>{{ compareResult.only_legacy_count }} ／ {{ compareResult.only_new_count }}</strong></div>
         </div>
         <div class="actions">
           <button type="button" class="small" :class="diffFilter === 'ALL' ? 'primary' : 'secondary'" @click="diffFilter = 'ALL'">全部（{{ compareResult.report.items.length }}）</button>
-          <button type="button" class="small" :class="diffFilter === 'POINT_DRIFT' ? 'primary' : 'secondary'" @click="diffFilter = 'POINT_DRIFT'">點數差異（{{ compareResult.drift_count }}）</button>
+          <button type="button" class="small" :class="diffFilter === 'POINT_DRIFT' ? 'primary' : 'secondary'" @click="diffFilter = 'POINT_DRIFT'">點數差異（{{ compareResult.drift_count - (compareResult.report.value_drift_count ?? 0) }}）</button>
+          <button v-for="kind in (['VALUE_DRIFT', 'IDENTITY_CONFLICT'] as const)" :key="kind" type="button" class="small" :class="diffFilter === kind ? 'primary' : 'secondary'" @click="diffFilter = kind">{{ statusLabel(kind) }}</button>
           <button type="button" class="small" :class="diffFilter === 'ONLY_IN_LEGACY' ? 'primary' : 'secondary'" @click="diffFilter = 'ONLY_IN_LEGACY'">僅舊系統（{{ compareResult.only_legacy_count }}）</button>
           <button type="button" class="small" :class="diffFilter === 'ONLY_IN_NEW' ? 'primary' : 'secondary'" @click="diffFilter = 'ONLY_IN_NEW'">僅新系統（{{ compareResult.only_new_count }}）</button>
           <button type="button" class="small" :class="diffFilter === 'MATCHED' ? 'primary' : 'secondary'" @click="diffFilter = 'MATCHED'">完全一致（{{ compareResult.matched_count }}）</button>
@@ -322,17 +330,18 @@ function step(operation: 'dry-run' | 'commit' | 'rollback') {
                 <th>Email ／ 舊鍵</th>
                 <th class="num">舊系統點數</th>
                 <th class="num">新系統點數</th>
-                <th class="num">差額（新 − 舊）</th>
+                <th class="num">差額（新 − 舊）</th><th class="num">價值差額</th>
               </tr>
             </thead>
             <tbody>
               <tr v-for="(item, idx) in filteredCompareItems" :key="(item.student_id ?? item.email ?? idx) + '-' + idx">
                 <td><Badge :value="item.classification" /></td>
-                <td>{{ item.name ?? '—' }}</td>
+                <td>{{ item.name ?? '—' }}<small v-if="item.csv_line" class="quiet"> · CSV 第 {{ item.csv_line }} 列</small></td>
                 <td>{{ item.email ?? '—' }}<br v-if="item.legacy_id" /><small v-if="item.legacy_id" class="quiet">{{ item.legacy_id }}</small></td>
                 <td class="num">{{ points(item.legacy_points) }}</td>
                 <td class="num">{{ points(item.new_points) }}</td>
-                <td class="num">{{ points(item.diff_points) }}</td>
+                <td class="num">{{ item.classification === 'IDENTITY_CONFLICT' ? '—' : points(item.diff_points ?? '0') }}</td>
+                <td class="num">{{ item.value_diff_minor == null ? '—' : money(item.value_diff_minor) }}</td>
               </tr>
             </tbody>
           </table>
@@ -398,11 +407,12 @@ function step(operation: 'dry-run' | 'commit' | 'rollback') {
           <tbody>
             <tr v-for="(item, idx) in detailModal.report.items" :key="(item.student_id ?? item.email ?? idx) + '-' + idx">
               <td><Badge :value="item.classification" /></td>
-              <td>{{ item.name ?? '—' }}</td>
+              <td>{{ item.name ?? '—' }}<small v-if="item.csv_line" class="quiet"> · CSV 第 {{ item.csv_line }} 列</small></td>
               <td>{{ item.email ?? '—' }}</td>
               <td class="num">{{ points(item.legacy_points) }}</td>
               <td class="num">{{ points(item.new_points) }}</td>
-              <td class="num">{{ points(item.diff_points) }}</td>
+              <td class="num">{{ item.classification === 'IDENTITY_CONFLICT' ? '—' : points(item.diff_points ?? '0') }}</td>
+                <td class="num">{{ item.value_diff_minor == null ? '—' : money(item.value_diff_minor) }}</td>
             </tr>
           </tbody>
         </table>

@@ -236,7 +236,7 @@ async function matches(s: Sql) {
  when cardinality(exact_ids)=1 and n=1 then 'GREEN_EXACT' else 'YELLOW_AMBIGUOUS' end classification,
  case when cardinality(exact_ids)=1 and n=1 then exact_ids else all_ids end candidate_ids from candidates order by created_at`);
 }
-async function lockBank(s: Sql) {
+export async function lockBank(s: Sql) {
   await s.rows("select pg_advisory_xact_lock(82008)");
 }
 const last = z.string().regex(/^\d{5}$/);

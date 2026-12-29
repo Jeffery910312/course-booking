@@ -109,6 +109,7 @@ export interface Waitlist {
 export interface Order extends Partial<Pick<OrderDTO, 'twqr'>>, Omit<OrderDTO, 'twqr'> {
   student_id: string
   plan_name?: string | null
+  student_name?: string | null
   bank_account_id: string | null
   last5: string | null
   transfer_at: string | null
@@ -259,6 +260,8 @@ export interface ErpTrialBalance {
   balanced: boolean
 }
 export interface ErpIncomeStatement {
+  basis: 'POSTING' | 'SERVICE'
+  base_salary_prorated: boolean
   from: string
   to: string
   recognized_revenue_minor: string
@@ -416,8 +419,8 @@ export interface Announcement {
 }
 
 export type ParallelCheckStatus = 'CLEAN' | 'DRIFT_DETECTED'
-export type ParallelItemClassification = 'POINT_DRIFT' | 'ONLY_IN_LEGACY' | 'ONLY_IN_NEW' | 'MATCHED'
-export type ParallelExportKind = 'students_balances' | 'upcoming_bookings' | 'recent_orders'
+export type ParallelItemClassification = 'POINT_DRIFT' | 'VALUE_DRIFT' | 'IDENTITY_CONFLICT' | 'ONLY_IN_LEGACY' | 'ONLY_IN_NEW' | 'MATCHED'
+export type ParallelExportKind = 'students_cards_detail' | 'students_balances' | 'upcoming_bookings' | 'recent_orders'
 
 export interface ParallelCheckSummary {
   id: string
@@ -439,6 +442,12 @@ export interface ParallelCheckSummary {
 }
 export interface ParallelCompareItem {
   classification: ParallelItemClassification
+  legacy_value_minor?: string
+  new_value_minor?: string
+  value_diff_minor?: string
+  csv_line?: number
+  legacy_id_student_id?: string
+  email_student_id?: string
   student_id: string | null
   legacy_id: string | null
   email: string | null
@@ -452,6 +461,12 @@ export interface ParallelCompareItem {
 }
 export interface ParallelCheckDetail extends ParallelCheckSummary {
   report: {
+    value_checked?: boolean
+    value_drift_count?: number
+    identity_conflict_count?: number
+    legacy_total_value_minor?: string
+    new_total_value_minor?: string
+    value_diff_minor?: string
     options: {
       points_scale: 'DECIMAL' | 'UNITS'
       include_reserved: boolean
@@ -484,6 +499,7 @@ export interface ParallelStatus {
   recent_checks: ParallelCheckSummary[]
 }
 export interface ParallelExportResult {
+  truncated?: boolean
   kind: ParallelExportKind
   exported_at: string
   taipei_today: string
@@ -585,9 +601,11 @@ export interface SpecialClass extends Session {
 
 export interface RefundRequest {
   id: string
-  order_id: string
-  payment_id: string
-  card_id: string
+  kind: 'CARD_REFUND' | 'CARD' | 'UNALLOCATED_BANK'
+  bank_reference?: string | null
+  order_id: string | null
+  payment_id: string | null
+  card_id: string | null
   student_id: string
   student_name?: string
   email?: string

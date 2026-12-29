@@ -1,15 +1,28 @@
 import { ref, shallowRef } from 'vue'
-import type { Principal, Role, SessionDTO } from '@booking/shared'
+import type { Principal, SessionDTO } from '@booking/shared'
 import { configureClient, get, RequestError, setSession, write } from '../api/client'
 
-export const user = shallowRef<Principal>()
+import { adminNavigation } from './navigation'
+import { canManage, isAdmin, type WebRole } from './permissions'
+import { needsReauth } from '../api/financeRoutes'
+
+type WebPrincipal = Omit<Principal, 'roles'> & { roles: WebRole[] }
+type WebSession = Omit<SessionDTO, 'user'> & { user: WebPrincipal }
+export const user = shallowRef<WebPrincipal>()
+export const allowed = (path: string, method = 'GET') =>
+  canManage(user.value?.roles ?? [], path, method !== 'GET', needsReauth(method, path))
+export async function refreshIdentity() { accept(await get<WebSession>('/me')) }
 export const authIssue = ref('')
 export const reauth = shallowRef<{ message?: string; resolve: (password: string | null) => void }>()
-export const rolePaths: Record<Role, string> = { STUDENT: '/student', TEACHER: '/teacher', ADMIN: '/admin' }
+export const rolePaths: Record<WebRole, string> = { STUDENT: '/student', TEACHER: '/teacher', ADMIN: '/admin', OPS_ADMIN: '/admin', FINANCE_ADMIN: '/admin', SYSTEM_ADMIN: '/admin' }
 
 export function defaultPath() {
-  const role = user.value?.roles.find(role => role === 'ADMIN')
-    ?? user.value?.roles.find(role => role === 'TEACHER') ?? user.value?.roles[0]
+  const roles = user.value?.roles ?? []
+  if (isAdmin(roles)) {
+    const entries = adminNavigation(roles)
+    return entries.find(entry => entry.key === 'overview' || entry.key === 'schedule' || entry.key === 'orders')?.path ?? entries[0]?.path ?? '/admin/account'
+  }
+  const role = roles.find(role => role === 'TEACHER') ?? roles[0]
   return role ? rolePaths[role] : '/login'
 }
 
@@ -30,7 +43,7 @@ export function connectAuth(redirect: () => void) {
   })
 }
 
-function accept(session: SessionDTO) {
+function accept(session: WebSession) {
   setSession(session.csrfToken, session.user.id)
   user.value = session.user
   authIssue.value = ''

@@ -19,7 +19,7 @@ import { useCommand } from '../../lib/commands'
 import { minuteLabel } from '../../lib/calendar'
 import { dateTime, decimalToMinor, localInput, money, points, statusLabel, taipeiISO, today } from '../../lib/format'
 import { reason } from '../../lib/forms'
-import { useAction } from '../../lib/state'
+import { allowed, useAction } from '../../lib/state'
 
 const tab = ref<'cohorts' | 'special'>('cohorts')
 const weekdayNames = ['日', '一', '二', '三', '四', '五', '六']
@@ -27,6 +27,7 @@ const weekdayNames = ['日', '一', '二', '三', '四', '五', '六']
 const courses = ref<Row[]>([])
 const teachers = ref<Row[]>([])
 const rooms = ref<(Room & Row)[]>([])
+const underMinimum = ref<(Cohort & { first_starts_at: string | null })[]>([])
 const cohorts = ref<Cohort[]>([])
 const specials = ref<SpecialClass[]>([])
 const activeRooms = computed(() => rooms.value.filter(r => r.active !== false && r.status !== 'INACTIVE'))
@@ -46,17 +47,19 @@ function parseMinute(time: string, label: string) {
 
 function loadAll() {
   return run(async () => {
-    const [courseRows, teacherRows, roomRows, cohortRows, specialRows] = await Promise.all([
+    const [courseRows, teacherRows, roomRows, cohortRows, specialRows, warnings] = await Promise.all([
       get<Row[]>('/admin/courses'),
       get<Row[]>('/admin/teachers'),
       get<(Room & Row)[]>('/admin/rooms'),
       get<Cohort[]>('/admin/cohorts'),
       get<SpecialClass[]>('/admin/special-classes'),
+      get<typeof underMinimum.value>('/admin/cohorts/under-minimum'),
     ])
     courses.value = courseRows
     teachers.value = teacherRows
     rooms.value = roomRows
     cohorts.value = cohortRows
+    underMinimum.value = warnings
     specials.value = specialRows
   })
 }
@@ -443,7 +446,14 @@ function cancelSpecial(sp: SpecialClass) {
       <h2>期班列表</h2>
       <div class="actions">
         <button type="button" class="secondary small" :disabled="busy" @click="loadAll">重新整理</button>
-        <button type="button" class="primary small" :disabled="busy" @click="openCohortModal">＋ 建立期班</button>
+        <button v-if="allowed('/admin/cohorts', 'POST')" type="button" class="primary small" :disabled="busy" @click="openCohortModal">＋ 建立期班</button>
+      </div>
+    </div>
+    <div v-if="underMinimum.length" class="message warning stack" role="status">
+      <strong>開班人數不足（{{ underMinimum.length }} 期）</strong>
+      <div v-for="item in underMinimum" :key="item.id" class="section-head">
+        <span>{{ item.name }} · 已報名 {{ item.enrolled_count }}／最低 {{ item.min_students }} 人{{ item.first_starts_at ? ' · 首堂 ' + dateTime(item.first_starts_at) : '' }}</span>
+        <button v-if="allowed('/admin/cohorts/' + item.id + '/cancel', 'POST')" class="danger small" @click="cancelCohort(item)">整期流班取消</button>
       </div>
     </div>
     <Empty v-if="!cohorts.length && !busy" text="目前尚無期班" />
@@ -487,7 +497,7 @@ function cancelSpecial(sp: SpecialClass) {
               <div class="actions nowrap">
                 <button v-if="item.status !== 'CANCELLED'" type="button" class="secondary small" @click="openEditCohort(item)">編輯</button>
                 <button type="button" class="secondary small" @click="openEnrollments(item)">學員名單</button>
-                <button v-if="item.status === 'OPEN'" type="button" class="danger small" @click="cancelCohort(item)">流班取消</button>
+                <button v-if="item.status === 'OPEN' && allowed('/admin/cohorts/' + item.id + '/cancel', 'POST')" type="button" class="danger small" @click="cancelCohort(item)">流班取消</button>
               </div>
             </td>
           </tr>
@@ -502,7 +512,7 @@ function cancelSpecial(sp: SpecialClass) {
       <h2>特別課列表</h2>
       <div class="actions">
         <button type="button" class="secondary small" :disabled="busy" @click="loadAll">重新整理</button>
-        <button type="button" class="primary small" :disabled="busy" @click="openSpecialModal">＋ 建立特別課</button>
+        <button v-if="allowed('/admin/special-classes', 'POST')" type="button" class="primary small" :disabled="busy" @click="openSpecialModal">＋ 建立特別課</button>
       </div>
     </div>
     <Empty v-if="!specials.length && !busy" text="目前尚無特別課" />
@@ -543,7 +553,7 @@ function cancelSpecial(sp: SpecialClass) {
             <td>
               <div class="actions nowrap">
                 <button v-if="!['CANCELLED', 'COMPLETED'].includes(sp.status)" type="button" class="secondary small" @click="openEditSpecial(sp)">編輯</button>
-                <button v-if="!['CANCELLED', 'COMPLETED'].includes(sp.status)" type="button" class="danger small" @click="cancelSpecial(sp)">停課退點</button>
+                <button v-if="!['CANCELLED', 'COMPLETED'].includes(sp.status) && allowed('/admin/sessions/' + sp.id + '/cancel', 'POST')" type="button" class="danger small" @click="cancelSpecial(sp)">停課退點</button>
               </div>
             </td>
           </tr>
@@ -649,7 +659,7 @@ function cancelSpecial(sp: SpecialClass) {
             <td>{{ points(enr.points_charged) }}<br /><small class="quiet">{{ money(enr.value_charged_minor) }}</small></td>
             <td><Badge :value="enr.status" /></td>
             <td>
-              <button v-if="enr.status === 'ENROLLED'" type="button" class="danger small" @click="withdrawWithStudent(rosterCohort, enr)">中途退班</button>
+              <button v-if="enr.status === 'ENROLLED' && allowed('/admin/cohorts/' + rosterCohort.id + '/withdraw', 'POST')" type="button" class="danger small" @click="withdrawWithStudent(rosterCohort, enr)">中途退班</button>
             </td>
           </tr>
         </tbody>

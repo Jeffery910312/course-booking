@@ -15,7 +15,7 @@ import { useCommand } from '../../lib/commands'
 import { dateTime, decimalToMinor, money, points, shortId, statusLabel, today } from '../../lib/format'
 import { downloadCsv } from '../../lib/export'
 import { decimal, formBody, initialValues, integer, option, options, reason, select, textField, type Field } from '../../lib/forms'
-import { useAction } from '../../lib/state'
+import { allowed, useAction } from '../../lib/state'
 
 interface Run { id: string; status: string; revision: number; period_start: string; period_end: string }
 const tab = ref('rules')
@@ -40,9 +40,12 @@ const guaranteeOptions = [
   option('IF_ATTENDED', '出席才保底（至少 1 位計薪學員）'),
   option('ALWAYS_IF_COMPLETED', '開課即保底（0 人完課亦核發）'),
 ]
+const teacherField = () => allowed('/admin/teachers') ? select('teacher_id', '老師', options(teachers.value)) : textField('teacher_id', '老師 UUID')
 const fields = computed<Field[]>(() => [
-  select('teacher_id', '老師', options(teachers.value)), select('course_id', '適用課程', options(courses.value), true),
-  textField('category', '適用分類', true), select('rule_type', '計薪方式', kindOptions),
+  teacherField(), allowed('/admin/courses') ? select('course_id', '適用課程', options(courses.value), true) : textField('course_id', '適用課程 UUID', true),
+  { ...textField('category', '適用分類', true), visible: state => state.rule_type !== 'BASE_SALARY' }, select('rule_type', '計薪方式', kindOptions),
+  { key: 'effective_from', label: '生效起日', type: 'date', initial: today().slice(0, 7) + '-01', visible: state => state.rule_type === 'BASE_SALARY' },
+  { key: 'effective_until', label: '生效迄日（不含）', type: 'date', optional: true, visible: state => state.rule_type === 'BASE_SALARY' },
   { ...decimal('rate_minor', '基準費率／保底（元）'), visible: state => !!state.rule_type && !['ATTENDANCE_TIER', 'POINT_TIER', 'REVENUE_SHARE'].includes(String(state.rule_type)) },
   { ...decimal('extra_minor', '超出門檻每人／每點加給（元）'), visible: state => ['BASE_PLUS_HEAD', 'BASE_PLUS_POINT'].includes(String(state.rule_type)) },
   { ...integer('threshold', '人數門檻'), visible: state => state.rule_type === 'BASE_PLUS_HEAD' },
@@ -70,8 +73,8 @@ const displayStatements = computed(() => statements.value.map(item => ({ ...item
 function refresh() {
   return load.run(async () => {
     const tasks = [
-      get<Row[]>('/admin/teachers').then(value => { teachers.value = value }),
-      get<Row[]>('/admin/courses').then(value => { courses.value = value }),
+      ...(allowed('/admin/teachers') ? [get<Row[]>('/admin/teachers').then(value => { teachers.value = value })] : []),
+      ...(allowed('/admin/courses') ? [get<Row[]>('/admin/courses').then(value => { courses.value = value })] : []),
       get<Row[]>('/admin/pay-rules').then(value => { rules.value = value }),
       get<Run[]>('/admin/payroll-runs').then(value => { runs.value = value }),
     ]
@@ -90,6 +93,10 @@ onMounted(refresh)
 function editRule(row?: Row) {
   rule.value = row
   Object.assign(values, initialValues(fields.value, row))
+  if (row?.rule_type === 'BASE_SALARY') {
+    values.effective_from = String(row.effective_from ?? '') > today() ? String(row.effective_from) : today()
+    values.effective_until = ''
+  }
   if (!row) {
     values.min_guarantee_minor = '0'
     values.guarantee_mode = 'IF_ATTENDED'
@@ -197,7 +204,7 @@ function createRun() {
 }
 function runAction(run: Run, action: 'adjustments' | 'calculate' | 'confirm') {
   const config = {
-    adjustments: { title: '新增薪資加減項', description: '登記調整後請重新試算。', fields: [select('teacher_id', '老師', options(teachers.value)), decimal('amount_minor', '調整金額（元，負數為扣減）'), reason] },
+    adjustments: { title: '新增薪資加減項', description: '登記調整後請重新試算。', fields: [teacherField(), decimal('amount_minor', '調整金額（元，負數為扣減）'), reason] },
     calculate: { title: '試算薪資', description: '試算會建立一個新的薪資版本。', button: '執行試算' },
     confirm: { title: '核定並鎖定薪資', description: '月份結束、完課及試算來源一致後才可核定。', button: '核定鎖帳' },
   }[action]
@@ -267,6 +274,7 @@ function payment(id: string) {
   </template>
   <Modal v-if="ruleOpen" :title="rule ? '建立規則新版本' : '新增計薪規則'" :locked="edit.busy.value" @close="ruleOpen = false">
     <form class="stack" @submit.prevent="saveRule">
+      <p v-if="values.rule_type === 'BASE_SALARY'" class="quiet">跨月調薪依生效區間保留歷史底薪。請確認新合約的起日及不含當天的迄日。</p>
       <FormFields :fields="fields" :values="values" :disabled="edit.busy.value" />
       <section v-if="values.rule_type === 'ATTENDANCE_TIER' || values.rule_type === 'POINT_TIER'" class="stack">
         <div class="section-head">

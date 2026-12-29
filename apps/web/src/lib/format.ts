@@ -58,6 +58,8 @@ export const labels: Record<string, string> = {
   ON_PURCHASE: '購買時啟用', ON_FIRST_SESSION: '首堂啟用', FIXED_PERIOD: '固定效期',
   ATTENDANCE_TIER: '出席階梯', BASE_SALARY: '每月底薪', PER_SESSION: '按堂',
   HOURLY: '時薪', BASE_PLUS_HEAD: '底額＋人頭', PER_POINT: '按點', REVENUE_SHARE: '營收分潤',
+  OPS_ADMIN: '營運櫃檯', FINANCE_ADMIN: '財務管理', SYSTEM_ADMIN: '系統管理',
+  VALUE_DRIFT: '預收價值差異', IDENTITY_CONFLICT: '身分對應衝突', UNALLOCATED_BANK: '未歸屬入帳退款',
   ADMIN: '管理員', TEACHER: '老師', STUDENT: '學生', REVERSAL: '沖正', ADJUSTMENT: '人工調整',
   EXPIRY_HOLD: '逾期待處理', AVAILABLE: '可用', RESERVED: '待核銷', OPENING: '期初轉入',
   ROLLED_OVER: '已結轉', ROLLOVER_OUT: '結轉轉出', ROLLOVER_IN: '結轉轉入',

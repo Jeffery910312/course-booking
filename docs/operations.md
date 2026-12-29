@@ -1,4 +1,4 @@
-# v0.2 Windows 維運手冊
+# Windows 維運手冊
 
 ## 中華電信浮動 IP 上線
 
@@ -34,6 +34,8 @@ Get-Service course-booking-api, cloudflared-tunnel
 Invoke-RestMethod https://booking.example.com/health/ready
 ```
 
+若已設定 `HEALTH_WRITER_TOKEN`，以下切換步驟中的 `/health/writer` 請從主機本機檢查，並以 `X-Health-Token` 標頭帶入由受保護位置讀取的 token。驗證遭拒會回傳 403，租約無法寫入時回傳 503。
+
 兩個服務都以 LocalService 延遲自動啟動，連續失敗時分別等候 15、60、120 秒重啟，第四次停止自動重試。檢查 Windows 事件檢視器及部署目錄的 `logs`，排除問題後手動啟動。日誌會依大小和日期輪替，舊檔會壓縮。例行檢查磁碟用量及歸檔。維護時先停 Tunnel 再停 API。要移除服務，在停止後以同名執行檔執行 `uninstall`。
 
 主機、光纖數據機與路由器都接上 UPS。設定 UPS 電量不足時有序關機，在 BIOS／UEFI 設定市電復原後自動開機，並實測一次換電與重新開機。常駐主機在接電時關閉睡眠與休眠，可保留螢幕自動關閉。以系統管理員 PowerShell 執行下列指令。[Windows powercfg](https://learn.microsoft.com/en-us/windows-hardware/design/device-experiences/powercfg-command-line-options)
@@ -44,6 +46,18 @@ powercfg.exe /hibernate off
 ```
 
 ## 每日備份與每月還原演練
+
+### 安裝 Windows PostgreSQL 18 用戶端工具
+
+本專案鎖定的 Windows x64 內嵌 PostgreSQL 18 套件含伺服器執行檔，沒有 `pg_dump.exe` 與 `pg_restore.exe`。內嵌庫請搭配 PostgreSQL 18 用戶端。在 PostgreSQL 官網選 Windows x64 安裝程式的命令列工具，或從 EDB 下載 18.x Windows x64 ZIP、確認 SHA-256 後解壓到例如 `C:\ProgramData\PostgreSQL18`。保留同一套發行檔的 DLL，把解壓後 `pgsql\bin` 加入執行備份及演練帳號的 PATH。使用該身分開新工作階段，執行 `where.exe pg_dump`、`where.exe pg_restore` 與兩支程式的 `--version`，確認優先找到預期版本。[PostgreSQL Windows](https://www.postgresql.org/download/windows/) · [EDB Windows 二進位檔](https://www.enterprisedb.com/download-postgresql-binaries)
+
+### 保護環境檔與備份的 NTFS 權限
+
+1. 以系統管理員開啟 `.env` 的「內容 → 安全性 → 進階」，先加入 Administrators、SYSTEM 的完全控制，以及 API 服務身分 LocalService 的讀取。保留實際需要管理設定的帳號，再停用繼承並移除不需要的項目（包含一般使用者群組）。若排程使用獨立的 `backup.env`，只給排程身分讀取該檔，並在檔內提供備份所需的連線及密語。
+2. 對 `.local-backups` 或指定的 `BACKUP_DIR` 預先建立目錄並設定 ACL。Administrators、SYSTEM 保留完全控制，排程身分需有「修改」以寫入、改名和輪替，還原或異地複製帳號只需讀取。將目錄權限套用到子目錄與檔案，檢查既有備份是否仍有多餘的明確授權。
+3. 執行 `icacls.exe .env` 和 `icacls.exe .local-backups` 檢查授權，替換為實際路徑。重啟 API，並以工作排程器的實際身分執行一次備份，確認可讀必要設定及寫入受限目錄。[Microsoft icacls](https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/icacls)
+
+### 定期執行
 
 1. 安裝與來源同主版本的 PostgreSQL 用戶端工具，把 `pg_dump.exe` 和 `pg_restore.exe` 所在的 `bin` 加到排程帳號可用的 PATH。腳本優先查 PATH，再找 Windows x64 內嵌套件的 `native\bin`。若套件只帶伺服器執行檔，需另裝用戶端工具。[PostgreSQL Windows 下載](https://www.postgresql.org/download/windows/)
 2. 以排程帳號提供 `BACKUP_PASSPHRASE`。可使用專供該帳號讀取、由 NTFS ACL 保護的外部環境檔，以下以 `C:\ProgramData\CourseBooking\backup.env` 為例。產生高熵密語，在異地密碼庫另存一份。備份連向 `DATABASE_URL`，未設定時使用 `.local-pg-key` 及 `PG_DEV_PORT`（預設 55432）連到已啟動的內嵌庫。外部庫可在排程環境檔提供專用唯讀備份帳號的 URL，確認能讀取整庫所需資料。預設輸出至 `.local-backups/` 並保留 30 組，可用 `BACKUP_DIR` 和 `BACKUP_KEEP` 覆寫。
@@ -59,7 +73,11 @@ node --env-file=C:\ProgramData\CourseBooking\backup.env scripts/restore-verify.m
 node --env-file=C:\ProgramData\CourseBooking\backup.env scripts/restore-verify.mjs --restore $manifest
 ```
 
-`--restore` 在系統暫存目錄建立新 PostgreSQL 叢集，綁定獨立 loopback 埠，核對使用者、預約、訂單、付款、課卡、課卡流水、分錄及寫入租約等表的列數。解密暫存檔和叢集會在結束時清理，演練主機的暫存磁碟應啟用 BitLocker 且保留足夠空間。若程序遭強制終止，先確認該次 `booking-restore-*` 臨時叢集已停止，再清理殘留目錄。演練所用內嵌庫為 PostgreSQL 18。若來源較新或用了內嵌套件沒有的擴充，還原演練需另備與來源相容的隔離環境。邏輯備份以單一資料庫為單位，另行保管角色／權限、部署設定和資料庫服務商的時間點還原資訊。[pg_dump](https://www.postgresql.org/docs/18/app-pgdump.html) · [pg_restore](https://www.postgresql.org/docs/18/app-pgrestore.html)
+`--restore` 在暫存目錄建立 PostgreSQL 18，綁定獨立 loopback 埠。它對照已驗證備份中的 COPY 資料與還原後所有 `public` 表列數，包含存在的班課、梯次、薪資、並行對帳、外部身分與退款表，並另行比對 manifest 既有的九張核心表列數。
+
+列數通過後，在還原庫的唯讀快照重跑應用程式六大帳務規則 `CARD_BALANCE`、`BOOKING`、`DEFERRED`、`ORDER_BANK`、`PAYROLL`、`HASH_CHAIN`。涵蓋課卡雜湊鏈及餘額守恆、分錄借貸平衡、`AVAILABLE`／`RESERVED` 餘額一致性等。任何列數、帳務差異或規則無法執行都回傳結束碼 1。保留異常規則、識別碼及金額差異，交由財務和維運查證。舊備份若缺少新版規則需要的結構，先以對應備份版本的系統核驗，並另行安排升級演練。
+
+解密暫存檔和叢集會在結束時清理，演練主機的暫存磁碟應啟用 BitLocker 且保留足夠空間。若程序遭強制終止，先確認該次 `booking-restore-*` 臨時叢集已停止，再清理殘留目錄。若來源較新或使用內嵌套件沒有的擴充，請另備相容的隔離環境。邏輯備份以單一資料庫為單位，另行保管角色／權限、部署設定和資料庫服務商的時間點還原資訊。[pg_dump](https://www.postgresql.org/docs/18/app-pgdump.html) · [pg_restore](https://www.postgresql.org/docs/18/app-pgrestore.html)
 
 ## 切換外部或雲端 PostgreSQL
 

@@ -278,7 +278,7 @@ export function catalog(route: Route) {
   for (const table of ["teachers", "students"]) {
     route("GET", "/admin/" + table, "ADMIN", empty, async ({ s }) =>
       s.rows(
-        "select a.*,u.email,u.phone,u.status from " +
+        "select a.*,u.email,u.phone,u.status,array(select r.code from user_roles ur join roles r on r.id=ur.role_id where ur.user_id=u.id order by r.code) roles from " +
           table +
           " a join users u on a.user_id=u.id where u.status<>'ARCHIVED'",
       ),

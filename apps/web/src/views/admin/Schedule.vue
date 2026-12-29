@@ -13,7 +13,7 @@ import { useCommand } from '../../lib/commands'
 import { matchesRoom, minuteLabel, roomName, roomOptions, type CalendarSlot } from '../../lib/calendar'
 import { dateTime, decimalToMinor, localInput, points, statusLabel, today } from '../../lib/format'
 import { dateTimeField, decimal, integer, option, options, reason, select, textField, type Field, type FormState } from '../../lib/forms'
-import { useAction } from '../../lib/state'
+import { allowed, useAction } from '../../lib/state'
 
 const sections = [
   { key: 'sessions', label: '開課場次' }, { key: 'series', label: '週期排程' }, { key: 'courses', label: '課程' }, { key: 'rooms', label: '教室' },
@@ -388,7 +388,7 @@ function autoCancel() {
       <label class="calendar-filter"><span>篩選教室</span><select v-model="roomFilter"><option value="">所有教室</option><option v-for="room in roomChoices" :key="room.id" :value="room.id">{{ room.name }}</option></select></label>
       <button type="button" class="primary small" :disabled="busy" @click="openSeriesModal">＋ 週期開課</button>
       <button type="button" class="secondary small" :disabled="busy" @click="reloadOptions">重新整理</button>
-      <button type="button" class="secondary small" :disabled="busy" @click="autoCancel">執行人數不足檢查</button>
+      <button v-if="allowed('/admin/sessions/auto-cancel', 'POST')" type="button" class="secondary small" :disabled="busy" @click="autoCancel">執行人數不足檢查</button>
     </template>
     <template #list>
       <DataTable :rows="visible.map(item => ({ ...item, scheduled_name: teacherName(item.scheduled_teacher_id), teacher_name: teacherName(item.actual_teacher_id) }))" :columns="configs.sessions.columns">
@@ -406,7 +406,7 @@ function autoCancel() {
     </div>
     <DataTable :rows="seriesRows" :columns="{ course_name: '課程', teacher_name: '老師', room_label: '教室', weekdays_label: '重複星期', time_label: '時間與時長', range_label: '日期區間', progress_label: '未來／總場次', status: '狀態' }" empty="目前沒有週期排程">
       <template #actions="{ row }">
-        <button v-if="(row as SessionSeries).active" type="button" class="danger small" @click="cancelSeriesFuture(row as SessionSeries)">停用並取消未來場次</button>
+        <button v-if="(row as SessionSeries).active && allowed('/admin/session-series/account/cancel-future', 'POST')" type="button" class="danger small" @click="cancelSeriesFuture(row as SessionSeries)">停用並取消未來場次</button>
       </template>
     </DataTable>
   </section>
@@ -502,7 +502,7 @@ function autoCancel() {
     <div v-if="!['CANCELLED', 'COMPLETED'].includes(detail.status)" class="actions end">
       <button type="button" class="primary" @click="editSession(detail)">編輯場次</button>
       <button type="button" class="secondary" @click="substitute(detail, reloadOptions)">指派代課</button>
-      <button type="button" class="danger" @click="cancel(detail, reloadOptions)">停課退點</button>
+      <button v-if="allowed('/admin/sessions/' + detail.id + '/cancel', 'POST')" type="button" class="danger" @click="cancel(detail, reloadOptions)">停課退點</button>
     </div>
     <section v-if="detail.status !== 'CANCELLED'" class="stack" style="border-top: 1px solid var(--line); padding-top: 12px;">
       <div class="section-head"><h3>學員名單與代點名／完課</h3><button type="button" class="secondary small" :disabled="detailRosterAction.busy.value" @click="loadDetailStudents(detail.id)">重整名單</button></div>

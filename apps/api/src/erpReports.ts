@@ -1,3 +1,4 @@
+import { allocate } from "@booking/shared";
 import { z, date, fail, type Route, type Sql } from "./core.ts";
 
 export type AccountCategory =
@@ -315,21 +316,27 @@ export function erpReports(route: Route) {
     "GET",
     "/admin/erp/income-statement",
     "ADMIN",
-    rangeSchema,
+    rangeSchema.safeExtend({
+      basis: z.enum(["POSTING", "SERVICE"]).default("POSTING"),
+    }),
     async ({ s }, b) => {
       const { from, to } = await resolveDateRange(s, b);
       const row = await s.one(
-        `with rev as (
+        `with revenue as (
+           select e.kind,l.credit_minor-l.debit_minor amount
+           from journal_entries e join journal_lines l on l.entry_id=e.id
+           where $3='POSTING' and l.account='REVENUE' and e.posting_date between $1::date and $2::date
+           union all
+           select b.status,b.value_charged_minor from bookings b join class_sessions a on a.id=b.session_id
+           where $3='SERVICE' and b.status in ('ATTENDED','NO_SHOW','LATE_CANCEL')
+             and (a.starts_at at time zone 'Asia/Taipei')::date between $1::date and $2::date
+         ), rev as (
            select
-             coalesce(sum(l.credit_minor - l.debit_minor), 0) as recognized_revenue_minor,
-             coalesce(sum(l.credit_minor - l.debit_minor) filter (where e.kind = 'ATTENDED'), 0) as attended_revenue_minor,
-             coalesce(sum(l.credit_minor - l.debit_minor) filter (where e.kind = 'NO_SHOW'), 0) as no_show_revenue_minor,
-             coalesce(sum(l.credit_minor - l.debit_minor) filter (where e.kind = 'LATE_CANCEL'), 0) as late_cancel_revenue_minor
-           from journal_entries e
-           join journal_lines l on l.entry_id = e.id
-           where l.account = 'REVENUE'
-             and e.posting_date >= $1::date
-             and e.posting_date <= $2::date
+             coalesce(sum(amount),0) recognized_revenue_minor,
+             coalesce(sum(amount) filter(where kind='ATTENDED'),0) attended_revenue_minor,
+             coalesce(sum(amount) filter(where kind='NO_SHOW'),0) no_show_revenue_minor,
+             coalesce(sum(amount) filter(where kind='LATE_CANCEL'),0) late_cancel_revenue_minor
+           from revenue
          ),
          sess_cost as (
            select
@@ -342,7 +349,13 @@ export function erpReports(route: Route) {
          ),
          base_adj as (
            select
-             coalesce(sum(i.amount_minor), 0) as teacher_base_and_adj_minor
+             coalesce(sum(i.amount_minor) filter(where i.item_type='ADJUSTMENT'
+               and r.period_end-1 between $1::date and $2::date),0) adjustments,
+             json_agg(json_build_object('amount',i.amount_minor::text,
+               'start',greatest($1::date,r.period_start)-r.period_start,
+               'end',least($2::date+1,r.period_end)-r.period_start,
+               'days',r.period_end-r.period_start))
+               filter(where i.item_type in ('BASE','BASE_SALARY')) base_items
            from payroll_items i
            join payroll_statements st on st.id = i.statement_id
            join payroll_runs r on r.id = st.run_id and r.revision = st.revision
@@ -379,7 +392,7 @@ export function erpReports(route: Route) {
            rev.no_show_revenue_minor,
            rev.late_cancel_revenue_minor,
            sess_cost.teacher_session_cost_minor,
-           base_adj.teacher_base_and_adj_minor,
+           base_adj.adjustments,base_adj.base_items,
            sales_cf.gross_sales_subtotal_minor,
            sales_cf.coupon_discount_minor,
            sales_cf.net_cash_in_minor,
@@ -390,6 +403,7 @@ export function erpReports(route: Route) {
          from rev, sess_cost, base_adj, sales_cf, payroll_cf`,
         from,
         to,
+        b.basis,
       );
 
       const recognizedRevenue = toBigInt(row.recognized_revenue_minor);
@@ -400,7 +414,18 @@ export function erpReports(route: Route) {
         recognizedRevenue - attendedRevenue - noShowRevenue - lateCancelRevenue;
 
       const teacherSessionCost = toBigInt(row.teacher_session_cost_minor);
-      const teacherBaseAndAdj = toBigInt(row.teacher_base_and_adj_minor);
+      let teacherBaseAndAdj = toBigInt(row.adjustments);
+      let prorated = false;
+      for (const item of row.base_items ?? []) {
+        // Differences of cumulative integer allocations preserve every cent
+        // when individually queried dates are added back together.
+        const amount = toBigInt(item.amount),
+          days = BigInt(item.days);
+        const through = (n: number) =>
+          n === 0 ? 0n : allocate(amount, BigInt(n), days);
+        teacherBaseAndAdj += through(item.end) - through(item.start);
+        prorated ||= item.start > 0 || item.end < item.days;
+      }
       const totalPayrollCost = teacherSessionCost + teacherBaseAndAdj;
       const grossProfit = recognizedRevenue - totalPayrollCost;
       const grossMarginBps = ratioBps(grossProfit, recognizedRevenue);
@@ -415,6 +440,8 @@ export function erpReports(route: Route) {
       return {
         from,
         to,
+        basis: b.basis,
+        base_salary_prorated: prorated,
         recognized_revenue_minor: recognizedRevenue.toString(),
         attended_revenue_minor: attendedRevenue.toString(),
         no_show_revenue_minor: noShowRevenue.toString(),

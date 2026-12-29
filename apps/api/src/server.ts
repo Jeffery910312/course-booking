@@ -1,4 +1,6 @@
 import Fastify from "fastify";
+import { timingSafeEqual } from "node:crypto";
+import { isIP } from "node:net";
 import cookie from "@fastify/cookie";
 import limits from "@fastify/rate-limit";
 import spa from "@fastify/static";
@@ -44,6 +46,108 @@ import { refunds } from "./refunds.ts";
 
 const LOGIN_WINDOW_MS = 15 * 60 * 1000;
 const LOGIN_MAX_FAILURES = 8;
+const management = [
+  "ADMIN",
+  "OPS_ADMIN",
+  "FINANCE_ADMIN",
+  "SYSTEM_ADMIN",
+] as const;
+const roleCode = z.enum([...management, "TEACHER", "STUDENT"]);
+const operations = new Set([
+  "courses",
+  "rooms",
+  "sessions",
+  "session-series",
+  "cohorts",
+  "special-classes",
+  "students",
+  "teachers",
+  "availability",
+  "time-offs",
+  "price-rules",
+  "announcements",
+  "claims",
+  "notifications",
+]);
+const financialReads = new Set([
+  "pay-rules",
+  "payroll-runs",
+  "payroll-statements",
+  "accounting",
+  "accounting-periods",
+  "erp",
+  "reconciliation-runs",
+  "refunds",
+  "bank",
+  "orders",
+  "cards",
+  "card-plans",
+  "coupons",
+  "ledger",
+]);
+const systemResources = new Set([
+  "users",
+  "audit-logs",
+  "parallel",
+  "migrations",
+  "line",
+]);
+
+function canManage(
+  roles: string[],
+  path: string,
+  write: boolean,
+  finance: boolean,
+) {
+  if (roles.includes("ADMIN")) return true;
+  // Match the registered route template, never a user-provided URL prefix.
+  const resource = path.startsWith("/admin/") ? path.split("/")[2] : "";
+  if (
+    roles.includes("SYSTEM_ADMIN") &&
+    (path === "/ops/status" || systemResources.has(resource))
+  )
+    return true;
+  if (
+    roles.includes("FINANCE_ADMIN") &&
+    (finance || (!write && financialReads.has(resource)))
+  )
+    return true;
+  return (
+    roles.includes("OPS_ADMIN") &&
+    !finance &&
+    (operations.has(resource) || path === "/admin/line/status")
+  );
+}
+
+function loopback(ip: string) {
+  const addr = ip.toLowerCase().replace(/^::ffff:/, "");
+  return addr === "::1" || (isIP(addr) === 4 && addr.startsWith("127."));
+}
+
+// Changing a password or issuing a claim can grant the target's privileges.
+// Serialize these operations with role changes on the same user.
+async function lockManagedUser(
+  s: Sql,
+  ref: string,
+  actorRoles: readonly string[],
+) {
+  const target = await s.one(
+    "select id from users where id=$1 and status<>'ARCHIVED' for update",
+    ref,
+  );
+  const old = await s.one(
+    `select u.id,t.id teacher_id,d.id student_id,
+       array(select r.code from user_roles ur join roles r on r.id=ur.role_id where ur.user_id=u.id) roles
+     from users u left join teachers t on t.user_id=u.id left join students d on d.user_id=u.id where u.id=$1`,
+    target.id,
+  );
+  if (!actorRoles.includes("ADMIN")) {
+    owned(!old.roles.includes("ADMIN"));
+    if (!actorRoles.includes("SYSTEM_ADMIN"))
+      owned(!old.roles.includes("SYSTEM_ADMIN"));
+  }
+  return old;
+}
 const loginFailures = new Map<string, { count: number; resetAt: number }>();
 
 export function resetLoginFailures() {
@@ -101,6 +205,21 @@ export async function build() {
     sameSite: "lax" as const,
     secure,
   };
+  if (process.env.NODE_ENV !== "test" || process.env.LOG_REQUESTS === "true") {
+    app.addHook("onResponse", async (req, reply) => {
+      if (reply.statusCode < 400 && reply.elapsedTime <= 1000) return;
+      const ip = clientIp(req);
+      console.log(
+        JSON.stringify({
+          method: req.method,
+          url: req.routeOptions.url ?? "<unmatched>",
+          status: reply.statusCode,
+          ms: Math.round(reply.elapsedTime),
+          ip: isIP(ip) ? ip : null,
+        }),
+      );
+    });
+  }
   app.addHook("onSend", async (_req, reply, payload) => {
     reply.header("x-content-type-options", "nosniff");
     reply.header("x-frame-options", "DENY");
@@ -150,7 +269,6 @@ export async function build() {
       });
     if (err.statusCode >= 400 && err.statusCode < 500)
       return reply.code(err.statusCode).send({ error: "INVALID" });
-    console.error(req.id, err.code, err.stack?.split("\n").slice(1, 4));
     return reply.code(500).send({ error: "INTERNAL" });
   });
   app.get("/health/live", async () => ({ ok: true }));
@@ -174,7 +292,26 @@ export async function build() {
     } catch {}
     return reply.code(503).send({ ok: false });
   });
-  app.get("/health/writer", async (_, reply) => {
+  app.get("/health/writer", async (req, reply) => {
+    reply.header("cache-control", "no-store");
+    const token = process.env.HEALTH_WRITER_TOKEN;
+    const provided = req.headers["x-health-token"];
+    if (
+      token &&
+      (typeof provided !== "string" ||
+        !timingSafeEqual(
+          Buffer.from(digest(token)),
+          Buffer.from(digest(provided)),
+        ))
+    )
+      return reply.code(403).send({ ok: false });
+    if (
+      process.env.RESTRICT_WRITER_HEALTH === "true" &&
+      (!loopback(req.socket.remoteAddress ?? "") ||
+        !loopback(clientIp(req)) ||
+        !loopback(req.ip))
+    )
+      return reply.code(403).send({ ok: false });
     try {
       return await tx(async () => ({ ok: true }));
     } catch {
@@ -213,10 +350,9 @@ export async function build() {
             if (!record) fail("UNAUTHORIZED", 401);
             const { csrf, password_hash, ...u } = record;
             if (!anon) {
-              if (access !== "ANY")
-                owned(
-                  u.roles.includes(access === "FINANCE" ? "ADMIN" : access),
-                );
+              if (access === "FINANCE" || access === "ADMIN")
+                owned(canManage(u.roles, path, write, access === "FINANCE"));
+              else if (access !== "ANY") owned(u.roles.includes(access));
               if (write && csrf !== r.headers["x-csrf-token"])
                 fail("CSRF", 403);
               if (access === "FINANCE" && write) {
@@ -228,6 +364,16 @@ export async function build() {
                   fail("REAUTH", 403);
               }
             }
+            if (
+              ref &&
+              !u.roles.includes("ADMIN") &&
+              [
+                "/admin/users/:id/reset-password",
+                "/admin/users/:id/status",
+                "/admin/claims/:id/issue",
+              ].includes(path)
+            )
+              await lockManagedUser(s, ref, u.roles);
             const key = r.headers["idempotency-key"];
             const request_hash = digest(json([method, r.url, b]));
             if (keyed) {
@@ -248,6 +394,12 @@ export async function build() {
               if (prev) {
                 if (prev.request_hash !== request_hash)
                   fail("IDEMPOTENCY_CONFLICT");
+                if (
+                  path === "/admin/sessions/:id/complete" &&
+                  !u.roles.includes("ADMIN") &&
+                  !u.roles.includes("FINANCE_ADMIN")
+                )
+                  return { session_id: prev.response.session_id, status: "COMPLETED" };
                 return prev.response;
               }
             }
@@ -324,10 +476,7 @@ export async function build() {
       // Step 1: read-only lookup outside write transaction
       const row = await tx(
         (s) =>
-          s.maybe(
-            profile + " where u.email=$1 and u.status='ACTIVE'",
-            b.email,
-          ),
+          s.maybe(profile + " where u.email=$1 and u.status='ACTIVE'", b.email),
         false,
       );
 
@@ -365,7 +514,9 @@ export async function build() {
           ip: clientIp(r),
           epoch: epoch(),
           reason: "/auth/login",
-          detail: { request_hash: digest(json(["POST", r.url, { email: b.email }])) },
+          detail: {
+            request_hash: digest(json(["POST", r.url, { email: b.email }])),
+          },
         });
       }, true);
 
@@ -395,10 +546,7 @@ export async function build() {
       reply.header("cache-control", "no-store");
       const b = changePasswordBody.parse(r.body ?? {});
       const key = r.headers["idempotency-key"];
-      if (
-        typeof key !== "string" ||
-        !/^[-A-Za-z0-9_.:]{8,128}$/.test(key)
-      ) {
+      if (typeof key !== "string" || !/^[-A-Za-z0-9_.:]{8,128}$/.test(key)) {
         fail("IDEMPOTENCY_REQUIRED", 400);
       }
       const sidHash = digest(r.cookies.sid || "");
@@ -514,6 +662,49 @@ export async function build() {
 
   route(
     "POST",
+    "/admin/users/:id/roles",
+    "FINANCE",
+    z.strictObject({ roles: z.array(roleCode).min(1), reason: str }),
+    async (c, b) => {
+      const { s, ref, u } = c;
+      const target = await lockManagedUser(s, ref, u.roles);
+      const roles = new Set<string>(b.roles);
+      if (target.id === u.id)
+        ensure(
+          management.some((role) => roles.has(role)),
+          "CANNOT_REMOVE_SELF_ADMIN",
+        );
+      // Management changes must not detach a teacher or student from their profile.
+      for (const role of ["TEACHER", "STUDENT"]) {
+        if (target.roles.includes(role)) roles.add(role);
+        if (roles.has(role))
+          ensure(
+            role === "TEACHER" ? target.teacher_id : target.student_id,
+            "MISSING_PROFILE",
+          );
+      }
+      const actorRoles: readonly string[] = u.roles;
+      if (!actorRoles.includes("ADMIN")) {
+        owned(!roles.has("ADMIN"));
+        if (!actorRoles.includes("SYSTEM_ADMIN"))
+          owned(!roles.has("SYSTEM_ADMIN"));
+      }
+      c.before = { id: target.id, roles: target.roles };
+      await s.rows(
+        "delete from user_roles where user_id=$1 and role_id in (select id from roles where code=any($2::text[]))",
+        target.id,
+        management,
+      );
+      await s.rows(
+        "insert into user_roles(user_id,role_id) select $1,id from roles where code=any($2::text[]) on conflict do nothing",
+        target.id,
+        [...roles],
+      );
+      return { id: target.id, roles: [...roles] };
+    },
+  );
+  route(
+    "POST",
     "/admin/users/:id/reset-password",
     "FINANCE",
     z.strictObject({ reason: str }),
@@ -547,7 +738,10 @@ export async function build() {
     }),
     async (c, b) => {
       const { s, ref, u } = c;
-      ensure(ref !== u.id || b.status === "ACTIVE", "CANNOT_SUSPEND_SELF");
+      ensure(
+        ref.toLowerCase() !== u.id || b.status === "ACTIVE",
+        "CANNOT_SUSPEND_SELF",
+      );
       const old = await s.one(
         "select id,email,status from users where id=$1 and status in ('ACTIVE','SUSPENDED') for update",
         ref,

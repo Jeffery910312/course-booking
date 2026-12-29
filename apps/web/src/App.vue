@@ -5,14 +5,15 @@ import { ChevronRight, Menu, WifiOff, X } from 'lucide-vue-next'
 import type { Role } from '@booking/shared'
 import { get, maintenance, resetPreview } from './api/client'
 import { statusLabel } from './lib/format'
-import { navigation } from './lib/navigation'
+import { managementRoles } from './lib/permissions'
+import { adminNavigation, navigation } from './lib/navigation'
 import ReauthModal from './components/ReauthModal.vue'
 import ThemeCycle from './components/ThemeCycle.vue'
-import { defaultPath } from './lib/state'
+import { defaultPath, user } from './lib/state'
 
 const route = useRoute()
 const role = computed(() => route.meta.role as Role | undefined)
-const links = computed(() => role.value ? navigation[role.value] : [])
+const links = computed(() => role.value === 'ADMIN' ? adminNavigation(user.value?.roles ?? []) : role.value ? navigation[role.value] : [])
 const active = computed(() => links.value.find(item => item.path === route.path) ?? links.value[0])
 const drawer = ref(false)
 const demo = import.meta.env.VITE_DEMO_MODE === 'true'
@@ -66,7 +67,7 @@ onUnmounted(() => {
           <span v-else class="top-location">管理後台 <ChevronRight :size="14" /> {{ active?.name }}</span>
           <div class="topbar-actions">
             <ThemeCycle />
-            <RouterLink class="role-pill" :to="role === 'ADMIN' ? '/admin/account' : links[4].path">{{ statusLabel(role) }}視角</RouterLink>
+            <RouterLink class="role-pill" :to="role === 'ADMIN' ? '/admin/account' : links[4].path">{{ statusLabel(role === 'ADMIN' ? managementRoles.find(value => user?.roles.includes(value)) ?? role : role) }}視角</RouterLink>
           </div>
         </div>
       </header>

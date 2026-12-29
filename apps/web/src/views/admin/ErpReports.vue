@@ -54,6 +54,7 @@ const ledgerKind = ref('')
 const ledgerLimit = ref(200)
 
 const trialBalance = ref<ErpTrialBalance>()
+const basis = ref<'POSTING' | 'SERVICE'>('POSTING')
 const incomeStatement = ref<ErpIncomeStatement>()
 const rollforward = ref<ErpDeferredRollforward>()
 const aging = ref<ErpAging>()
@@ -104,7 +105,7 @@ function load() {
     if (tab.value === 'trial-balance') {
       trialBalance.value = await get<ErpTrialBalance>('/admin/erp/trial-balance' + queryString())
     } else if (tab.value === 'income-statement') {
-      incomeStatement.value = await get<ErpIncomeStatement>('/admin/erp/income-statement' + queryString())
+      incomeStatement.value = await get<ErpIncomeStatement>('/admin/erp/income-statement' + queryString({ basis: basis.value }))
     } else if (tab.value === 'deferred-rollforward') {
       rollforward.value = await get<ErpDeferredRollforward>('/admin/erp/deferred-rollforward' + queryString())
     } else if (tab.value === 'aging') {
@@ -355,12 +356,16 @@ onMounted(load)
   </section>
 
   <!-- 2. 損益與毛利表 -->
-  <section v-else-if="tab === 'income-statement' && incomeStatement" class="stack">
+  <section v-else-if="tab === 'income-statement'" class="stack">
+    <label>損益口徑<select v-model="basis" :disabled="busy" @change="incomeStatement = undefined; load()">
+      <option value="POSTING">會計過帳日</option><option value="SERVICE">實際授課日</option>
+    </select></label>
+    <template v-if="incomeStatement">
     <div class="panel stack">
       <div class="section-head">
         <div>
           <h2>損益與毛利表（Income Statement / P&amp;L）</h2>
-          <p class="quiet">期間：{{ incomeStatement.from }} ～ {{ incomeStatement.to }}</p>
+          <p class="quiet">期間：{{ incomeStatement.from }} ～ {{ incomeStatement.to }} · {{ incomeStatement.basis === 'SERVICE' ? '實際授課日' : '會計過帳日' }}</p>
         </div>
       </div>
       <div class="metrics">
@@ -379,7 +384,7 @@ onMounted(load)
             <tr><td>　其他認列收入</td><td class="num">{{ money(incomeStatement.other_revenue_minor) }}</td></tr>
             <tr class="total-row"><td>認列課程收入小計</td><td class="num">{{ money(incomeStatement.recognized_revenue_minor) }}</td></tr>
             <tr><td>　場次課酬快照</td><td class="num">{{ money(incomeStatement.teacher_session_cost_minor) }}</td></tr>
-            <tr><td>　底薪與薪資調整</td><td class="num">{{ money(incomeStatement.teacher_base_and_adj_minor) }}</td></tr>
+            <tr><td>　底薪與薪資調整 <small v-if="incomeStatement.base_salary_prorated" class="quiet">已按重疊天數比例分攤</small></td><td class="num">{{ money(incomeStatement.teacher_base_and_adj_minor) }}</td></tr>
             <tr class="total-row"><td>師資成本合計</td><td class="num">{{ money(incomeStatement.total_payroll_cost_minor) }}</td></tr>
             <tr class="total-row"><td>營業毛利（毛利率 {{ bpsPercent(incomeStatement.gross_margin_bps) }}）</td><td class="num">{{ money(incomeStatement.gross_profit_minor) }}</td></tr>
           </tbody>
@@ -400,6 +405,7 @@ onMounted(load)
         <div><small class="quiet">實際退款流出</small><strong>{{ money(incomeStatement.cash_flow_memo.refunds_paid_out_minor ?? '0') }}</strong></div>
       </div>
     </div>
+    </template>
   </section>
 
   <!-- 3. 預收款調節表 -->

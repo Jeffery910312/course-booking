@@ -7,6 +7,8 @@ import type { LineConfig } from '../api/types'
 import Feedback from '../components/Feedback.vue'
 import { authIssue, defaultPath, login, loginWithLine, useAction } from '../lib/state'
 
+import { liffAvailable, liffToken } from '../lib/liff'
+
 const route = useRoute()
 const demoMode = import.meta.env.VITE_DEMO_MODE === 'true'
 const router = useRouter()
@@ -43,12 +45,16 @@ const lineBanner = computed<{ tone: 'success' | 'warning' | 'error'; text: strin
     default: return null
   }
 })
-const showLineLogin = computed(() => demoMode || Boolean(lineConfig.value?.login_enabled))
+const showLineLogin = computed(() => demoMode || (Boolean(lineConfig.value?.login_enabled) || liffAvailable(lineConfig.value)))
 
 onMounted(async () => {
   if (route.path !== '/login') return
   try {
     lineConfig.value = await get<LineConfig>('/auth/line/config')
+    if (!demoMode && !lineParam.value && liffAvailable(lineConfig.value)) await run(async () => {
+      const token = await liffToken(lineConfig.value, true)
+      if (token && route.path === '/login') { await loginWithLine(token); await router.replace(defaultPath()) }
+    })
   } catch {
     lineConfig.value = undefined
   }
@@ -66,6 +72,8 @@ function startLineLogin() {
       await router.replace(defaultPath())
       return
     }
+    const token = await liffToken(lineConfig.value)
+    if (token) { await loginWithLine(token); await router.replace(defaultPath()); return }
     const { authorize_url } = await get<{ authorize_url: string }>('/auth/line/start?mode=login')
     if (new URL(authorize_url).origin !== 'https://access.line.me') {
       throw new Error('LINE 授權網址來源異常，已中止導向。')

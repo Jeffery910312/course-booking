@@ -4,6 +4,8 @@ import { read } from "./sales.ts";
 
 export type ParallelCheckStatus = "CLEAN" | "DRIFT_DETECTED";
 export type CompareClassification =
+  | "IDENTITY_CONFLICT"
+  | "VALUE_DRIFT"
   | "POINT_DRIFT"
   | "ONLY_IN_LEGACY"
   | "ONLY_IN_NEW"
@@ -40,6 +42,12 @@ export interface CompareItem {
   new_reserved_points: string;
   diff_points: string;
   legacy_rows_merged: number;
+  legacy_value_minor?: string;
+  new_value_minor?: string;
+  value_diff_minor?: string;
+  csv_line?: number;
+  legacy_id_student_id?: string;
+  email_student_id?: string;
 }
 
 interface NewStudentRecord {
@@ -51,15 +59,18 @@ interface NewStudentRecord {
   legacy_ids: string[];
   available_points: bigint;
   reserved_points: bigint;
+  available_value_minor: bigint;
+  reserved_value_minor: bigint;
 }
 
 interface LegacyAggregate {
-  key: string;
   matched_student: NewStudentRecord | null;
   legacy_id: string | null;
   email: string | null;
   name: string;
   legacy_points: bigint;
+  legacy_value_minor: bigint;
+  conflict?: { csv_line: number; legacy_id_student_id: string; email_student_id: string };
   rows_merged: number;
 }
 
@@ -67,20 +78,24 @@ const compareSchema = z.strictObject({
   csv: z.string().min(1),
   mapping: z.record(z.string(), str).default({}),
   points_scale: z.enum(["DECIMAL", "UNITS"]).default("DECIMAL"),
+  value_scale: z.enum(["TWD", "MINOR"]).default("TWD"),
   include_reserved: z.boolean().default(false),
   source: str.default("OMCEAN"),
   note: z.string().max(500).default(""),
 });
 
 const exportSchema = z.strictObject({
-  kind: z.enum(["students_balances", "upcoming_bookings", "recent_orders"]),
+  kind: z.enum(["students_balances", "students_cards_detail", "upcoming_bookings", "recent_orders"]),
+  limit: z.string().regex(/^[1-9]\d{0,4}$/).transform(Number).pipe(z.number().max(10000)).optional(),
 });
 
 const CLASSIFICATION_PRIORITY: Record<CompareClassification, number> = {
-  POINT_DRIFT: 1,
-  ONLY_IN_LEGACY: 2,
-  ONLY_IN_NEW: 3,
-  MATCHED: 4,
+  IDENTITY_CONFLICT: 1,
+  POINT_DRIFT: 2,
+  VALUE_DRIFT: 3,
+  ONLY_IN_LEGACY: 4,
+  ONLY_IN_NEW: 5,
+  MATCHED: 6,
 };
 
 function toBigInt(v: unknown): bigint {
@@ -136,6 +151,31 @@ function parsePoints(
     fail("INVALID", 400, `Line ${line}: negative ${field} not allowed`);
   }
   return value;
+}
+
+function valueFields(legacy: bigint, current: bigint) {
+  return {
+    legacy_value_minor: legacy.toString(),
+    new_value_minor: current.toString(),
+    value_diff_minor: (current - legacy).toString(),
+  };
+}
+
+function parseValue(row: Record<string, string>, prefix: "remaining" | "reserved", scale: "TWD" | "MINOR", line: number) {
+  const minor = prefix + "_value_minor";
+  const amount = prefix + "_value";
+  if (row[minor]?.trim() && row[amount]?.trim()) {
+    fail("INVALID", 400, "Line " + line + ": supply only one of " + minor + " and " + amount);
+  }
+  const field = row[minor]?.trim() || !(amount in row) ? minor : amount;
+  const raw = row[field]?.trim() ?? "";
+  if (!raw || (field !== minor && scale === "TWD")) {
+    return parsePoints(raw, "DECIMAL", line, field, prefix === "remaining");
+  }
+  if (!/^\d+$/.test(raw)) {
+    fail("INVALID", 400, "Line " + line + ": invalid integer minor units " + field);
+  }
+  return BigInt(raw);
 }
 
 function formatSummary(r: Record<string, any>): ParallelCheckSummary {
@@ -350,14 +390,20 @@ export function parallel(route: Route) {
     compareSchema,
     async ({ s, u }, b) => {
       const rawRows = read({ csv: b.csv, mapping: b.mapping });
+      const valueChecked = ["remaining_value", "remaining_value_minor"].some(
+        (key) => rawRows[0][key] !== undefined,
+      );
 
       const studentRows = await s.rows(
         `with card_sums as (
            select
              student_id,
-             coalesce(sum(balance_points) filter (where status in ('ACTIVE', 'PENDING_ACTIVATION')), 0) as available_points,
-             coalesce(sum(reserved_points) filter (where status in ('ACTIVE', 'PENDING_ACTIVATION')), 0) as reserved_points
+             sum(balance_points) as available_points,
+             sum(reserved_points) as reserved_points,
+             sum(available_value_minor) as available_value_minor,
+             sum(reserved_value_minor) as reserved_value_minor
            from student_cards
+           where status in ('ACTIVE', 'PENDING_ACTIVATION')
            group by student_id
          ),
          ext as (
@@ -378,12 +424,13 @@ export function parallel(route: Route) {
            ext.primary_legacy_id as legacy_id,
            coalesce(ext.legacy_ids, array[]::text[]) as legacy_ids,
            coalesce(cs.available_points, 0) as available_points,
-           coalesce(cs.reserved_points, 0) as reserved_points
+           coalesce(cs.reserved_points, 0) as reserved_points,
+           coalesce(cs.available_value_minor, 0) as available_value_minor,
+           coalesce(cs.reserved_value_minor, 0) as reserved_value_minor
          from students d
          join users u on u.id = d.user_id
          left join card_sums cs on cs.student_id = d.id
          left join ext on ext.student_id = d.id
-         where u.status <> 'ARCHIVED'
          order by d.id`,
         b.source,
       );
@@ -399,7 +446,11 @@ export function parallel(route: Route) {
           : [],
         available_points: toBigInt(r.available_points),
         reserved_points: toBigInt(r.reserved_points),
+        available_value_minor: toBigInt(r.available_value_minor),
+        reserved_value_minor: toBigInt(r.reserved_value_minor),
       }));
+      const newValue = (st: NewStudentRecord) =>
+        st.available_value_minor + (b.include_reserved ? st.reserved_value_minor : 0n);
 
       const byLegacyId = new Map<string, NewStudentRecord>();
       const byEmail = new Map<string, NewStudentRecord>();
@@ -448,10 +499,21 @@ export function parallel(route: Route) {
           ? remainingPts + reservedPts
           : remainingPts;
 
-        const matched =
-          (legacyIdRaw ? byLegacyId.get(legacyIdRaw) : undefined) ??
-          (emailRaw ? byEmail.get(emailRaw) : undefined) ??
-          null;
+        const rowValue = valueChecked
+          ? parseValue(row, "remaining", b.value_scale, line) +
+            (b.include_reserved ? parseValue(row, "reserved", b.value_scale, line) : 0n)
+          : 0n;
+        const legacyStudent = byLegacyId.get(legacyIdRaw);
+        const emailStudent = byEmail.get(emailRaw);
+        if (legacyStudent && emailStudent && legacyStudent.student_id !== emailStudent.student_id) {
+          aggregates.set("conflict:" + line, {
+            matched_student: null, legacy_id: legacyIdRaw, email: emailRaw, name: nameRaw,
+            legacy_points: rowPoints, legacy_value_minor: rowValue, rows_merged: 1,
+            conflict: { csv_line: line, legacy_id_student_id: legacyStudent.student_id, email_student_id: emailStudent.student_id },
+          });
+          continue;
+        }
+        const matched = [legacyStudent, emailStudent].find((st) => st && st.user_status !== "ARCHIVED") ?? null;
 
         let key: string;
         if (matched) {
@@ -471,18 +533,19 @@ export function parallel(route: Route) {
         const prev = aggregates.get(key);
         if (prev) {
           prev.legacy_points += rowPoints;
+          prev.legacy_value_minor += rowValue;
           prev.rows_merged += 1;
           if (!prev.legacy_id && legacyIdRaw) prev.legacy_id = legacyIdRaw;
           if (!prev.email && emailRaw) prev.email = emailRaw;
           if (!prev.name && nameRaw) prev.name = nameRaw;
         } else {
           aggregates.set(key, {
-            key,
             matched_student: matched,
             legacy_id: legacyIdRaw || matched?.legacy_id || null,
             email: emailRaw || matched?.email || null,
             name: nameRaw || matched?.name || "",
             legacy_points: rowPoints,
+            legacy_value_minor: rowValue,
             rows_merged: 1,
           });
         }
@@ -499,11 +562,16 @@ export function parallel(route: Route) {
       let driftCount = 0;
       let onlyLegacyCount = 0;
       let onlyNewCount = 0;
+      let valueDriftCount = 0;
+      let identityConflictCount = 0;
+      let legacyTotalValue = 0n;
+      let newTotalValue = 0n;
       let legacyTotalPoints = 0n;
       let newTotalPoints = 0n;
 
       for (const agg of aggregates.values()) {
         legacyTotalPoints += agg.legacy_points;
+        legacyTotalValue += agg.legacy_value_minor;
 
         if (agg.matched_student) {
           const st = agg.matched_student;
@@ -512,8 +580,12 @@ export function parallel(route: Route) {
             : st.available_points;
           newTotalPoints += newPts;
           const diff = newPts - agg.legacy_points;
+          const currentValue = valueChecked ? newValue(st) : 0n;
+          newTotalValue += currentValue;
+          const valueDiff = currentValue - agg.legacy_value_minor;
           const classification: CompareClassification =
-            diff === 0n ? "MATCHED" : "POINT_DRIFT";
+            diff !== 0n ? "POINT_DRIFT" : valueDiff !== 0n ? "VALUE_DRIFT" : "MATCHED";
+          if (classification === "VALUE_DRIFT") valueDriftCount++;
           if (classification === "MATCHED") matchedCount++;
           else driftCount++;
 
@@ -530,17 +602,19 @@ export function parallel(route: Route) {
               new_reserved_points: st.reserved_points.toString(),
               diff_points: diff.toString(),
               legacy_rows_merged: agg.rows_merged,
+              ...(valueChecked ? valueFields(agg.legacy_value_minor, currentValue) : {}),
             },
-            absDiff: absBigInt(diff),
+            absDiff: absBigInt(classification === "VALUE_DRIFT" ? valueDiff : diff),
             legacyPoints: agg.legacy_points,
             newPoints: newPts,
           });
         } else {
-          onlyLegacyCount++;
+          if (agg.conflict) identityConflictCount++;
+          else onlyLegacyCount++;
           const diff = -agg.legacy_points;
           rawItems.push({
             item: {
-              classification: "ONLY_IN_LEGACY",
+              classification: agg.conflict ? "IDENTITY_CONFLICT" : "ONLY_IN_LEGACY",
               student_id: null,
               legacy_id: agg.legacy_id,
               email: agg.email,
@@ -551,6 +625,10 @@ export function parallel(route: Route) {
               new_reserved_points: "0",
               diff_points: diff.toString(),
               legacy_rows_merged: agg.rows_merged,
+              ...agg.conflict,
+              ...(valueChecked
+                ? (agg.conflict ? { legacy_value_minor: agg.legacy_value_minor.toString() } : valueFields(agg.legacy_value_minor, 0n))
+                : {}),
             },
             absDiff: absBigInt(diff),
             legacyPoints: agg.legacy_points,
@@ -560,11 +638,13 @@ export function parallel(route: Route) {
       }
 
       for (const st of newStudents) {
-        if (matchedStudentIds.has(st.student_id)) continue;
+        if (st.user_status === "ARCHIVED" || matchedStudentIds.has(st.student_id)) continue;
         const newPts = b.include_reserved
           ? st.available_points + st.reserved_points
           : st.available_points;
-        if (newPts === 0n) continue;
+        const currentValue = valueChecked ? newValue(st) : 0n;
+        if (newPts === 0n && currentValue === 0n) continue;
+        newTotalValue += currentValue;
 
         onlyNewCount++;
         newTotalPoints += newPts;
@@ -581,6 +661,7 @@ export function parallel(route: Route) {
             new_reserved_points: st.reserved_points.toString(),
             diff_points: newPts.toString(),
             legacy_rows_merged: 0,
+            ...(valueChecked ? valueFields(0n, currentValue) : {}),
           },
           absDiff: newPts,
           legacyPoints: 0n,
@@ -606,13 +687,14 @@ export function parallel(route: Route) {
       });
 
       const items = rawItems.map((x) => x.item);
-      const totalLegacyStudents = matchedCount + driftCount + onlyLegacyCount;
+      const totalLegacyStudents = matchedCount + driftCount + onlyLegacyCount + identityConflictCount;
       const totalNewStudents = matchedCount + driftCount + onlyNewCount;
       const pointsDiff = newTotalPoints - legacyTotalPoints;
       const status: ParallelCheckStatus =
         driftCount === 0 &&
         onlyLegacyCount === 0 &&
         onlyNewCount === 0 &&
+        identityConflictCount === 0 &&
         pointsDiff === 0n
           ? "CLEAN"
           : "DRIFT_DETECTED";
@@ -620,10 +702,17 @@ export function parallel(route: Route) {
       const report = {
         options: {
           points_scale: b.points_scale,
+          value_scale: b.value_scale,
           include_reserved: b.include_reserved,
           source: b.source,
           csv_row_count: rawRows.length,
         },
+        value_checked: valueChecked,
+        value_drift_count: valueDriftCount,
+        identity_conflict_count: identityConflictCount,
+        legacy_total_value_minor: legacyTotalValue.toString(),
+        new_total_value_minor: newTotalValue.toString(),
+        value_diff_minor: (newTotalValue - legacyTotalValue).toString(),
         items,
       };
 
@@ -765,6 +854,47 @@ export function parallel(route: Route) {
             formatUnits(toBigInt(r.reserved_points)),
             formatUnits(toBigInt(r.deferred_value_minor)),
             String(r.earliest_expiry),
+          ]),
+        };
+      }
+
+      if (b.kind === "students_cards_detail") {
+        const limit = b.limit ?? 5000;
+        const rows = await s.rows(
+          `select c.id, d.name, u.email,
+             coalesce(ext.legacy_id, '') as legacy_id,
+             coalesce(c.plan_snapshot->>'name', '') as plan_name,
+             coalesce(c.plan_snapshot->>'category', '') as category,
+             c.status, c.original_points, c.balance_points, c.reserved_points,
+             c.paid_amount_minor, c.available_value_minor, c.reserved_value_minor,
+             (c.purchased_at at time zone 'Asia/Taipei')::date::text as purchased,
+             (c.valid_from at time zone 'Asia/Taipei')::date::text as effective,
+             (c.expires_at at time zone 'Asia/Taipei')::date::text as expires
+           from student_cards c
+           join students d on d.id = c.student_id
+           join users u on u.id = d.user_id
+           left join lateral (
+             select string_agg(distinct legacy_id, '; ' order by legacy_id) as legacy_id
+             from external_mappings where entity_type = 'students' and internal_id = d.id
+           ) ext on true
+           where c.status <> 'VOIDED'
+           order by lower(u.email), c.expires_at asc nulls last, c.id
+           limit $1`,
+          limit + 1,
+        );
+        return {
+          kind: b.kind, exported_at: exportedAt, taipei_today: taipeiToday, filename,
+          truncated: rows.length > limit,
+          headers: [
+            "課卡編號", "學員姓名", "Email", "舊系統編號", "方案名稱", "課卡分類", "課卡狀態",
+            "原始點數", "可用點數", "預約保留點數", "實付金額（元）", "剩餘可用價值（元）",
+            "預約保留價值（元）", "購買日（台北）", "生效日（台北）", "到期日（台北）",
+          ],
+          rows: rows.slice(0, limit).map((r) => [
+            r.id, r.name, r.email, r.legacy_id, r.plan_name, r.category, r.status,
+            ...[r.original_points, r.balance_points, r.reserved_points, r.paid_amount_minor,
+              r.available_value_minor, r.reserved_value_minor].map((value) => formatUnits(toBigInt(value))),
+            r.purchased, r.effective ?? "", r.expires ?? "",
           ]),
         };
       }

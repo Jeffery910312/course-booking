@@ -50,6 +50,8 @@ function validTiers(r: {
 const rule = z
   .strictObject({
     teacher_id: id,
+    effective_from: date.optional(),
+    effective_until: date.nullable().optional(),
     course_id: id.optional(),
     category: str.optional(),
     rule_type: ruleTypeEnum,
@@ -200,9 +202,11 @@ export async function snapshot(c: Ctx, a: any, bs: any[]) {
   const teacher_id = a.actual_teacher_id;
   const rule = await s.one(
     `select r.* from teacher_pay_rules r join courses k on k.id=$2 where r.teacher_id=$1 and r.active and r.rule_type<>'BASE_SALARY' and (r.course_id is null or r.course_id=$2) and (r.category is null or r.category=k.category)
+ and daterange(r.effective_from,r.effective_until,'[)') @> ($3::timestamptz at time zone 'Asia/Taipei')::date
  order by r.course_id nulls last,r.category nulls last,r.created_at desc limit 1`,
     teacher_id,
     a.course_id,
+    a.starts_at,
   );
   const tiers = await s.rows(
     "select * from teacher_pay_tiers where rule_id=$1 order by min_people desc, min_points desc",
@@ -265,7 +269,14 @@ async function sources(s: Sql, run: string) {
   return s.rows(
     `select p.teacher_id,p.id source_id,'SESSION' item_type,p.amount_minor,to_jsonb(p)::text detail from payroll_runs r join class_sessions a on ${period} join session_pay_snapshots p on p.session_id=a.id where r.id=$1
  union all select teacher_id,id,'ADJUSTMENT',amount_minor,to_jsonb(j)::text from payroll_adjustments j where run_id=$1
- union all select teacher_id,id,'BASE',rate_minor,to_jsonb(b)::text from teacher_pay_rules b where active and rule_type='BASE_SALARY' order by 1,2`,
+ union all select b.teacher_id,b.id,'BASE',b.rate_minor,to_jsonb(b)::text
+ from payroll_runs r join teacher_pay_rules b on b.effective_from<=r.period_start
+   and (b.effective_until is null or b.effective_until>r.period_start)
+ join teachers t on t.id=b.teacher_id
+ where r.id=$1 and b.active and b.rule_type='BASE_SALARY'
+   and (t.active or exists(select from class_sessions a join session_pay_snapshots p on p.session_id=a.id
+     where a.actual_teacher_id=t.id and ${period}))
+ order by 1,2`,
     run,
   );
 }
@@ -288,24 +299,67 @@ export function payroll(route: Route) {
         const { s, ref } = c,
           { tiers, ...data } = b;
         await s.rows("select pg_advisory_xact_lock(7162)");
-        if (ref)
-          c.before = await s.one(
-            "update teacher_pay_rules set active=false where id=$1 and active returning *",
+        const base = b.rule_type === "BASE_SALARY";
+        data.effective_from ??= base
+          ? (
+              await s.one(
+                "select (now() at time zone 'Asia/Taipei')::date today",
+              )
+            ).today
+          : "2000-01-01";
+        ensure(
+          !data.effective_until || data.effective_until > data.effective_from!,
+          "INVALID_EFFECTIVE_PERIOD",
+        );
+        if (ref) {
+          const old = await s.one(
+            "select * from teacher_pay_rules where id=$1 and active for update",
             ref,
           );
-        if (b.rule_type === "BASE_SALARY")
+          c.before = old;
+          if (old.rule_type === "BASE_SALARY") {
+            ensure(
+              base && old.teacher_id === b.teacher_id.toLowerCase(),
+              "BASE_RULE_IDENTITY",
+            );
+          } else {
+            await s.rows(
+              "update teacher_pay_rules set active=false where id=$1",
+              ref,
+            );
+          }
+        }
+        if (base) {
           ensure(
             !b.category && !b.course_id && BigInt(b.min_guarantee_minor) === 0n,
           );
+          // Shorten the earlier contract without erasing historical eligibility.
+          await s.rows(
+            `update teacher_pay_rules set effective_until=$2
+             where teacher_id=$1 and active and rule_type='BASE_SALARY'
+               and effective_from<$2 and (effective_until is null or effective_until>$2)`,
+            b.teacher_id,
+            data.effective_from,
+          );
+          await s.rows(
+            `update teacher_pay_rules set active=false
+             where teacher_id=$1 and active and rule_type='BASE_SALARY'
+               and effective_from>=$2 and ($3::date is null or effective_from<$3)`,
+            b.teacher_id,
+            data.effective_from,
+            data.effective_until,
+          );
+        } else {
+          await s.rows(
+            `update teacher_pay_rules set active=false where active and teacher_id=$1
+             and course_id is not distinct from $2 and category is not distinct from $3 and rule_type<>'BASE_SALARY'`,
+            b.teacher_id,
+            b.course_id,
+            b.category,
+          );
+        }
         if (b.rule_type === "ATTENDANCE_TIER" || b.rule_type === "POINT_TIER")
           ensure(tiers.length > 0);
-        await s.rows(
-          "update teacher_pay_rules set active=false where active and teacher_id=$1 and course_id is not distinct from $2 and category is not distinct from $3 and (rule_type='BASE_SALARY')=$4",
-          b.teacher_id,
-          b.course_id,
-          b.category,
-          b.rule_type === "BASE_SALARY",
-        );
         const x = await s.insert("teacher_pay_rules", data);
         for (const t of tiers)
           await s.insert("teacher_pay_tiers", { ...t, rule_id: x.id });
@@ -314,16 +368,19 @@ export function payroll(route: Route) {
             teacher_id: x.teacher_id,
             base_minor: x.rate_minor,
             rule_id: x.id,
+            effective_from: x.effective_from,
+            effective_until: x.effective_until,
           });
         return { ...x, tiers };
       },
     );
-  route("DELETE", rules + "/:id", "FINANCE", empty, async ({ s, ref }) =>
-    s.one(
+  route("DELETE", rules + "/:id", "FINANCE", empty, async ({ s, ref }) => {
+    await s.rows("select pg_advisory_xact_lock(7162)");
+    return s.one(
       "update teacher_pay_rules set active=false where id=$1 and active returning *",
       ref,
-    ),
-  );
+    );
+  });
   route("POST", rules + "/simulate", "ADMIN", simulateSchema, async (_c, b) => {
     if (b.rule_type === "BASE_SALARY")
       ensure(BigInt(b.min_guarantee_minor) === 0n);

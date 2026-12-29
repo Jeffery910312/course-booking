@@ -1,5 +1,6 @@
 import { createRouter, createWebHashHistory, createWebHistory } from 'vue-router'
 import type { Role } from '@booking/shared'
+import { canOpenAdmin, isAdmin } from './lib/permissions'
 import { connectAuth, defaultPath, initialize, user } from './lib/state'
 
 export const router = createRouter({
@@ -20,11 +21,12 @@ router.beforeEach(async to => {
   await initialize()
   const role = to.meta.role as Role | undefined
   if (role && !user.value) return '/login'
-  if (role && !user.value?.roles.includes(role)) return defaultPath()
+  if (role === 'ADMIN' && !canOpenAdmin(user.value?.roles ?? [], String(to.params.page || 'overview'))) return defaultPath()
+  if (role && role !== 'ADMIN' && !user.value?.roles.includes(role)) return defaultPath()
   if (to.path === '/login' && user.value?.roles.length) {
     const line = typeof to.query.line === 'string' ? to.query.line : new URLSearchParams(window.location.search).get('line')
     if (line === 'linked' || line === 'error') {
-      return { path: defaultPath() + '/account', query: to.query }
+      return { path: (isAdmin(user.value.roles) ? '/admin' : defaultPath()) + '/account', query: to.query }
     }
     return defaultPath()
   }

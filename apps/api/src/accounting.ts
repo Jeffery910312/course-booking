@@ -15,6 +15,27 @@ import { expire } from "./cards.ts";
 import { autoCancel } from "./bookings.ts";
 import { scanScheduledNotifications } from "./line.ts";
 import { expireSeatHolds } from "./sales.ts";
+// Included in ORDER_BANK so existing close checks and the six-rule API agree.
+const REFUND_INTEGRITY = `select coalesce(r.id,b.id) id
+ from (select * from bank_statement_entries where status='UNALLOCATED_REFUND') b
+ full join (select * from refund_requests where kind='UNALLOCATED_BANK') r on r.bank_entry_id=b.id
+ left join refunds f on f.id=r.refund_id left join orders o on o.id=r.order_id
+ where b.id is null or r.id is null or b.unallocated_refund_request_id is distinct from r.id
+ or b.matched_payment_id is not null or b.amount_minor<>r.amount_minor or r.status not in ('APPROVED','PAID')
+ or r.payment_id is not null or r.card_id is not null or r.points<>0
+ or (r.order_id is not null and o.student_id is distinct from r.student_id)
+ or (r.status='PAID')<>(f.id is not null)
+ or (f.id is not null and (f.bank_entry_id is distinct from b.id or f.amount_minor<>r.amount_minor or f.payment_id is not null))
+union select coalesce(x.source_id,j.source_id) from
+ (select id source_id,'REFUND_APPROVE' kind,'AVAILABLE' dr,'REFUND_PAYABLE' cr,amount_minor amount
+    from refund_requests where kind='CARD_REFUND'
+  union all select id,'UNALLOCATED_BANK_IN','BANK','REFUND_PAYABLE',amount_minor
+    from refund_requests where kind='UNALLOCATED_BANK'
+  union all select refund_id,'REFUND_PAID','REFUND_PAYABLE',payment_method,amount_minor from refund_requests where status='PAID') x
+ full join (select * from journal_entries where kind in ('REFUND_APPROVE','UNALLOCATED_BANK_IN','REFUND_PAID')) j using(source_id,kind)
+ where x.source_id is null or j.id is null or (select count(*) from journal_lines where entry_id=j.id)<>2
+ or not exists(select from journal_lines where entry_id=j.id and account=x.dr and debit_minor=x.amount)
+ or not exists(select from journal_lines where entry_id=j.id and account=x.cr and credit_minor=x.amount)`;
 // All checks run under one PostgreSQL snapshot. Amounts never pass through JS Number.
 const rules = {
   CARD_BALANCE: `select c.id from student_cards c left join card_ledger l on l.card_id=c.id group by c.id
@@ -59,15 +80,9 @@ union select r.id from refund_requests r join payments p on p.id=r.payment_id jo
  where r.order_id is distinct from p.order_id or i.order_id is distinct from p.order_id or r.student_id<>c.student_id
  or d.id is null or d.event_type<>'REFUND_DEBIT' or d.card_id<>r.card_id or d.available_points_delta<>-r.points or d.available_value_delta_minor<>-r.amount_minor
  or (r.status='PAID')<>(f.id is not null) or f.payment_id<>p.id or f.amount_minor<>r.amount_minor
-union select id from card_ledger d where event_type='REFUND_DEBIT' and not exists(select from refund_requests where id=d.id)
+union select id from card_ledger d where event_type='REFUND_DEBIT' and not exists(select from refund_requests where id=d.id and kind='CARD_REFUND')
 union select id from refunds f where not exists(select from refund_requests where refund_id=f.id)
-union select coalesce(x.source_id,j.source_id) from
- (select id source_id,'REFUND_APPROVE' kind,'AVAILABLE' dr,'REFUND_PAYABLE' cr,amount_minor amount from refund_requests
-  union all select refund_id,'REFUND_PAID','REFUND_PAYABLE',payment_method,amount_minor from refund_requests where status='PAID') x
- full join (select * from journal_entries where kind in ('REFUND_APPROVE','REFUND_PAID')) j using(source_id,kind)
- where x.source_id is null or j.id is null or (select count(*) from journal_lines where entry_id=j.id)<>2
- or not exists(select from journal_lines where entry_id=j.id and account=x.dr and debit_minor=x.amount)
- or not exists(select from journal_lines where entry_id=j.id and account=x.cr and credit_minor=x.amount)
+union ${REFUND_INTEGRITY}
 union select o.id from orders o where o.session_ids_snapshot is not null and o.status='FULFILLED' and (
  cardinality(o.session_ids_snapshot)<>(select count(*) from order_seat_holds h where h.order_id=o.id and h.status='CONVERTED' and h.session_id=any(o.session_ids_snapshot))
  or (o.cohort_id is not null and not exists(select from cohort_enrollments ce where ce.order_id=o.id and ce.student_id=o.student_id and ce.cohort_id=o.cohort_id
@@ -123,7 +138,9 @@ async function precheck(s: Sql, ref: string) {
  (select count(*)::int from sessions where starts_at<=clock_timestamp() and status='PUBLISHED') uncompleted_sessions,
  (select count(*)::int from bookings b join sessions a on a.id=b.session_id where b.status='CONFIRMED' and a.ends_at<=clock_timestamp()) unsettled_bookings,
  (select count(*)::int from sessions a where status='COMPLETED' and not exists(select from session_pay_snapshots where session_id=a.id)) missing_pay_snapshots,
- ((exists(select from sessions where status='COMPLETED') or exists(select from teacher_salary_contracts sc join teacher_pay_rules pr on pr.id=sc.rule_id where pr.active and sc.created_at<p.hi))
+ ((exists(select from sessions where status='COMPLETED') or exists(select from teacher_pay_rules pr
+   join teachers t on t.id=pr.teacher_id where pr.active and t.active and pr.rule_type='BASE_SALARY'
+   and pr.effective_from<=p.period_start and (pr.effective_until is null or pr.effective_until>p.period_start)))
  and not exists(select from payroll_runs r where r.period_start=p.period_start and r.period_end=p.period_end and r.status in ('CONFIRMED','PAID')))::int unconfirmed_payroll_runs,
  (select count(*)::int from refund_requests where status='APPROVED' and created_at<p.hi) pending_refunds,
  json_build_object(${checkCounts}) summary from p`,
@@ -234,6 +251,10 @@ export function accounting(route: Route) {
 
 export async function nightly() {
   const tasks: Record<string, (s: Sql) => Promise<unknown>> = {
+    cleanupAuth: async (s) => {
+      await s.rows("delete from auth_sessions where expires_at<now()-interval '7 days'");
+      await s.rows("delete from account_claims where expires_at<now()-interval '30 days'");
+    },
     expire: async (s) => {
       const actor = await s.one(
         "select id from users where email='system@internal.invalid'",

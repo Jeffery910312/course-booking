@@ -7,7 +7,7 @@ import type { HealthRun, Order } from '../../api/types'
 import Badge from '../../components/Badge.vue'
 import Feedback from '../../components/Feedback.vue'
 import { dateTime } from '../../lib/format'
-import { useAction } from '../../lib/state'
+import { allowed, useAction } from '../../lib/state'
 
 type Ops = { node: string; epoch: string; lease: { holder_node_id: string; epoch: string; scope: string; state: string; lease_until: string } }
 const ops = ref<Ops>()
@@ -21,10 +21,10 @@ const { busy, error, run } = useAction()
 function refresh() {
   return run(async () => {
     const requests = [
-      get<Ops>('/ops/status').then(value => { ops.value = value }),
-      get<Order[]>('/admin/orders').then(value => { orders.value = value }),
-      get<unknown[]>('/admin/claims').then(value => { claims.value = value }),
-      get<HealthRun[]>('/admin/reconciliation-runs').then(value => { runs.value = value }),
+      ...(allowed('/ops/status') ? [get<Ops>('/ops/status').then(value => { ops.value = value })] : []),
+      ...(allowed('/admin/orders') ? [get<Order[]>('/admin/orders').then(value => { orders.value = value })] : []),
+      ...(allowed('/admin/claims') ? [get<unknown[]>('/admin/claims').then(value => { claims.value = value })] : []),
+      ...(allowed('/admin/reconciliation-runs') ? [get<HealthRun[]>('/admin/reconciliation-runs').then(value => { runs.value = value })] : []),
       ...health.map(async ({ key }) => { checks.value[key] = (await get<{ ok: boolean }>('/health/' + key)).ok }),
     ]
     if ((await Promise.allSettled(requests)).some(result => result.status === 'rejected')) throw new Error('部分狀態暫時無法讀取，請重新整理。')
@@ -37,9 +37,9 @@ onMounted(refresh)
   <div class="section-head"><h2>今日營運狀態</h2><button class="secondary small" :disabled="busy" @click="refresh">重新整理</button></div>
   <Feedback :busy="busy" :error="error" />
   <div class="dashboard-grid">
-    <RouterLink class="panel stat-card" to="/admin/orders"><CreditCard :size="20" /><span>待審訂單</span><strong>{{ orders?.filter(order => order.status === 'PENDING_REVIEW').length ?? '—' }}</strong><span class="quiet">查看對帳 <ArrowRight :size="14" /></span></RouterLink>
-    <RouterLink class="panel stat-card" to="/admin/people"><Users :size="20" /><span>待認領請求</span><strong>{{ claims?.length ?? '—' }}</strong><span class="quiet">查看認領 <ArrowRight :size="14" /></span></RouterLink>
-    <RouterLink class="panel stat-card" to="/admin/accounting"><ShieldCheck :size="20" /><span>最新帳務健檢</span><strong v-if="latest"><Badge :value="latest.result" /></strong><strong v-else>—</strong><span class="quiet">{{ latest ? dateTime(latest.created_at) : '尚無健檢紀錄' }}</span></RouterLink>
+    <RouterLink v-if="allowed('/admin/orders')" class="panel stat-card" to="/admin/orders"><CreditCard :size="20" /><span>待審訂單</span><strong>{{ orders?.filter(order => order.status === 'PENDING_REVIEW').length ?? '—' }}</strong><span class="quiet">查看對帳 <ArrowRight :size="14" /></span></RouterLink>
+    <RouterLink v-if="allowed('/admin/claims')" class="panel stat-card" to="/admin/people"><Users :size="20" /><span>待認領請求</span><strong>{{ claims?.length ?? '—' }}</strong><span class="quiet">查看認領 <ArrowRight :size="14" /></span></RouterLink>
+    <RouterLink v-if="allowed('/admin/reconciliation-runs')" class="panel stat-card" to="/admin/accounting"><ShieldCheck :size="20" /><span>最新帳務健檢</span><strong v-if="latest"><Badge :value="latest.result" /></strong><strong v-else>—</strong><span class="quiet">{{ latest ? dateTime(latest.created_at) : '尚無健檢紀錄' }}</span></RouterLink>
   </div>
   <div class="card-grid">
     <section class="panel stack"><div class="section-head"><h2>服務健康</h2><Activity :size="20" /></div>

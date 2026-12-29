@@ -10,7 +10,7 @@ import Feedback from '../../components/Feedback.vue'
 import Modal from '../../components/Modal.vue'
 import { useCommand } from '../../lib/commands'
 import { dateTime, today } from '../../lib/format'
-import { useAction } from '../../lib/state'
+import { allowed, useAction } from '../../lib/state'
 
 const sections = [
   { key: 'checks', label: '帳務健檢' }, { key: 'deferred', label: '預收款' }, { key: 'journals', label: '會計分錄' },
@@ -26,7 +26,8 @@ const configs: Record<string, { endpoint: string; columns: Record<string, string
   periods: { endpoint: '/admin/accounting-periods', columns: { period_start: '開始日', period_end: '結束日（不含）', status: '狀態' } },
   audit: { endpoint: '/admin/audit-logs', columns: { seq: '序號', created_at: '時間', actor_id: '操作人', action: '操作', reason: '原因', ip: '來源 IP', epoch: 'Epoch', detail: '明細' } },
 }
-const tab = ref('checks')
+const availableSections = sections.filter(item => allowed(configs[item.key]?.endpoint ?? '/admin/reconciliation-runs'))
+const tab = ref(availableSections[0]?.key ?? 'audit')
 const history = ref<HealthRun[]>([])
 const selected = ref<HealthRun>()
 const filter = ref('')
@@ -99,7 +100,7 @@ function closePeriod(row: Row) {
 </script>
 
 <template>
-  <div class="tabs"><button v-for="item in sections" :key="item.key" :class="{ active: tab === item.key }" @click="tab = item.key; refresh()">{{ item.label }}</button></div>
+  <div class="tabs"><button v-for="item in availableSections" :key="item.key" :class="{ active: tab === item.key }" @click="tab = item.key; refresh()">{{ item.label }}</button></div>
   <Feedback :busy="busy" :error="error" :notice="notice" />
   <template v-if="tab === 'checks'">
     <section class="panel stack">
