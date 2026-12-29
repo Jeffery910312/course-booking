@@ -1,21 +1,123 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, onMounted, ref } from 'vue'
 import { ArrowRight } from 'lucide-vue-next'
 import { get, previewCsv, write } from '../../api/client'
+import type {
+  ParallelCheckDetail,
+  ParallelCheckSummary,
+  ParallelExportKind,
+  ParallelExportResult,
+  ParallelItemClassification,
+  ParallelStatus,
+} from '../../api/types'
 import Badge from '../../components/Badge.vue'
 import Command from '../../components/Command.vue'
 import CsvInput from '../../components/CsvInput.vue'
 import DataTable from '../../components/DataTable.vue'
+import Empty from '../../components/Empty.vue'
 import Feedback from '../../components/Feedback.vue'
+import Modal from '../../components/Modal.vue'
 import { useCommand } from '../../lib/commands'
 import { blankCsv, prepareCsv, type CsvDraft, type CsvField } from '../../lib/csv'
-import { money, points } from '../../lib/format'
+import { downloadCsv } from '../../lib/export'
+import { dateTime, money, points } from '../../lib/format'
 import { textField } from '../../lib/forms'
 import { useAction } from '../../lib/state'
 
+type MainTab = 'parallel' | 'wizard'
 type Kind = 'students' | 'cards' | 'bookings'
 interface Report { totals: Record<string, string | number>; issues: { kind: Kind; line: number; error: string }[] }
 interface Batch { id: string; source: string; status: string; report?: Report | null; created_at: string }
+
+const mainTab = ref<MainTab>('parallel')
+const demo = import.meta.env.VITE_DEMO_MODE === 'true'
+
+// === 分頁 A：新舊系統並行對帳（互作備份） ===
+const parallelFields: CsvField[] = [
+  { key: 'email', name: '電子郵件', optional: true },
+  { key: 'legacy_id', name: '舊系統編號', optional: true },
+  { key: 'name', name: '學員姓名', optional: true },
+  { key: 'remaining_points', name: '剩餘點數' },
+  { key: 'reserved_points', name: '預約保留點數', optional: true },
+]
+const parallelStatus = ref<ParallelStatus>()
+const parallelChecks = ref<ParallelCheckSummary[]>([])
+const parallelDraft = ref<CsvDraft>(blankCsv())
+const pointsScale = ref<'DECIMAL' | 'UNITS'>('DECIMAL')
+const includeReserved = ref(false)
+const parallelSource = ref('OMCEAN')
+const parallelNote = ref('')
+const compareResult = ref<ParallelCheckDetail>()
+const diffFilter = ref<'ALL' | ParallelItemClassification>('ALL')
+const detailModal = ref<ParallelCheckDetail>()
+const parallelAction = useAction()
+const detailAction = useAction()
+
+const filteredCompareItems = computed(() => {
+  const items = compareResult.value?.report.items ?? []
+  return diffFilter.value === 'ALL' ? items : items.filter(item => item.classification === diffFilter.value)
+})
+
+function loadParallel() {
+  return parallelAction.run(async () => {
+    const [status, checks] = await Promise.all([
+      get<ParallelStatus>('/admin/parallel/status'),
+      get<ParallelCheckSummary[]>('/admin/parallel/checks'),
+    ])
+    parallelStatus.value = status
+    parallelChecks.value = checks
+  })
+}
+
+async function fillParallelSample(variant: 'parallel_drift' | 'parallel_clean') {
+  parallelDraft.value = { ...blankCsv(), csv: await previewCsv(variant) }
+  pointsScale.value = 'DECIMAL'
+  includeReserved.value = false
+  parallelNote.value = variant === 'parallel_drift' ? '示範日結對帳（含 1 筆差異）' : '示範日結對帳（全一致）'
+}
+
+function exportBackup(exportKind: ParallelExportKind) {
+  return parallelAction.run(async () => {
+    const res = await get<ParallelExportResult>('/admin/parallel/export?kind=' + encodeURIComponent(exportKind))
+    downloadCsv(res.filename, res.headers, res.rows)
+    parallelAction.notice.value = '已匯出備份檔案：' + res.filename + '（共 ' + res.rows.length + ' 筆）。'
+  })
+}
+
+function runParallelCompare() {
+  return parallelAction.run(async () => {
+    const prepared = prepareCsv(parallelDraft.value, parallelFields)
+    const result = await write<ParallelCheckDetail>('/admin/parallel/compare', {
+      csv: prepared.csv,
+      mapping: prepared.mapping ?? {},
+      points_scale: pointsScale.value,
+      include_reserved: includeReserved.value,
+      source: parallelSource.value.trim() || 'OMCEAN',
+      note: parallelNote.value.trim(),
+    })
+    compareResult.value = result
+    diffFilter.value = 'ALL'
+    const [status, checks] = await Promise.all([
+      get<ParallelStatus>('/admin/parallel/status'),
+      get<ParallelCheckSummary[]>('/admin/parallel/checks'),
+    ])
+    parallelStatus.value = status
+    parallelChecks.value = checks
+    parallelAction.notice.value = result.status === 'CLEAN'
+      ? '對帳完成：兩系統點數完全一致（零差異）！'
+      : '對帳完成：偵測到差異，請檢視下方差異明細表。'
+  })
+}
+
+function openCheckDetail(id: string) {
+  return detailAction.run(async () => {
+    detailModal.value = await get<ParallelCheckDetail>('/admin/parallel/checks/' + encodeURIComponent(id))
+  })
+}
+
+onMounted(loadParallel)
+
+// === 分頁 B：首次轉移精靈（Omcean 匯入） ===
 const fields: Record<Kind, CsvField[]> = {
   students: [{ key: 'legacy_id', name: '來源學生鍵' }, { key: 'email', name: '電子郵件' }, { key: 'name', name: '姓名' }, { key: 'phone', name: '電話', optional: true }],
   cards: [
@@ -33,7 +135,6 @@ const fields: Record<Kind, CsvField[]> = {
 const titles: Record<Kind, string> = { students: '學生', cards: '課卡', bookings: '未來預約' }
 const draft = ref<Record<Kind, CsvDraft>>({ students: blankCsv(), cards: blankCsv(), bookings: blankCsv() })
 const kind = ref<Kind>('students')
-const demo = import.meta.env.VITE_DEMO_MODE === 'true'
 async function fillSample() {
   const selected = kind.value
   draft.value[selected] = { ...blankCsv(), csv: await previewCsv(selected) }
@@ -105,29 +206,234 @@ function step(operation: 'dry-run' | 'commit' | 'rollback') {
 }
 </script>
 <template>
-  <section class="panel stack">
-    <div class="section-head"><h2>轉移批次</h2><button class="primary" :disabled="busy" @click="create">建立批次</button></div>
-    <form class="actions form-actions" @submit.prevent="openBatch"><label class="grow">開啟既有批次<input v-model="id" placeholder="輸入批次 UUID" required /></label><button class="secondary" type="submit" :disabled="busy">載入批次</button></form>
-    <Feedback :busy="busy" :error="error" :notice="notice" />
-    <dl v-if="batch" class="details"><dt>批次</dt><dd><code class="wrap">{{ batch.id }}</code></dd><dt>來源</dt><dd>{{ batch.source }}</dd><dt>狀態</dt><dd><Badge :value="batch.status" /></dd></dl>
-  </section>
-  <section v-if="editable" class="panel stack">
-    <div class="section-head"><h2>上傳轉移 CSV</h2><button v-if="demo" type="button" class="secondary small" :disabled="busy" @click="fillSample">填入示範 CSV</button></div>
-    <p class="quiet">學生與課卡使用 Omcean 來源鍵，日期時間須含時區。未來預約必須已扣點、僅用同批一張課卡，並對應到新系統場次 UUID。同類重傳會替換整份檔案。</p>
-    <div class="tabs"><button v-for="(title, key) in titles" :key="key" :class="{ active: kind === key }" :disabled="busy" @click="kind = key">{{ title }}{{ uploaded.includes(key) ? ' ✓' : '' }}</button></div>
-    <form class="stack" @submit.prevent="upload"><CsvInput :key="kind" v-model="draft[kind]" :fields="fields[kind]" :disabled="busy" /><div><button class="secondary" :disabled="busy" type="submit">上傳 {{ titles[kind] }} CSV</button></div></form>
-  </section>
-  <section v-if="batch" class="panel stack">
-    <div class="section-head"><h2>預檢、匯入與回滾</h2><Badge :value="batch.status" /></div>
-    <div class="actions">
-      <button v-if="editable" class="secondary" :disabled="busy" @click="step('dry-run')">Dry-Run 預檢</button>
-      <button v-if="editable" class="primary" :disabled="busy || batch.status !== 'VALIDATED'" @click="step('commit')">Commit 正式匯入 <ArrowRight :size="16" /></button>
-      <button v-if="batch.status === 'COMMITTED'" class="danger" :disabled="busy" @click="step('rollback')">Rollback 回滾</button>
-    </div>
-    <template v-if="report">
-      <div class="dashboard-grid"><div v-for="(value, key) in report.totals" :key="key" class="check-card"><span>{{ totals[key] ?? key }}</span><strong>{{ displayTotal(key, value) }}</strong></div></div>
-      <h3>逐列錯誤</h3><DataTable :rows="report.issues ?? []" :columns="{ kind: '檔案', line: '列', error: '錯誤' }" empty="沒有逐列錯誤" />
-    </template>
-  </section>
+  <div class="tabs">
+    <button type="button" :class="{ active: mainTab === 'parallel' }" @click="mainTab = 'parallel'; loadParallel()">新舊系統並行對帳（互作備份）</button>
+    <button type="button" :class="{ active: mainTab === 'wizard' }" @click="mainTab = 'wizard'">首次轉移精靈（Omcean 匯入）</button>
+  </div>
+
+  <!-- 分頁 A：新舊系統並行對帳 -->
+  <template v-if="mainTab === 'parallel'">
+    <Feedback :busy="parallelAction.busy.value" :error="parallelAction.error.value" :notice="parallelAction.notice.value" />
+
+    <section v-if="parallelStatus" class="panel stack">
+      <div class="section-head">
+        <div>
+          <h2>並行總覽與切轉就緒看板</h2>
+          <p class="quiet">基準日期：{{ parallelStatus.taipei_today }}（台北時間）</p>
+        </div>
+        <div class="actions">
+          <span class="badge" :class="parallelStatus.cutover_ready ? 'good' : 'warning'">
+            {{ parallelStatus.cutover_ready ? '已達切轉門檻' : '並行驗證中' }}
+          </span>
+          <button type="button" class="secondary small" :disabled="parallelAction.busy.value" @click="loadParallel">重新整理</button>
+        </div>
+      </div>
+
+      <div class="message" :class="parallelStatus.cutover_ready ? 'success' : 'warning'">
+        <template v-if="parallelStatus.cutover_ready">
+          <strong>已達切轉門檻（連續 {{ parallelStatus.consecutive_clean_days }} 日零差異且六大健檢通過）</strong>，可安心安排停止舊系統並正式切轉。
+        </template>
+        <template v-else>
+          <strong>尚未達切轉門檻：</strong>連續零差異天數 <strong>{{ parallelStatus.consecutive_clean_days }} / 3 天</strong>；最新六大帳務健檢：
+          <strong>{{ parallelStatus.latest_reconciliation ? (parallelStatus.latest_reconciliation.result === 'PASS' ? '通過（PASS）' : '異常（FAIL）') : '尚未執行' }}</strong>。
+        </template>
+      </div>
+
+      <div class="metrics">
+        <div><small class="quiet">啟用學員數</small><strong>{{ parallelStatus.live_summary.active_students_count }} 人</strong></div>
+        <div><small class="quiet">有效課卡數</small><strong>{{ parallelStatus.live_summary.active_cards_count }} 張</strong></div>
+        <div><small class="quiet">系統總可用點數</small><strong>{{ points(parallelStatus.live_summary.total_available_points) }}</strong></div>
+        <div><small class="quiet">預約保留點數</small><strong>{{ points(parallelStatus.live_summary.total_reserved_points) }}</strong></div>
+        <div><small class="quiet">系統預收總金額</small><strong>{{ money(parallelStatus.live_summary.total_deferred_minor) }}</strong></div>
+        <div><small class="quiet">未來預約數</small><strong>{{ parallelStatus.live_summary.upcoming_bookings_count }} 筆</strong></div>
+      </div>
+    </section>
+
+    <section class="panel stack">
+      <div class="section-head">
+        <div>
+          <h2>每日雙邊互備匯出</h2>
+          <p class="quiet">從本系統一鍵匯出 UTF-8 BOM 防公式注入 CSV，作為每日離線備份並與 Omcean 交叉留底。</p>
+        </div>
+      </div>
+      <div class="actions">
+        <button type="button" class="secondary" :disabled="parallelAction.busy.value" @click="exportBackup('students_balances')">匯出學員點數餘額 CSV</button>
+        <button type="button" class="secondary" :disabled="parallelAction.busy.value" @click="exportBackup('upcoming_bookings')">匯出未來預約清單 CSV</button>
+        <button type="button" class="secondary" :disabled="parallelAction.busy.value" @click="exportBackup('recent_orders')">匯出近期訂單核帳 CSV</button>
+      </div>
+    </section>
+
+    <section class="panel stack">
+      <div class="section-head">
+        <h2>上傳 Omcean 每日點數 CSV 執行比對</h2>
+        <div v-if="demo" class="actions">
+          <button type="button" class="secondary small" :disabled="parallelAction.busy.value" @click="fillParallelSample('parallel_drift')">載入示範 CSV（含 1 筆差異）</button>
+          <button type="button" class="secondary small" :disabled="parallelAction.busy.value" @click="fillParallelSample('parallel_clean')">載入示範 CSV（全一致零差異）</button>
+        </div>
+      </div>
+      <form class="stack" @submit.prevent="runParallelCompare">
+        <CsvInput v-model="parallelDraft" :fields="parallelFields" :disabled="parallelAction.busy.value" />
+        <div class="form-grid">
+          <label>點數格式
+            <select v-model="pointsScale" :disabled="parallelAction.busy.value">
+              <option value="DECIMAL">小數點數（DECIMAL，如 8.5）</option>
+              <option value="UNITS">百分之一點整數（UNITS，如 850）</option>
+            </select>
+          </label>
+          <label>來源識別碼<input v-model="parallelSource" type="text" maxlength="64" :disabled="parallelAction.busy.value" /></label>
+          <label>對帳備註<span class="optional">選填</span><input v-model="parallelNote" type="text" maxlength="500" placeholder="例如：2026-12-29 晚間日結對帳" :disabled="parallelAction.busy.value" /></label>
+        </div>
+        <label class="check-label"><input v-model="includeReserved" type="checkbox" :disabled="parallelAction.busy.value" /> 比對包含「預約保留點數（reserved_points）」</label>
+        <div class="actions">
+          <button type="submit" class="primary" :disabled="parallelAction.busy.value">執行雙系統比對並留存紀錄</button>
+        </div>
+      </form>
+
+      <template v-if="compareResult">
+        <div class="section-head">
+          <h3>本次比對結果</h3>
+          <Badge :value="compareResult.status" />
+        </div>
+        <div class="metrics">
+          <div><small class="quiet">舊系統總點數</small><strong>{{ points(compareResult.legacy_total_points) }}</strong></div>
+          <div><small class="quiet">新系統總點數</small><strong>{{ points(compareResult.new_total_points) }}</strong></div>
+          <div><small class="quiet">點數差額（新 − 舊）</small><strong>{{ points(compareResult.points_diff) }}</strong></div>
+          <div><small class="quiet">完全一致</small><strong>{{ compareResult.matched_count }} 人</strong></div>
+          <div><small class="quiet">點數差異</small><strong>{{ compareResult.drift_count }} 人</strong></div>
+          <div><small class="quiet">僅舊／僅新</small><strong>{{ compareResult.only_legacy_count }} ／ {{ compareResult.only_new_count }}</strong></div>
+        </div>
+        <div class="actions">
+          <button type="button" class="small" :class="diffFilter === 'ALL' ? 'primary' : 'secondary'" @click="diffFilter = 'ALL'">全部（{{ compareResult.report.items.length }}）</button>
+          <button type="button" class="small" :class="diffFilter === 'POINT_DRIFT' ? 'primary' : 'secondary'" @click="diffFilter = 'POINT_DRIFT'">點數差異（{{ compareResult.drift_count }}）</button>
+          <button type="button" class="small" :class="diffFilter === 'ONLY_IN_LEGACY' ? 'primary' : 'secondary'" @click="diffFilter = 'ONLY_IN_LEGACY'">僅舊系統（{{ compareResult.only_legacy_count }}）</button>
+          <button type="button" class="small" :class="diffFilter === 'ONLY_IN_NEW' ? 'primary' : 'secondary'" @click="diffFilter = 'ONLY_IN_NEW'">僅新系統（{{ compareResult.only_new_count }}）</button>
+          <button type="button" class="small" :class="diffFilter === 'MATCHED' ? 'primary' : 'secondary'" @click="diffFilter = 'MATCHED'">完全一致（{{ compareResult.matched_count }}）</button>
+        </div>
+        <Empty v-if="!filteredCompareItems.length" text="此篩選分類沒有資料" />
+        <div v-else class="table-scroll">
+          <table>
+            <thead>
+              <tr>
+                <th>分類</th>
+                <th>學員</th>
+                <th>Email ／ 舊鍵</th>
+                <th class="num">舊系統點數</th>
+                <th class="num">新系統點數</th>
+                <th class="num">差額（新 − 舊）</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="(item, idx) in filteredCompareItems" :key="(item.student_id ?? item.email ?? idx) + '-' + idx">
+                <td><Badge :value="item.classification" /></td>
+                <td>{{ item.name ?? '—' }}</td>
+                <td>{{ item.email ?? '—' }}<br v-if="item.legacy_id" /><small v-if="item.legacy_id" class="quiet">{{ item.legacy_id }}</small></td>
+                <td class="num">{{ points(item.legacy_points) }}</td>
+                <td class="num">{{ points(item.new_points) }}</td>
+                <td class="num">{{ points(item.diff_points) }}</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </template>
+    </section>
+
+    <section class="panel stack">
+      <div class="section-head">
+        <h2>對帳歷史紀錄（不可篡改稽核留痕）</h2>
+      </div>
+      <Feedback :busy="detailAction.busy.value" :error="detailAction.error.value" />
+      <Empty v-if="!parallelChecks.length && !parallelAction.busy.value" text="尚未有雙系統對帳紀錄" />
+      <div v-else class="table-scroll">
+        <table>
+          <thead>
+            <tr>
+              <th>對帳日期</th>
+              <th>建立時間</th>
+              <th>狀態</th>
+              <th class="num">一致</th>
+              <th class="num">差異</th>
+              <th class="num">僅舊／僅新</th>
+              <th class="num">點數差額</th>
+              <th>備註</th>
+              <th>操作</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="chk in parallelChecks" :key="chk.id">
+              <td>{{ chk.check_date }}</td>
+              <td>{{ dateTime(chk.created_at) }}</td>
+              <td><Badge :value="chk.status" /></td>
+              <td class="num">{{ chk.matched_count }}</td>
+              <td class="num">{{ chk.drift_count }}</td>
+              <td class="num">{{ chk.only_legacy_count }} ／ {{ chk.only_new_count }}</td>
+              <td class="num">{{ points(chk.points_diff) }}</td>
+              <td>{{ chk.note || '—' }}</td>
+              <td><button type="button" class="secondary small" :disabled="detailAction.busy.value" @click="openCheckDetail(chk.id)">查看明細</button></td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <Modal v-if="detailModal" :title="'對帳明細 — ' + detailModal.check_date" @close="detailModal = undefined">
+      <div class="section-head">
+        <span class="quiet">{{ dateTime(detailModal.created_at) }} · {{ detailModal.source }}</span>
+        <Badge :value="detailModal.status" />
+      </div>
+      <p v-if="detailModal.note">{{ detailModal.note }}</p>
+      <div class="metrics">
+        <div><small class="quiet">舊系統總點數</small><strong>{{ points(detailModal.legacy_total_points) }}</strong></div>
+        <div><small class="quiet">新系統總點數</small><strong>{{ points(detailModal.new_total_points) }}</strong></div>
+        <div><small class="quiet">點數差額</small><strong>{{ points(detailModal.points_diff) }}</strong></div>
+      </div>
+      <Empty v-if="!detailModal.report.items.length" text="此筆紀錄無明細列" />
+      <div v-else class="table-scroll">
+        <table>
+          <thead>
+            <tr><th>分類</th><th>學員</th><th>Email</th><th class="num">舊點數</th><th class="num">新點數</th><th class="num">差額</th></tr>
+          </thead>
+          <tbody>
+            <tr v-for="(item, idx) in detailModal.report.items" :key="(item.student_id ?? item.email ?? idx) + '-' + idx">
+              <td><Badge :value="item.classification" /></td>
+              <td>{{ item.name ?? '—' }}</td>
+              <td>{{ item.email ?? '—' }}</td>
+              <td class="num">{{ points(item.legacy_points) }}</td>
+              <td class="num">{{ points(item.new_points) }}</td>
+              <td class="num">{{ points(item.diff_points) }}</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      <div class="actions end"><button type="button" class="primary" @click="detailModal = undefined">關閉</button></div>
+    </Modal>
+  </template>
+
+  <!-- 分頁 B：首次轉移精靈（保留既有功能） -->
+  <template v-else>
+    <section class="panel stack">
+      <div class="section-head"><h2>轉移批次</h2><button class="primary" :disabled="busy" @click="create">建立批次</button></div>
+      <form class="actions form-actions" @submit.prevent="openBatch"><label class="grow">開啟既有批次<input v-model="id" placeholder="輸入批次 UUID" required /></label><button class="secondary" type="submit" :disabled="busy">載入批次</button></form>
+      <Feedback :busy="busy" :error="error" :notice="notice" />
+      <dl v-if="batch" class="details"><dt>批次</dt><dd><code class="wrap">{{ batch.id }}</code></dd><dt>來源</dt><dd>{{ batch.source }}</dd><dt>狀態</dt><dd><Badge :value="batch.status" /></dd></dl>
+    </section>
+    <section v-if="editable" class="panel stack">
+      <div class="section-head"><h2>上傳轉移 CSV</h2><button v-if="demo" type="button" class="secondary small" :disabled="busy" @click="fillSample">填入示範 CSV</button></div>
+      <p class="quiet">學生與課卡使用 Omcean 來源鍵，日期時間須含時區。未來預約必須已扣點、僅用同批一張課卡，並對應到新系統場次 UUID。同類重傳會替換整份檔案。</p>
+      <div class="tabs"><button v-for="(title, key) in titles" :key="key" :class="{ active: kind === key }" :disabled="busy" @click="kind = key">{{ title }}{{ uploaded.includes(key) ? ' ✓' : '' }}</button></div>
+      <form class="stack" @submit.prevent="upload"><CsvInput :key="kind" v-model="draft[kind]" :fields="fields[kind]" :disabled="busy" /><div><button class="secondary" :disabled="busy" type="submit">上傳 {{ titles[kind] }} CSV</button></div></form>
+    </section>
+    <section v-if="batch" class="panel stack">
+      <div class="section-head"><h2>預檢、匯入與回滾</h2><Badge :value="batch.status" /></div>
+      <div class="actions">
+        <button v-if="editable" class="secondary" :disabled="busy" @click="step('dry-run')">Dry-Run 預檢</button>
+        <button v-if="editable" class="primary" :disabled="busy || batch.status !== 'VALIDATED'" @click="step('commit')">Commit 正式匯入 <ArrowRight :size="16" /></button>
+        <button v-if="batch.status === 'COMMITTED'" class="danger" :disabled="busy" @click="step('rollback')">Rollback 回滾</button>
+      </div>
+      <template v-if="report">
+        <div class="dashboard-grid"><div v-for="(value, key) in report.totals" :key="key" class="check-card"><span>{{ totals[key] ?? key }}</span><strong>{{ displayTotal(key, value) }}</strong></div></div>
+        <h3>逐列錯誤</h3><DataTable :rows="report.issues ?? []" :columns="{ kind: '檔案', line: '列', error: '錯誤' }" empty="沒有逐列錯誤" />
+      </template>
+    </section>
+  </template>
   <Command v-if="command" v-bind="command" @close="command = undefined" />
 </template>

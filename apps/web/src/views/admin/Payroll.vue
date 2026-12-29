@@ -3,7 +3,7 @@ import { computed, onMounted, reactive, ref } from 'vue'
 import { Plus } from 'lucide-vue-next'
 import { formatUnits } from '@booking/shared'
 import { get, write } from '../../api/client'
-import type { Row, Statement as PayStatement } from '../../api/types'
+import type { PaySimulateResult, Row, Statement as PayStatement } from '../../api/types'
 import Badge from '../../components/Badge.vue'
 import Command from '../../components/Command.vue'
 import DataTable from '../../components/DataTable.vue'
@@ -12,7 +12,7 @@ import FormFields from '../../components/FormFields.vue'
 import Modal from '../../components/Modal.vue'
 import Statement from '../../components/Statement.vue'
 import { useCommand } from '../../lib/commands'
-import { dateTime, decimalToMinor, money, shortId, statusLabel, today } from '../../lib/format'
+import { dateTime, decimalToMinor, money, points, shortId, statusLabel, today } from '../../lib/format'
 import { downloadCsv } from '../../lib/export'
 import { decimal, formBody, initialValues, integer, option, options, reason, select, textField, type Field } from '../../lib/forms'
 import { useAction } from '../../lib/state'
@@ -29,17 +29,27 @@ const statements = ref<PayStatement[]>([])
 const statement = ref<PayStatement>()
 const rule = ref<Row>()
 const ruleOpen = ref(false)
-const tiers = ref<{ people: string; amount: string }[]>([])
+const tiers = ref<{ people: string; points: string; amount: string }[]>([])
 const values = reactive<Record<string, string | boolean>>({})
-const kinds = ['ATTENDANCE_TIER', 'BASE_SALARY', 'PER_SESSION', 'HOURLY', 'BASE_PLUS_HEAD', 'PER_POINT', 'REVENUE_SHARE']
+const simForm = reactive({ people: '3', unit_points: '1.5', unit_value: '400', duration_minutes: '60' })
+const simResult = ref<PaySimulateResult>()
+const simAction = useAction()
+const kinds = ['ATTENDANCE_TIER', 'POINT_TIER', 'BASE_SALARY', 'PER_SESSION', 'HOURLY', 'BASE_PLUS_HEAD', 'BASE_PLUS_POINT', 'PER_POINT', 'REVENUE_SHARE']
 const kindOptions = kinds.map(key => option(key, statusLabel(key)))
+const guaranteeOptions = [
+  option('IF_ATTENDED', '出席才保底（至少 1 位計薪學員）'),
+  option('ALWAYS_IF_COMPLETED', '開課即保底（0 人完課亦核發）'),
+]
 const fields = computed<Field[]>(() => [
   select('teacher_id', '老師', options(teachers.value)), select('course_id', '適用課程', options(courses.value), true),
   textField('category', '適用分類', true), select('rule_type', '計薪方式', kindOptions),
-  { ...decimal('rate_minor', '基準費率（元）'), visible: state => !!state.rule_type && !['ATTENDANCE_TIER', 'REVENUE_SHARE'].includes(String(state.rule_type)) },
-  { ...decimal('extra_minor', '超出門檻每人加給（元）'), visible: state => state.rule_type === 'BASE_PLUS_HEAD' },
+  { ...decimal('rate_minor', '基準費率／保底（元）'), visible: state => !!state.rule_type && !['ATTENDANCE_TIER', 'POINT_TIER', 'REVENUE_SHARE'].includes(String(state.rule_type)) },
+  { ...decimal('extra_minor', '超出門檻每人／每點加給（元）'), visible: state => ['BASE_PLUS_HEAD', 'BASE_PLUS_POINT'].includes(String(state.rule_type)) },
   { ...integer('threshold', '人數門檻'), visible: state => state.rule_type === 'BASE_PLUS_HEAD' },
+  { ...decimal('threshold_points', '內含門檻點數（點）'), hint: '例如 4.0 表示超過 4 點才計算每點加給。', visible: state => state.rule_type === 'BASE_PLUS_POINT' },
   { ...integer('share_bps', '分潤基點', 0, 10000), hint: '4,000 基點為 40%。', visible: state => state.rule_type === 'REVENUE_SHARE' },
+  { ...decimal('min_guarantee_minor', '單堂保底開課薪資（元）', true), initial: '0', hint: '填 0 表示不保底。', visible: state => !!state.rule_type && state.rule_type !== 'BASE_SALARY' },
+  { ...select('guarantee_mode', '保底觸發條件', guaranteeOptions), initial: 'IF_ATTENDED', visible: state => !!state.rule_type && state.rule_type !== 'BASE_SALARY' },
   { key: 'pay_no_show', label: '未到學生納入計薪人數', type: 'check' },
 ])
 const { command, confirm, post } = useCommand()
@@ -48,7 +58,14 @@ const detail = useAction()
 const edit = useAction()
 const month = ref(today().slice(0, 7))
 function teacherName(id: unknown) { return String(teachers.value.find(item => item.id === id)?.name ?? id ?? '—') }
-const displayRules = computed(() => rules.value.map(item => ({ ...item, teacher: teacherName(item.teacher_id) })))
+const displayRules = computed(() => rules.value.map(item => {
+  const minG = BigInt(String(item.min_guarantee_minor ?? '0'))
+  return {
+    ...item,
+    teacher: teacherName(item.teacher_id),
+    guarantee: minG > 0n ? money(minG) + '（' + statusLabel(String(item.guarantee_mode ?? 'IF_ATTENDED')) + '）' : '無保底',
+  }
+}))
 const displayStatements = computed(() => statements.value.map(item => ({ ...item, teacher: teacherName(item.teacher_id) })))
 function refresh() {
   return load.run(async () => {
@@ -73,27 +90,85 @@ onMounted(refresh)
 function editRule(row?: Row) {
   rule.value = row
   Object.assign(values, initialValues(fields.value, row))
-  const oldTiers = row?.tiers as { min_people: number; amount_minor: string }[] | undefined
+  if (!row) {
+    values.min_guarantee_minor = '0'
+    values.guarantee_mode = 'IF_ATTENDED'
+  }
+  const oldTiers = row?.tiers as { min_people?: number; min_points?: string; amount_minor: string }[] | undefined
   tiers.value = oldTiers?.length ? oldTiers.map(tier => ({
-    people: String(tier.min_people), amount: money(tier.amount_minor).slice(3).replaceAll(',', ''),
-  })) : [{ people: '1', amount: '' }]
+    people: String(tier.min_people ?? 1),
+    points: formatUnits(BigInt(tier.min_points ?? '0')),
+    amount: formatUnits(BigInt(tier.amount_minor)),
+  })) : [{ people: '1', points: '1', amount: '' }]
+  simResult.value = undefined
+  simAction.error.value = ''
   edit.error.value = ''
   ruleOpen.value = true
+}
+function buildTiers(ruleType: string) {
+  if (ruleType === 'ATTENDANCE_TIER') {
+    const sorted = tiers.value.map(tier => ({ min_people: Number(tier.people), min_points: '0', amount_minor: decimalToMinor(tier.amount) }))
+      .sort((a, b) => a.min_people - b.min_people)
+    if (sorted.some(item => !Number.isSafeInteger(item.min_people) || item.min_people < 1 || BigInt(item.amount_minor) < 0n) ||
+        new Set(sorted.map(item => item.min_people)).size !== sorted.length) {
+      throw new Error('階梯人數門檻必須為不重複的正整數，金額不可為負。')
+    }
+    return sorted
+  }
+  if (ruleType === 'POINT_TIER') {
+    const sorted = tiers.value.map(tier => ({ min_people: 0, min_points: decimalToMinor(tier.points), amount_minor: decimalToMinor(tier.amount) }))
+      .sort((a, b) => (BigInt(a.min_points) > BigInt(b.min_points) ? 1 : BigInt(a.min_points) < BigInt(b.min_points) ? -1 : 0))
+    if (sorted.some(item => BigInt(item.min_points) <= 0n || BigInt(item.amount_minor) < 0n) ||
+        new Set(sorted.map(item => item.min_points)).size !== sorted.length) {
+      throw new Error('點數階梯門檻必須為不重複的正數，金額不可為負。')
+    }
+    return sorted
+  }
+  return []
 }
 function saveRule() {
   return edit.run(async () => {
     const body: Record<string, unknown> = formBody(fields.value, values)
-    if (body.rule_type === 'ATTENDANCE_TIER') {
-      const sorted = tiers.value.map(tier => ({ min_people: Number(tier.people), amount_minor: decimalToMinor(tier.amount) }))
-        .sort((a, b) => a.min_people - b.min_people)
-      if (sorted.some(item => !Number.isSafeInteger(item.min_people) || item.min_people < 1 || BigInt(item.amount_minor) < 0n) ||
-          new Set(sorted.map(item => item.min_people)).size !== sorted.length) throw new Error('階梯門檻必須為不重複的正整數，金額不可為負。')
-      body.tiers = sorted
+    const ruleType = String(body.rule_type)
+    if (ruleType === 'ATTENDANCE_TIER' || ruleType === 'POINT_TIER') {
+      body.tiers = buildTiers(ruleType)
+    }
+    if (ruleType === 'BASE_SALARY') {
+      delete body.min_guarantee_minor
+      delete body.guarantee_mode
+    } else if (!body.min_guarantee_minor) {
+      body.min_guarantee_minor = '0'
     }
     await write('/admin/pay-rules' + (rule.value ? '/' + rule.value.id : ''), body, rule.value ? 'PATCH' : 'POST')
     ruleOpen.value = false
     await refresh()
     load.notice.value = '已儲存計薪規則版本。'
+  })
+}
+function simulateRule() {
+  return simAction.run(async () => {
+    const ruleType = String(values.rule_type || '')
+    if (!ruleType) throw new Error('請先選擇計薪方式。')
+    const people = Number(simForm.people)
+    const duration = Number(simForm.duration_minutes)
+    if (!Number.isInteger(people) || people < 0) throw new Error('模擬計薪人數須為非負整數。')
+    if (!Number.isInteger(duration) || duration < 1 || duration > 1440) throw new Error('課程時長須為 1 至 1440 分鐘。')
+    const payload: Record<string, unknown> = {
+      rule_type: ruleType,
+      rate_minor: values.rate_minor ? decimalToMinor(String(values.rate_minor)) : '0',
+      extra_minor: values.extra_minor ? decimalToMinor(String(values.extra_minor)) : '0',
+      threshold: values.threshold ? Number(values.threshold) : 0,
+      threshold_points: values.threshold_points ? decimalToMinor(String(values.threshold_points)) : '0',
+      share_bps: values.share_bps ? Number(values.share_bps) : 0,
+      min_guarantee_minor: ruleType === 'BASE_SALARY' ? '0' : (values.min_guarantee_minor ? decimalToMinor(String(values.min_guarantee_minor)) : '0'),
+      guarantee_mode: ruleType === 'BASE_SALARY' ? 'IF_ATTENDED' : String(values.guarantee_mode || 'IF_ATTENDED'),
+      tiers: (ruleType === 'ATTENDANCE_TIER' || ruleType === 'POINT_TIER') ? buildTiers(ruleType) : [],
+      people,
+      unit_points: decimalToMinor(simForm.unit_points),
+      unit_value_minor: decimalToMinor(simForm.unit_value),
+      duration_minutes: duration,
+    }
+    simResult.value = await write<PaySimulateResult>('/admin/pay-rules/simulate', payload)
   })
 }
 function disableRule(id: string) {
@@ -160,7 +235,7 @@ function payment(id: string) {
   <Feedback :busy="load.busy.value" :error="load.error.value" :notice="load.notice.value" />
   <section v-if="tab === 'rules'" class="panel stack">
     <div class="section-head"><h2>老師計薪規則</h2><div class="actions"><button class="secondary small" :disabled="load.busy.value" @click="refresh">重新整理</button><button class="primary small" @click="editRule()"><Plus :size="16" /> 新增規則</button></div></div>
-    <DataTable :rows="displayRules" :columns="{ teacher: '老師', course_id: '課程', category: '分類', rule_type: '計薪方式', rate_minor: '基準費率', tiers: '階梯', active: '啟用' }">
+    <DataTable :rows="displayRules" :columns="{ teacher: '老師', course_id: '課程', category: '分類', rule_type: '計薪方式', rate_minor: '基準費率', guarantee: '保底開課', tiers: '階梯', active: '啟用' }">
       <template #actions="{ row }"><template v-if="(row as Row).active !== false"><button class="secondary small" @click="editRule(row as Row)">建立新版</button><button class="danger small" @click="disableRule((row as Row).id)">停用</button></template></template>
     </DataTable>
   </section>
@@ -186,14 +261,46 @@ function payment(id: string) {
   <Modal v-if="ruleOpen" :title="rule ? '建立規則新版本' : '新增計薪規則'" :locked="edit.busy.value" @close="ruleOpen = false">
     <form class="stack" @submit.prevent="saveRule">
       <FormFields :fields="fields" :values="values" :disabled="edit.busy.value" />
-      <section v-if="values.rule_type === 'ATTENDANCE_TIER'" class="stack">
-        <div class="section-head"><h3>出席門檻與授課費</h3><button type="button" class="secondary small" :disabled="edit.busy.value" @click="tiers.push({ people: '', amount: '' })">新增一階</button></div>
+      <section v-if="values.rule_type === 'ATTENDANCE_TIER' || values.rule_type === 'POINT_TIER'" class="stack">
+        <div class="section-head">
+          <h3>{{ values.rule_type === 'POINT_TIER' ? '總點數門檻與授課費' : '出席人數門檻與授課費' }}</h3>
+          <button type="button" class="secondary small" :disabled="edit.busy.value" @click="tiers.push({ people: '', points: '', amount: '' })">新增一階</button>
+        </div>
         <div v-for="(tier, index) in tiers" :key="index" class="form-grid tier-row">
-          <label>最低人數<input v-model="tier.people" type="number" min="1" step="1" required :disabled="edit.busy.value" /></label>
+          <label v-if="values.rule_type === 'ATTENDANCE_TIER'">最低人數<input v-model="tier.people" type="number" min="1" step="1" required :disabled="edit.busy.value" /></label>
+          <label v-else>最低總點數（點）<input v-model="tier.points" inputmode="decimal" placeholder="例如 2.5" required :disabled="edit.busy.value" /></label>
           <label>金額（元）<input v-model="tier.amount" inputmode="decimal" required :disabled="edit.busy.value" /></label>
           <button type="button" class="danger small" :disabled="tiers.length === 1 || edit.busy.value" @click="tiers.splice(index, 1)">移除</button>
         </div>
       </section>
+
+      <section v-if="values.rule_type && values.rule_type !== 'BASE_SALARY'" class="panel stack">
+        <div class="section-head">
+          <h3>計薪規則即時試算模擬器</h3>
+          <button type="button" class="secondary small" :disabled="simAction.busy.value || edit.busy.value" @click="simulateRule">試算薪資</button>
+        </div>
+        <div class="form-grid">
+          <label>模擬計薪人數<input v-model="simForm.people" type="number" min="0" step="1" :disabled="simAction.busy.value" /></label>
+          <label>單人課程點數<input v-model="simForm.unit_points" inputmode="decimal" :disabled="simAction.busy.value" /></label>
+          <label>模擬單人課值（元）<input v-model="simForm.unit_value" inputmode="decimal" :disabled="simAction.busy.value" /></label>
+          <label>課程時長（分）<input v-model="simForm.duration_minutes" type="number" min="1" max="1440" :disabled="simAction.busy.value" /></label>
+        </div>
+        <Feedback :busy="simAction.busy.value" :error="simAction.error.value" />
+        <div v-if="simResult" class="stack">
+          <div class="section-head">
+            <strong>試算結果</strong>
+            <span v-if="simResult.guarantee_applied" class="badge good">已觸發保底開課</span>
+            <span v-else class="badge">依公式實計</span>
+          </div>
+          <div class="metrics">
+            <div><small class="quiet">計薪總點數</small><strong>{{ points(simResult.total_points) }}</strong></div>
+            <div><small class="quiet">原始公式金額</small><strong>{{ money(simResult.computed_minor) }}</strong></div>
+            <div><small class="quiet">保底門檻</small><strong>{{ money(simResult.min_guarantee_minor) }}</strong></div>
+            <div><small class="quiet">最終實計薪資</small><strong>{{ money(simResult.final_amount_minor) }}</strong></div>
+          </div>
+        </div>
+      </section>
+
       <Feedback :busy="edit.busy.value" :error="edit.error.value" /><div class="actions end"><button type="button" class="secondary" :disabled="edit.busy.value" @click="ruleOpen = false">返回</button><button type="submit" class="primary" :disabled="edit.busy.value">儲存規則</button></div>
     </form>
   </Modal>

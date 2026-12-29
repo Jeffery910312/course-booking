@@ -222,7 +222,21 @@ function showStatement(summary: PayStatement) {
       <section class="panel stack"><h2>本月預估明細</h2>
         <Empty v-if="!estimate.length && !load.busy.value" text="本月尚無已完課的估算項目" />
         <div v-else class="table-scroll"><table><thead><tr><th>授課時間</th><th>分鐘</th><th>計薪人次</th><th>點數</th><th>課程收入</th><th>授課費</th></tr></thead><tbody>
-          <tr v-for="item in estimate" :key="item.session_id"><td>{{ dateTime(item.starts_at) }}<details v-if="item.rule_snapshot"><summary>計薪快照</summary><pre>{{ JSON.stringify(item.rule_snapshot, null, 2) }}</pre></details></td><td>{{ item.minutes }}</td><td>{{ item.people }}</td><td>{{ points(item.points) }}</td><td>{{ money(item.revenue_minor) }}</td><td>{{ money(item.amount_minor) }}</td></tr>
+          <tr v-for="item in estimate" :key="item.session_id">
+            <td>
+              {{ dateTime(item.starts_at) }}
+              <div v-if="item.rule_snapshot?.guarantee_applied" class="actions">
+                <span class="badge good">已套用保底</span>
+                <small class="quiet">原始計算 {{ money(item.rule_snapshot.computed_minor ?? '0') }}</small>
+              </div>
+              <details v-if="item.rule_snapshot"><summary>計薪快照</summary><pre>{{ JSON.stringify(item.rule_snapshot, null, 2) }}</pre></details>
+            </td>
+            <td>{{ item.minutes }}</td>
+            <td>{{ item.people }}<small v-if="item.rule_snapshot?.attended != null" class="quiet">（出席 {{ item.rule_snapshot.attended }}）</small></td>
+            <td>{{ points(item.points) }}</td>
+            <td>{{ money(item.revenue_minor) }}</td>
+            <td><strong>{{ money(item.amount_minor) }}</strong></td>
+          </tr>
         </tbody></table></div>
       </section>
       <section class="panel stack"><h2>歷史薪資單</h2>

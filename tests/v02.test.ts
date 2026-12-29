@@ -65,20 +65,35 @@ async function createAndLoginStudent(namePrefix: string) {
   return { email, student_id: stu.id as string, user_id: stu.user_id as string, headers };
 }
 
+async function createAndLoginTeacher(namePrefix: string) {
+  const email = `${namePrefix}-${randomUUID().slice(0, 8)}@example.test`;
+  const tch = await call(admin, "/admin/teachers", {
+    email,
+    name: namePrefix,
+  });
+  const { code } = await call(admin, `/admin/claims/${tch.user_id}/issue`, {
+    reason: "v02 teacher test",
+  });
+  await call({}, "/auth/claim/verify", { code, password: pw });
+  const headers = await loginEmail(email);
+  return { email, teacher_id: tch.id as string, user_id: tch.user_id as string, headers };
+}
+
 function taipeiTodayStr() {
   return new Date(Date.now() + 8 * 3600000).toISOString().slice(0, 10);
 }
 
-function prevMonthBounds() {
+function erpMonthBounds() {
   const today = taipeiTodayStr();
   const [y, m] = today.split("-").map(Number);
-  const thisMonthStart = `${String(y).padStart(4, "0")}-${String(m).padStart(2, "0")}-01`;
-  const py = m === 1 ? y - 1 : y;
-  const pm = m === 1 ? 12 : m - 1;
-  const prevMonthStart = `${String(py).padStart(4, "0")}-${String(pm).padStart(2, "0")}-01`;
-  const prevMonthMidIso = `${String(py).padStart(4, "0")}-${String(pm).padStart(2, "0")}-15T02:00:00.000Z`;
-  const prevMonthMidEndIso = `${String(py).padStart(4, "0")}-${String(pm).padStart(2, "0")}-15T03:00:00.000Z`;
-  return { today, thisMonthStart, prevMonthStart, prevMonthMidIso, prevMonthMidEndIso };
+  // Use 2 months prior so payroll_runs never collides with v03_core (1 month prior) or p0 (2025-01).
+  const startDate = new Date(Date.UTC(y, m - 3, 1));
+  const endDate = new Date(Date.UTC(y, m - 2, 1));
+  const prevMonthStart = startDate.toISOString().slice(0, 10);
+  const prevMonthEnd = endDate.toISOString().slice(0, 10);
+  const prevMonthMidIso = `${prevMonthStart.slice(0, 7)}-15T02:00:00.000Z`;
+  const prevMonthMidEndIso = `${prevMonthStart.slice(0, 7)}-15T03:00:00.000Z`;
+  return { today, prevMonthStart, prevMonthEnd, prevMonthMidIso, prevMonthMidEndIso };
 }
 
 beforeAll(async () => {
@@ -97,8 +112,11 @@ afterAll(async () => {
 });
 
 it("verifies all 5 ERP financial reports against real cash/bank/coupon sales, completion, payroll, and rollover", async () => {
-  const { today, thisMonthStart, prevMonthStart, prevMonthMidIso, prevMonthMidEndIso } =
-    prevMonthBounds();
+  const { today, prevMonthStart, prevMonthEnd, prevMonthMidIso, prevMonthMidEndIso } =
+    erpMonthBounds();
+  const rangeQs = `?from=${prevMonthStart}&to=${today}`;
+  const plBefore = await call(admin, `/admin/erp/income-statement${rangeQs}`);
+  const erpTeacher = await createAndLoginTeacher("erp-tch");
   const stu = await createAndLoginStudent("erp-stu");
 
   // 1. Create a coupon (FIXED_AMOUNT NT$100 = 10000 minor) and card plans
@@ -185,7 +203,7 @@ it("verifies all 5 ERP financial reports against real cash/bank/coupon sales, co
     points_cost: "100",
   });
   await call(admin, "/admin/pay-rules", {
-    teacher_id: tid,
+    teacher_id: erpTeacher.teacher_id,
     course_id: course.id,
     rule_type: "PER_SESSION",
     rate_minor: "15000",
@@ -194,7 +212,7 @@ it("verifies all 5 ERP financial reports against real cash/bank/coupon sales, co
   const futureEnd = new Date(Date.now() + 73 * 3600000).toISOString();
   const sess = await call(admin, "/admin/sessions", {
     course_id: course.id,
-    scheduled_teacher_id: tid,
+    scheduled_teacher_id: erpTeacher.teacher_id,
     starts_at: futureStart,
     ends_at: futureEnd,
     capacity: 5,
@@ -209,18 +227,18 @@ it("verifies all 5 ERP financial reports against real cash/bank/coupon sales, co
     prevMonthMidEndIso,
   );
 
-  await call(t1, `/teachers/me/sessions/${sess.id}/attendance`, {
+  await call(erpTeacher.headers, `/teachers/me/sessions/${sess.id}/attendance`, {
     records: [{ booking_id: booking.id, status: "ATTENDED" }],
   });
-  await call(t1, `/teachers/me/sessions/${sess.id}/complete`, {});
+  await call(erpTeacher.headers, `/teachers/me/sessions/${sess.id}/complete`, {});
 
-  // 6. Payroll run for previous month: add adjustment 5000, calculate, confirm, pay
+  // 6. Payroll run for dedicated ERP month: add adjustment 5000, calculate, confirm, pay
   const run = await call(admin, "/admin/payroll-runs", {
     period_start: prevMonthStart,
-    period_end: thisMonthStart,
+    period_end: prevMonthEnd,
   });
   await call(admin, `/admin/payroll-runs/${run.id}/adjustments`, {
-    teacher_id: tid,
+    teacher_id: erpTeacher.teacher_id,
     amount_minor: "5000",
     reason: "ERP bonus",
   });
@@ -233,8 +251,6 @@ it("verifies all 5 ERP financial reports against real cash/bank/coupon sales, co
       note: "ERP salary payout",
     });
   }
-
-  const rangeQs = `?from=${prevMonthStart}&to=${today}`;
 
   // Report 1: Trial Balance
   const tb = await call(admin, `/admin/erp/trial-balance${rangeQs}`);
@@ -254,7 +270,9 @@ it("verifies all 5 ERP financial reports against real cash/bank/coupon sales, co
       BigInt(pl.late_cancel_revenue_minor) +
       BigInt(pl.other_revenue_minor),
   );
-  expect(BigInt(pl.teacher_session_cost_minor)).toBe(15000n);
+  expect(
+    BigInt(pl.teacher_session_cost_minor) - BigInt(plBefore.teacher_session_cost_minor),
+  ).toBe(15000n);
   expect(BigInt(pl.teacher_base_and_adj_minor)).toBeGreaterThanOrEqual(5000n);
   expect(BigInt(pl.total_payroll_cost_minor)).toBe(
     BigInt(pl.teacher_session_cost_minor) + BigInt(pl.teacher_base_and_adj_minor),
@@ -510,9 +528,10 @@ it("supports LINE OAuth/LIFF auth, binding conflict guards, outbox hooks, dedupe
       capacity: 5,
       points_cost: "100",
     });
+    const lineTeacher = await createAndLoginTeacher("line-tch");
     const sess = await call(admin, "/admin/sessions", {
       course_id: course.id,
-      scheduled_teacher_id: tid,
+      scheduled_teacher_id: lineTeacher.teacher_id,
       starts_at: new Date(Date.now() + 96 * 3600000).toISOString(),
       ends_at: new Date(Date.now() + 97 * 3600000).toISOString(),
       capacity: 5,

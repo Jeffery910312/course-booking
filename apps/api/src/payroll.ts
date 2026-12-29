@@ -14,33 +14,145 @@ import {
   type Ctx,
   type Route,
 } from "./core.ts";
+const tierItem = z.strictObject({
+  min_people: z.int().nonnegative().default(0),
+  min_points: money.default("0"),
+  amount_minor: money,
+});
+const ruleTypeEnum = z.enum([
+  "BASE_SALARY",
+  "PER_SESSION",
+  "HOURLY",
+  "ATTENDANCE_TIER",
+  "BASE_PLUS_HEAD",
+  "PER_POINT",
+  "REVENUE_SHARE",
+  "BASE_PLUS_POINT",
+  "POINT_TIER",
+]);
+const guaranteeModeEnum = z.enum(["IF_ATTENDED", "ALWAYS_IF_COMPLETED"]);
 const rule = z.strictObject({
   teacher_id: id,
   course_id: id.optional(),
   category: str.optional(),
-  rule_type: z.enum([
-    "BASE_SALARY",
-    "PER_SESSION",
-    "HOURLY",
-    "ATTENDANCE_TIER",
-    "BASE_PLUS_HEAD",
-    "PER_POINT",
-    "REVENUE_SHARE",
-  ]),
+  rule_type: ruleTypeEnum,
   rate_minor: money.default("0"),
   extra_minor: money.default("0"),
   threshold: z.int().nonnegative().default(0),
+  threshold_points: money.default("0"),
   share_bps: z.int().min(0).max(10000).default(0),
+  min_guarantee_minor: money.default("0"),
+  guarantee_mode: guaranteeModeEnum.default("IF_ATTENDED"),
   pay_no_show: z.boolean().default(false),
-  tiers: z
-    .array(
-      z.strictObject({
-        min_people: z.int().nonnegative(),
-        amount_minor: money,
-      }),
-    )
-    .default([]),
+  tiers: z.array(tierItem).default([]),
 });
+const simulateSchema = z.strictObject({
+  rule_type: ruleTypeEnum,
+  rate_minor: money.default("0"),
+  extra_minor: money.default("0"),
+  threshold: z.int().nonnegative().default(0),
+  threshold_points: money.default("0"),
+  share_bps: z.int().min(0).max(10000).default(0),
+  min_guarantee_minor: money.default("0"),
+  guarantee_mode: guaranteeModeEnum.default("IF_ATTENDED"),
+  tiers: z.array(tierItem).default([]),
+  people: z.int().nonnegative(),
+  unit_points: pos,
+  unit_value_minor: money,
+  duration_minutes: z.int().min(1).max(1440),
+});
+export interface PayCalcRule {
+  rule_type: string;
+  rate_minor: bigint | string;
+  extra_minor: bigint | string;
+  threshold: number;
+  threshold_points?: bigint | string;
+  share_bps: number;
+  min_guarantee_minor?: bigint | string;
+  guarantee_mode?: string;
+  tiers?: {
+    min_people: number;
+    min_points?: bigint | string;
+    amount_minor: bigint | string;
+  }[];
+}
+export function computeSessionPay(
+  r: PayCalcRule,
+  params: {
+    people: number;
+    points: bigint;
+    revenue_minor: bigint;
+    minutes: number;
+  },
+) {
+  const { people, points, revenue_minor, minutes } = params;
+  const rate = BigInt(r.rate_minor ?? 0);
+  const extra = BigInt(r.extra_minor ?? 0);
+  const thresholdPoints = BigInt(r.threshold_points ?? 0);
+  const minGuarantee = BigInt(r.min_guarantee_minor ?? 0);
+  const guaranteeMode = r.guarantee_mode ?? "IF_ATTENDED";
+  const tiers = r.tiers ?? [];
+
+  let computed = rate;
+  switch (r.rule_type) {
+    case "PER_SESSION":
+      computed = rate;
+      break;
+    case "HOURLY":
+      computed = (rate * BigInt(minutes)) / 60n;
+      break;
+    case "ATTENDANCE_TIER": {
+      const sorted = [...tiers].sort((a, b) => b.min_people - a.min_people);
+      computed = BigInt(
+        sorted.find((t) => people >= t.min_people)?.amount_minor ?? 0,
+      );
+      break;
+    }
+    case "BASE_PLUS_HEAD":
+      computed = rate + BigInt(Math.max(0, people - r.threshold)) * extra;
+      break;
+    case "PER_POINT":
+      computed = (points * rate) / 100n;
+      break;
+    case "REVENUE_SHARE":
+      computed = (revenue_minor * BigInt(r.share_bps)) / 10000n;
+      break;
+    case "BASE_PLUS_POINT": {
+      const excess = points > thresholdPoints ? points - thresholdPoints : 0n;
+      computed = rate + (excess * extra) / 100n;
+      break;
+    }
+    case "POINT_TIER": {
+      const sorted = [...tiers].sort((a, b) => {
+        const diff = BigInt(b.min_points ?? 0) - BigInt(a.min_points ?? 0);
+        return diff > 0n ? 1 : diff < 0n ? -1 : 0;
+      });
+      computed = BigInt(
+        sorted.find((t) => points >= BigInt(t.min_points ?? 0))?.amount_minor ??
+          0,
+      );
+      break;
+    }
+  }
+
+  const raw = people > 0 ? computed : 0n;
+  let finalAmount = raw;
+  let guaranteeApplied = false;
+  if (minGuarantee > 0n) {
+    const eligible = guaranteeMode === "ALWAYS_IF_COMPLETED" || people > 0;
+    if (eligible && raw < minGuarantee) {
+      finalAmount = minGuarantee;
+      guaranteeApplied = true;
+    }
+  }
+  return {
+    computed_minor: raw,
+    min_guarantee_minor: minGuarantee,
+    guarantee_mode: guaranteeMode,
+    guarantee_applied: guaranteeApplied,
+    final_amount_minor: finalAmount,
+  };
+}
 const day = "(a.starts_at at time zone 'Asia/Taipei')::date";
 const period = day + ">=r.period_start and " + day + "<r.period_end";
 export async function snapshot(c: Ctx, a: any, bs: any[]) {
@@ -63,7 +175,7 @@ export async function snapshot(c: Ctx, a: any, bs: any[]) {
     a.course_id,
   );
   const tiers = await s.rows(
-    "select * from teacher_pay_tiers where rule_id=$1 order by min_people desc",
+    "select * from teacher_pay_tiers where rule_id=$1 order by min_people desc, min_points desc",
     rule.id,
   );
   const pay = bs.filter((b) => b.attended === "ATTENDED" || rule.pay_no_show);
@@ -74,29 +186,11 @@ export async function snapshot(c: Ctx, a: any, bs: any[]) {
     0n,
   );
   const minutes = Math.ceil((a.ends_at - a.starts_at) / 60000);
-  const rate = BigInt(rule.rate_minor);
-  let amt = rate;
-  switch (rule.rule_type) {
-    case "HOURLY":
-      amt = (rate * BigInt(minutes)) / 60n;
-      break;
-    case "ATTENDANCE_TIER":
-      amt = BigInt(
-        tiers.find((t) => people >= t.min_people)?.amount_minor ?? 0,
-      );
-      break;
-    case "BASE_PLUS_HEAD":
-      amt =
-        rate +
-        BigInt(Math.max(0, people - rule.threshold)) * BigInt(rule.extra_minor);
-      break;
-    case "PER_POINT":
-      amt = (points * rate) / 100n;
-      break;
-    case "REVENUE_SHARE":
-      amt = (revenue_minor * BigInt(rule.share_bps)) / 10000n;
-      break;
-  }
+  const calc = computeSessionPay(
+    { ...rule, tiers },
+    { people, points, revenue_minor, minutes },
+  );
+  const unit_points = String(a.cost ?? "0");
   return s.insert("session_pay_snapshots", {
     session_id: a.id,
     teacher_id,
@@ -111,8 +205,13 @@ export async function snapshot(c: Ctx, a: any, bs: any[]) {
       course_id: a.course_id,
       attended: bs.filter((b) => b.attended === "ATTENDED").length,
       no_show: bs.filter((b) => b.attended === "NO_SHOW").length,
+      unit_points,
+      computed_minor: calc.computed_minor.toString(),
+      min_guarantee_minor: calc.min_guarantee_minor.toString(),
+      guarantee_mode: calc.guarantee_mode,
+      guarantee_applied: calc.guarantee_applied,
     },
-    amount_minor: people ? amt : 0n,
+    amount_minor: calc.final_amount_minor,
   });
 }
 async function draft(s: Sql, ref: string) {
@@ -156,8 +255,17 @@ export function payroll(route: Route) {
             "update teacher_pay_rules set active=false where id=$1 and active returning *",
             ref,
           );
-        if (b.rule_type === "BASE_SALARY") ensure(!b.category && !b.course_id);
-        if (b.rule_type === "ATTENDANCE_TIER") ensure(tiers.length > 0);
+        if (b.rule_type === "BASE_SALARY")
+          ensure(
+            !b.category &&
+              !b.course_id &&
+              BigInt(b.min_guarantee_minor) === 0n,
+          );
+        if (
+          b.rule_type === "ATTENDANCE_TIER" ||
+          b.rule_type === "POINT_TIER"
+        )
+          ensure(tiers.length > 0);
         await s.rows(
           "update teacher_pay_rules set active=false where active and teacher_id=$1 and course_id is not distinct from $2 and category is not distinct from $3 and (rule_type='BASE_SALARY')=$4",
           b.teacher_id,
@@ -182,6 +290,38 @@ export function payroll(route: Route) {
       "update teacher_pay_rules set active=false where id=$1 and active returning *",
       ref,
     ),
+  );
+  route(
+    "POST",
+    rules + "/simulate",
+    "ADMIN",
+    simulateSchema,
+    async (_c, b) => {
+      if (b.rule_type === "BASE_SALARY")
+        ensure(BigInt(b.min_guarantee_minor) === 0n);
+      if (
+        b.rule_type === "ATTENDANCE_TIER" ||
+        b.rule_type === "POINT_TIER"
+      )
+        ensure(b.tiers.length > 0);
+      const total_points = BigInt(b.people) * BigInt(b.unit_points);
+      const revenue_minor = BigInt(b.people) * BigInt(b.unit_value_minor);
+      const calc = computeSessionPay(b, {
+        people: b.people,
+        points: total_points,
+        revenue_minor,
+        minutes: b.duration_minutes,
+      });
+      return {
+        people: b.people,
+        total_points: total_points.toString(),
+        revenue_minor: revenue_minor.toString(),
+        computed_minor: calc.computed_minor.toString(),
+        min_guarantee_minor: calc.min_guarantee_minor.toString(),
+        guarantee_applied: calc.guarantee_applied,
+        final_amount_minor: calc.final_amount_minor.toString(),
+      };
+    },
   );
   route(
     "POST",

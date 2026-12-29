@@ -58,7 +58,7 @@ type Candidate = {
   ends_at: string;
 };
 
-type ConflictReason =
+export type ConflictReason =
   | "PAST_SESSION"
   | "TIME_OFF"
   | "UNAVAILABLE"
@@ -111,7 +111,26 @@ function expandCandidates(
   return { uniqueWeekdays, candidates };
 }
 
-async function evaluateSeries(s: Sql, b: SeriesInput, lock: boolean) {
+export async function evaluateScheduleCandidates(
+  s: Sql,
+  b: {
+    course_id: string;
+    scheduled_teacher_id: string;
+    room_id?: string | null;
+    capacity: number;
+    weekdays: number[];
+    start_minute: number;
+    duration_minutes: number;
+    start_date: string;
+    end_date: string;
+    min_attendees?: number;
+    auto_cancel_mode?: string;
+    auto_cancel_hours?: number | null;
+    auto_cancel_days_before?: number | null;
+    auto_cancel_minute?: number | null;
+  },
+  lock: boolean,
+) {
   if (lock) {
     await lockTeacher(s, b.scheduled_teacher_id);
   } else {
@@ -296,11 +315,8 @@ export function series(route: Route) {
     "ADMIN",
     seriesInput,
     async ({ s }, b) => {
-      const { total_candidates, valid, conflicts } = await evaluateSeries(
-        s,
-        b,
-        false,
-      );
+      const { total_candidates, valid, conflicts } =
+        await evaluateScheduleCandidates(s, b, false);
       return { total_candidates, valid, conflicts };
     },
   );
@@ -312,7 +328,7 @@ export function series(route: Route) {
     seriesInput,
     async ({ s }, b) => {
       const { uniqueWeekdays, room_id, resolved, valid, conflicts } =
-        await evaluateSeries(s, b, true);
+        await evaluateScheduleCandidates(s, b, true);
 
       if (b.conflict_policy === "FAIL" && conflicts.length > 0) {
         fail("CONFLICT", 409, conflicts[0].reason);

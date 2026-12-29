@@ -5,7 +5,7 @@ import { ArrowRight, CalendarDays, Clock3, CreditCard, Plus, Search, Ticket } fr
 import QRCode from 'qrcode'
 import type { OrderPreviewDTO } from '@booking/shared'
 import { get, RequestError, write } from '../api/client'
-import type { Booking, Card, CardPlan, LedgerEntry, Order, Preview, Room, Session, Waitlist } from '../api/types'
+import type { Booking, Card, CardPlan, Cohort, CohortEnrollPreview, LedgerEntry, Order, Preview, Room, Session, SpecialClass, Waitlist } from '../api/types'
 import Account from '../components/Account.vue'
 import AnnouncementBoard from '../components/AnnouncementBoard.vue'
 import Badge from '../components/Badge.vue'
@@ -15,7 +15,7 @@ import Feedback from '../components/Feedback.vue'
 import Ledger from '../components/Ledger.vue'
 import Modal from '../components/Modal.vue'
 import { dateTime, localInput, money, points, shortId, statusLabel, sum, taipeiISO } from '../lib/format'
-import { matchesRoom, roomName, roomOptions } from '../lib/calendar'
+import { matchesRoom, minuteLabel, roomName, roomOptions } from '../lib/calendar'
 import { autoCancelNotice } from '../lib/autoCancel'
 import { useAction } from '../lib/state'
 
@@ -35,6 +35,14 @@ const bookings = ref<Booking[]>([])
 const waitlist = ref<Waitlist[]>([])
 const plans = ref<CardPlan[]>([])
 const orders = ref<Order[]>([])
+const cohorts = ref<Cohort[]>([])
+const specialClasses = ref<SpecialClass[]>([])
+const findTab = ref<'regular' | 'programs'>('regular')
+const weekdayNames = ['日', '一', '二', '三', '四', '五', '六']
+const cohortPreview = ref<CohortEnrollPreview>()
+const selectedCohort = ref<Cohort>()
+const directTarget = ref<{ kind: 'cohort'; item: Cohort } | { kind: 'special'; item: SpecialClass }>()
+const directCoupon = ref('')
 const tab = ref('cards')
 const query = ref('')
 const sessionMap = computed(() => new Map(sessions.value.map(item => [item.id, item])))
@@ -61,7 +69,11 @@ async function refresh() {
     const tasks: Promise<unknown>[] = []
     if (['home', 'find', 'cards'].includes(page.value)) tasks.push(get<Card[]>('/me/cards').then(value => { cards.value = value }))
     if (['home', 'find', 'bookings'].includes(page.value)) tasks.push(get<Session[]>('/sessions').then(value => { sessions.value = value }))
-    if (page.value === 'find') tasks.push(get<Room[]>('/rooms').then(value => { rooms.value = value }).catch(() => {}))
+    if (page.value === 'find') {
+      tasks.push(get<Room[]>('/rooms').then(value => { rooms.value = value }).catch(() => {}))
+      tasks.push(get<Cohort[]>('/cohorts').then(value => { cohorts.value = value }).catch(() => {}))
+      tasks.push(get<SpecialClass[]>('/special-classes').then(value => { specialClasses.value = value }).catch(() => {}))
+    }
     if (['home', 'bookings'].includes(page.value)) tasks.push(get<Booking[]>('/me/bookings').then(value => { bookings.value = value }))
     if (page.value === 'bookings') tasks.push(get<Waitlist[]>('/me/waitlist').then(value => { waitlist.value = value }))
     if (page.value === 'cards') {
@@ -211,6 +223,42 @@ function submitProof(order: Order) {
     await refresh()
   }, '已送出匯款資訊，等待櫃檯對帳。')
 }
+function previewCohortEnroll(cohort: Cohort) {
+  selectedCohort.value = cohort
+  return run(async () => {
+    cohortPreview.value = await write<CohortEnrollPreview>('/cohorts/' + cohort.id + '/enroll/preview')
+  })
+}
+function confirmCohortEnroll() {
+  if (!selectedCohort.value) return
+  const cohort = selectedCohort.value
+  return run(async () => {
+    await write('/cohorts/' + cohort.id + '/enroll')
+    cohortPreview.value = undefined
+    selectedCohort.value = undefined
+    await refresh()
+    notice.value = '已完成期班「' + cohort.name + '」整期報名！'
+  })
+}
+function openDirectOrder(target: { kind: 'cohort'; item: Cohort } | { kind: 'special'; item: SpecialClass }) {
+  directTarget.value = target
+  directCoupon.value = ''
+  error.value = ''
+}
+function submitDirectOrder() {
+  if (!directTarget.value) return
+  const target = directTarget.value
+  const path = target.kind === 'cohort'
+    ? '/cohorts/' + target.item.id + '/order'
+    : '/special-classes/' + target.item.id + '/order'
+  const code = directCoupon.value.trim().toUpperCase()
+  return run(async () => {
+    const order = await write<Order>(path, code ? { coupon_code: code } : {})
+    directTarget.value = undefined
+    await showCheckout(order)
+    await refresh()
+  }, '已建立直購訂單。')
+}
 </script>
 
 <template>
@@ -240,6 +288,11 @@ function submitProof(order: Order) {
     </template>
 
     <template v-else-if="page === 'find'">
+      <div class="tabs">
+        <button type="button" :class="{ active: findTab === 'regular' }" @click="findTab = 'regular'">一般課程</button>
+        <button type="button" :class="{ active: findTab === 'programs' }" @click="findTab = 'programs'">期班／特別課（{{ cohorts.length + specialClasses.length }}）</button>
+      </div>
+      <template v-if="findTab === 'regular'">
       <label class="search-box"><Search :size="19" /><input v-model="query" type="search" aria-label="搜尋課程名稱" placeholder="搜尋課程名稱" /></label>
       <CalendarBoard :items="visibleSessions" @select="selectSession">
         <template #filters>
@@ -249,17 +302,87 @@ function submitProof(order: Order) {
       <div class="card-grid">
         <article v-for="session in visibleSessions" :key="session.id" class="panel session-card">
           <div class="section-head"><span class="quiet"><CalendarDays :size="16" /> {{ dateTime(session.starts_at) }}</span><Badge :value="session.status" /></div>
-          <h2>{{ session.name }}</h2>
+          <h2>{{ session.special_title || session.name }}</h2>
           <p>結束 {{ dateTime(session.ends_at) }} · {{ session.room_name }}</p>
           <p v-if="autoCancelNotice(session)" class="message warning">{{ autoCancelNotice(session) }}</p>
           <div class="section-head"><strong>{{ points(session.points_cost) }}</strong><span class="quiet">剩餘 {{ Math.max(0, session.capacity - session.booked_count) }} / {{ session.capacity }} 席</span></div>
-          <button v-if="session.booked_count >= session.capacity" class="secondary" :disabled="busy" @click="selectSession(session)">查看候補</button>
+          <button v-if="session.pricing_mode === 'CASH_ONLY'" class="secondary" @click="findTab = 'programs'">專屬直購（前往特別課專區）</button>
+          <button v-else-if="session.booked_count >= session.capacity" class="secondary" :disabled="busy" @click="selectSession(session)">查看候補</button>
           <button v-else class="primary" :disabled="busy" @click="previewBooking(session)">預約預覽 <ArrowRight :size="17" /></button>
         </article>
       </div>
       <Empty v-if="!visibleSessions.length && !load.busy.value" text="目前沒有符合條件的開放場次" />
         </template>
       </CalendarBoard>
+      </template>
+
+      <div v-else class="stack">
+        <section class="panel stack">
+          <div class="section-head"><h2>期班專區</h2><span class="quiet">一次預約整期課程，保留完整名額</span></div>
+          <Empty v-if="!cohorts.length" text="目前尚無開放報名的期班" />
+          <div v-else class="card-grid">
+            <article v-for="item in cohorts" :key="item.id" class="panel session-card">
+              <div class="section-head">
+                <div class="actions">
+                  <Badge value="COHORT" />
+                  <Badge :value="item.pricing_mode" />
+                  <span v-if="item.is_early_bird" class="badge good">早鳥優惠中</span>
+                </div>
+                <span class="quiet">剩 {{ item.remaining_seats }} / {{ item.capacity }} 席</span>
+              </div>
+              <h3>{{ item.name }}</h3>
+              <p class="quiet">{{ item.teacher_name }} · {{ item.room_name ?? '教室待定' }} · {{ item.weekdays.map(d => '週' + weekdayNames[d]).join('、') }} {{ minuteLabel(item.start_minute) }}（共 {{ item.future_session_count }} 堂）</p>
+              <p v-if="item.description">{{ item.description }}</p>
+              <p v-if="item.is_early_bird && item.early_bird_until" class="message success">早鳥價 {{ money(item.early_bird_price_minor!) }}（至 {{ dateTime(item.early_bird_until) }} 止，原價 {{ money(item.direct_price_minor!) }}）</p>
+              <div class="section-head">
+                <strong v-if="item.pricing_mode !== 'CASH_ONLY'">整期 {{ points(item.total_points) }}</strong>
+                <strong v-if="item.active_direct_price_minor">學費 {{ money(item.active_direct_price_minor) }}</strong>
+              </div>
+              <details v-if="item.sessions.length">
+                <summary>查看全部上課日期（{{ item.sessions.length }} 堂）</summary>
+                <ul class="allocation-list">
+                  <li v-for="s in item.sessions" :key="s.id">{{ dateTime(s.starts_at) }} – {{ dateTime(s.ends_at) }}</li>
+                </ul>
+              </details>
+              <div class="actions">
+                <button v-if="item.pricing_mode !== 'CASH_ONLY'" type="button" class="primary small" :disabled="busy || item.remaining_seats <= 0" @click="previewCohortEnroll(item)">點數整期報名</button>
+                <button v-if="item.pricing_mode !== 'POINTS_ONLY'" type="button" class="secondary small" :disabled="busy || item.remaining_seats <= 0" @click="openDirectOrder({ kind: 'cohort', item })">學費直購</button>
+              </div>
+            </article>
+          </div>
+        </section>
+
+        <section class="panel stack">
+          <div class="section-head"><h2>特別課與工作坊專區</h2><span class="quiet">客座名師與主題專場</span></div>
+          <Empty v-if="!specialClasses.length" text="目前尚無開放報名的特別課" />
+          <div v-else class="card-grid">
+            <article v-for="sp in specialClasses" :key="sp.id" class="panel session-card">
+              <div class="section-head">
+                <div class="actions">
+                  <Badge value="SPECIAL" />
+                  <Badge :value="sp.pricing_mode" />
+                  <span v-if="sp.is_early_bird" class="badge good">早鳥優惠中</span>
+                </div>
+                <span class="quiet">剩 {{ sp.remaining_seats }} / {{ sp.capacity }} 席</span>
+              </div>
+              <h3>{{ sp.special_title }}</h3>
+              <p class="quiet">{{ dateTime(sp.starts_at) }} · {{ sp.room_name ?? '教室待定' }}</p>
+              <p class="quiet">{{ sp.guest_teacher_name ? '客座師資：' + sp.guest_teacher_name + ' · ' : '' }}帶班：{{ sp.teacher_name }}</p>
+              <p v-if="sp.special_description">{{ sp.special_description }}</p>
+              <p v-if="sp.pricing_mode === 'CASH_ONLY'" class="message warning">專屬直購（不可扣一般點數）</p>
+              <p v-if="sp.is_early_bird && sp.early_bird_until" class="message success">早鳥價 {{ money(sp.early_bird_price_minor!) }}（至 {{ dateTime(sp.early_bird_until) }} 止，原價 {{ money(sp.direct_price_minor!) }}）</p>
+              <div class="section-head">
+                <strong v-if="sp.pricing_mode !== 'CASH_ONLY'">{{ points(sp.points_cost) }}</strong>
+                <strong v-if="sp.active_direct_price_minor">門票 {{ money(sp.active_direct_price_minor) }}</strong>
+              </div>
+              <div class="actions">
+                <button v-if="sp.pricing_mode !== 'CASH_ONLY'" type="button" class="primary small" :disabled="busy || sp.remaining_seats <= 0" @click="previewBooking(sp)">點數預約</button>
+                <button v-if="sp.pricing_mode !== 'POINTS_ONLY'" type="button" class="secondary small" :disabled="busy || sp.remaining_seats <= 0" @click="openDirectOrder({ kind: 'special', item: sp })">直購特別課門票</button>
+              </div>
+            </article>
+          </div>
+        </section>
+      </div>
     </template>
 
     <template v-else-if="page === 'bookings'">
@@ -378,6 +501,40 @@ function submitProof(order: Order) {
         <div class="actions end"><button class="primary" @click="report(checkout)">已轉帳，回報末五碼</button></div>
       </template>
       <p v-else>請持訂單編號至櫃檯以現金付款。課卡會在櫃檯核帳後開通。</p>
+    </Modal>
+
+    <Modal v-if="cohortPreview && selectedCohort" :title="'確認期班報名 — ' + selectedCohort.name" :locked="busy" @close="cohortPreview = undefined; selectedCohort = undefined">
+      <p>共 <strong>{{ cohortPreview.session_count }} 堂</strong>，合計使用 <strong>{{ points(cohortPreview.total_points_charged) }}</strong>（總價值 {{ money(cohortPreview.total_value_charged_minor) }}）。</p>
+      <ul class="allocation-list">
+        <li v-for="s in cohortPreview.sessions" :key="s.session_id">
+          <strong>{{ dateTime(s.starts_at) }}</strong> · {{ points(s.points_charged) }}
+        </li>
+      </ul>
+      <Feedback :busy="busy" :error="error" />
+      <div class="actions end">
+        <button type="button" class="secondary" :disabled="busy" @click="cohortPreview = undefined; selectedCohort = undefined">返回</button>
+        <button type="button" class="primary" :disabled="busy" @click="confirmCohortEnroll">確認整期報名</button>
+      </div>
+    </Modal>
+
+    <Modal v-if="directTarget" :title="directTarget.kind === 'cohort' ? '期班學費直購' : '特別課門票直購'" :locked="busy" @close="directTarget = undefined">
+      <p><strong>{{ directTarget.kind === 'cohort' ? directTarget.item.name : directTarget.item.special_title }}</strong></p>
+      <p v-if="directTarget.item.active_direct_price_minor">
+        售價：<strong>{{ money(directTarget.item.active_direct_price_minor) }}</strong>
+        <span v-if="directTarget.item.is_early_bird" class="badge good">已套用早鳥價</span>
+      </p>
+      <form class="stack" @submit.prevent="submitDirectOrder">
+        <label>折價券碼（選填）<input v-model="directCoupon" maxlength="32" autocapitalize="characters" autocomplete="off" placeholder="例如 WELCOME15" :disabled="busy" /></label>
+        <div v-if="demo" class="actions">
+          <button type="button" class="secondary small" :disabled="busy" @click="directCoupon = 'WELCOME15'">WELCOME15</button>
+          <button type="button" class="secondary small" :disabled="busy" @click="directCoupon = 'SAVE500'">SAVE500</button>
+        </div>
+        <Feedback :busy="busy" :error="error" />
+        <div class="actions end">
+          <button type="button" class="secondary" :disabled="busy" @click="directTarget = undefined">返回</button>
+          <button type="submit" class="primary" :disabled="busy">建立直購訂單並取得 TWQR</button>
+        </div>
+      </form>
     </Modal>
 
     <Modal v-if="proof" title="回報轉帳資訊" :locked="busy" @close="proof = undefined">

@@ -20,6 +20,7 @@ import {
 } from "./core.ts";
 import { validity } from "./cards.ts";
 import { enqueueNotification } from "./line.ts";
+import { fulfillCohortOrder, fulfillSpecialSessionOrder } from "./cohorts.ts";
 export const csv = z.strictObject({
   csv: z.string().min(1),
   mapping: z.record(z.string(), str).default({}),
@@ -121,6 +122,16 @@ async function settle(
     BigInt(o.total_minor),
   );
   await s.rows("update orders set status='FULFILLED' where id=$1", order);
+  if (o.cohort_id) {
+    await fulfillCohortOrder(c, o.cohort_id, o.student_id, card.id, o.id);
+  } else if (o.special_session_id) {
+    await fulfillSpecialSessionOrder(
+      c,
+      o.special_session_id,
+      o.student_id,
+      card.id,
+    );
+  }
   await enqueueNotification(s, {
     user_id: o.user_id,
     event_type: "ORDER_FULFILLED",
@@ -154,6 +165,7 @@ export function sales(route: Route) {
     orderInput,
     async (c,b) => {
       const {s,u}=c, {plan:p,pricing}=await quote(c,b,true),a=bank();
+      ensure(p.plan_kind === "GENERAL", "INTERNAL_PLAN");
       const {coupon,subtotal_minor,discount_minor,total_minor}=pricing;
       const o = await s.insert("orders", {
         student_id: u.student_id,

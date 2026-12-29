@@ -1,4 +1,4 @@
-import { allocate, calculateCouponDiscount, twqr, units, type OrderPreviewDTO, type Principal, type Role } from '@booking/shared'
+import { allocate, calculateCouponDiscount, formatUnits, twqr, units, type OrderPreviewDTO, type Principal, type Role } from '@booking/shared'
 import Papa from 'papaparse'
 import { needsReauth } from './financeRoutes.ts'
 import { monday, slotAt, taipeiDay } from '../lib/calendar.ts'
@@ -115,8 +115,8 @@ export function resetDemo() {
   completed.status = 'COMPLETED'
   insert('time-offs', { teacher_id: t3.id, starts_at: startAt(parallelDay + 1, 13), ends_at: startAt(parallelDay + 1, 15), reason: '示範請假', active: true })
   for (let weekday = 0; weekday < 7; weekday++) insert('availability', { teacher_id: t.id, weekday, start_minute: 0, end_minute: 1440, active: true })
-  insert('pay-rules', { teacher_id: t.id, course_id: null, rule_type: 'PER_SESSION', rate_minor: '80000', active: true, tiers: [] })
-  insert('pay-rules', { teacher_id: t2.id, course_id: null, rule_type: 'ATTENDANCE_TIER', active: true, tiers: [{ min_people: 1, amount_minor: '50000' }, { min_people: 4, amount_minor: '80000' }] })
+  insert('pay-rules', { teacher_id: t.id, course_id: null, rule_type: 'PER_SESSION', rate_minor: '80000', min_guarantee_minor: '80000', guarantee_mode: 'ALWAYS_IF_COMPLETED', active: true, tiers: [] })
+  insert('pay-rules', { teacher_id: t2.id, course_id: null, rule_type: 'ATTENDANCE_TIER', min_guarantee_minor: '50000', guarantee_mode: 'IF_ATTENDED', active: true, tiers: [{ min_people: 1, min_points: '0', amount_minor: '50000' }, { min_people: 4, min_points: '0', amount_minor: '80000' }] })
   const start = new Date(clock())
   start.setUTCDate(1)
   start.setUTCMonth(start.getUTCMonth() - 1)
@@ -167,6 +167,90 @@ export function resetDemo() {
   })
   enqueueDemoNotification(s.user_id, 'BOOKING_CONFIRMED', 'demo-init-s1', '預約成立通知', '您已成功預約「週末伸展練習」，請準時到課。')
   enqueueDemoNotification(s2.user_id, 'ANNOUNCEMENT', 'demo-init-s2', '教室假期與預約異動通知', '本週日館內進行空調保養，下午 14:00 後場次暫停開放。')
+  const coreCourse = table('courses')[0]
+  const cohortStart = day(offset(3))
+  const cohortEnd = day(offset(28))
+  const demoCohort = insert('cohorts', {
+    name: '春季核心皮拉提斯 4 週期班',
+    description: '連續四週系統性核心訓練，適合想穩定建立肌力基礎的學員。',
+    course_id: coreCourse.id, scheduled_teacher_id: t.id, room_id: room.id,
+    capacity: 10, min_students: 2, pricing_mode: 'HYBRID',
+    total_points: '600', direct_price_minor: '280000', early_bird_price_minor: '240000', early_bird_until: offset(10),
+    weekdays: [new Date(cohortStart + 'T00:00:00Z').getUTCDay()], start_minute: 1170, duration_minutes: 60,
+    start_date: cohortStart, end_date: cohortEnd, enrollment_deadline: offset(2), allow_drop_in: false, cancel_hours: 24, status: 'OPEN',
+  })
+  const cohortDirectPlan = insert('card-plans', {
+    name: '[期班] ' + demoCohort.name, price_minor: '280000', grant_points: '600', category: '__COHORT__:' + demoCohort.id,
+    plan_kind: 'COHORT', activation_mode: 'FIXED_PERIOD', fixed_from: offset(-1), fixed_until: offset(40), active: true,
+  })
+  const cohortEbPlan = insert('card-plans', {
+    name: '[期班早鳥] ' + demoCohort.name, price_minor: '240000', grant_points: '600', category: '__COHORT__:' + demoCohort.id,
+    plan_kind: 'COHORT', activation_mode: 'FIXED_PERIOD', fixed_from: offset(-1), fixed_until: offset(40), active: true,
+  })
+  demoCohort.direct_plan_id = cohortDirectPlan.id
+  demoCohort.early_bird_plan_id = cohortEbPlan.id
+  for (let w = 0; w < 4; w++) {
+    const startIso = slotAt(today + 3 + w * 7, 1170).startsAt
+    insert('sessions', {
+      course_id: coreCourse.id, scheduled_teacher_id: t.id, actual_teacher_id: t.id, room_id: room.id,
+      starts_at: startIso, ends_at: new Date(date(startIso) + 60 * 60000).toISOString(),
+      capacity: 10, points_cost_override: '150', cancel_hours: 24, status: 'OPEN',
+      session_kind: 'COHORT', cohort_id: demoCohort.id, pricing_mode: 'HYBRID', allow_drop_in: false,
+      direct_price_minor: '280000', early_bird_price_minor: '240000', early_bird_until: demoCohort.early_bird_until,
+      direct_plan_id: cohortDirectPlan.id, early_bird_plan_id: cohortEbPlan.id,
+    })
+  }
+  const sp1Start = slotAt(today + 5, 14 * 60).startsAt
+  const sp1 = insert('sessions', {
+    course_id: coreCourse.id, scheduled_teacher_id: t.id, actual_teacher_id: t.id, room_id: room.id,
+    starts_at: sp1Start, ends_at: new Date(date(sp1Start) + 90 * 60000).toISOString(),
+    capacity: 12, points_cost_override: '300', cancel_hours: 24, status: 'OPEN',
+    session_kind: 'SPECIAL', pricing_mode: 'CASH_ONLY', allow_drop_in: true,
+    special_title: '客座大師肌筋膜放鬆工作坊', special_description: '特邀客座物理治療師帶領深度筋膜釋放與呼吸整合，專屬直購場次。',
+    guest_teacher_name: '林大師', direct_price_minor: '180000', early_bird_price_minor: '150000', early_bird_until: offset(4),
+  })
+  sp1.direct_plan_id = insert('card-plans', { name: '[特別課] ' + sp1.special_title, price_minor: '180000', grant_points: '300', category: '__SPECIAL__:' + sp1.id, plan_kind: 'SPECIAL', activation_mode: 'FIXED_PERIOD', fixed_from: offset(-1), fixed_until: offset(15), active: true }).id
+  sp1.early_bird_plan_id = insert('card-plans', { name: '[特別課早鳥] ' + sp1.special_title, price_minor: '150000', grant_points: '300', category: '__SPECIAL__:' + sp1.id, plan_kind: 'SPECIAL', activation_mode: 'FIXED_PERIOD', fixed_from: offset(-1), fixed_until: offset(15), active: true }).id
+  const sp2Start = slotAt(today + 6, 15 * 60).startsAt
+  const sp2 = insert('sessions', {
+    course_id: coreCourse.id, scheduled_teacher_id: t2.id, actual_teacher_id: t2.id, room_id: smallRoom.id,
+    starts_at: sp2Start, ends_at: new Date(date(sp2Start) + 90 * 60000).toISOString(),
+    capacity: 8, points_cost_override: '250', cancel_hours: 24, status: 'OPEN',
+    session_kind: 'SPECIAL', pricing_mode: 'HYBRID', allow_drop_in: true,
+    special_title: '假日核心進階特訓專場', special_description: '90 分鐘高強度核心與平衡挑戰，可使用點數預約或直接購票。',
+    guest_teacher_name: null, direct_price_minor: '120000', early_bird_price_minor: null, early_bird_until: null,
+  })
+  sp2.direct_plan_id = insert('card-plans', { name: '[特別課] ' + sp2.special_title, price_minor: '120000', grant_points: '250', category: '__SPECIAL__:' + sp2.id, plan_kind: 'SPECIAL', activation_mode: 'FIXED_PERIOD', fixed_from: offset(-1), fixed_until: offset(15), active: true }).id
+  const initSummary = parallelLiveSummary()
+  for (const offsetDays of [-2, -1]) {
+    const chkDate = day(offset(offsetDays))
+    insert('parallel-checks', {
+      created_at: offset(offsetDays),
+      check_date: chkDate,
+      source: 'OMCEAN',
+      actor_id: adminAcc.id,
+      total_legacy_students: initSummary.active_students_count,
+      total_new_students: initSummary.active_students_count,
+      matched_count: initSummary.active_students_count,
+      drift_count: 0,
+      only_legacy_count: 0,
+      only_new_count: 0,
+      legacy_total_points: initSummary.total_available_points,
+      new_total_points: initSummary.total_available_points,
+      points_diff: '0',
+      status: 'CLEAN',
+      note: '前日例行並行對帳（零差異）',
+      report: {
+        options: { points_scale: 'DECIMAL', include_reserved: false, source: 'OMCEAN', csv_row_count: 1 },
+        items: [{
+          classification: 'MATCHED', student_id: s.id, legacy_id: 'OMC-001', email: s.email, name: s.name,
+          legacy_points: initSummary.total_available_points, new_points: initSummary.total_available_points,
+          new_available_points: initSummary.total_available_points, new_reserved_points: initSummary.total_reserved_points,
+          diff_points: '0', legacy_rows_merged: 1,
+        }],
+      },
+    })
+  }
   healthRun()
 }
 
@@ -336,6 +420,20 @@ function promote(session: Row) {
   }
 }
 export function demoSamples(kind: string): string {
+  if (kind === 'parallel_clean' || kind === 'parallel_drift') {
+    const lines = ['email,legacy_id,name,remaining_points']
+    let drifted = false
+    for (const stu of table('students')) {
+      if (stu.status === 'ARCHIVED') continue
+      const avail = only('cards', 'student_id', stu.id)
+        .filter(c => c.status !== 'VOIDED' && c.status !== 'VOID')
+        .reduce((acc, c) => acc + minor(c.balance_points), 0n)
+      if (avail === 0n) continue
+      const pts = kind === 'parallel_drift' && !drifted ? (drifted = true, avail + 100n) : avail
+      lines.push(`${stu.email},OMC-${stu.id.slice(0, 6)},${stu.name},${formatUnits(pts)}`)
+    }
+    return lines.join('\n')
+  }
   if (kind === 'bank') return 'tx_date,amount_minor,last5,reference\n' + [',800000,00420,DEMO-BANK-001', ',360000,,DEMO-BANK-002', ',999900,00001,DEMO-BANK-003'].map(line => day() + line).join('\n')
   if (kind === 'students') return 'legacy_id,email,name,phone\nDEMO-S01,omcean-sample@example.test,王示範,'
   if (kind === 'cards') return 'legacy_id,student_id,original_points,remaining_points,paid_amount_minor,remaining_value_minor,purchased_at,activated_at,expires_at,category\nDEMO-C01,DEMO-S01,1000,750,360000,270000,' + [offset(-3), offset(-3), offset(65), '團體'].join(',')
@@ -581,7 +679,7 @@ read('/sessions/:id', 'USER', ({ args }) => {
   const session = row('sessions', args[0]); return sessionOpen(session) ? sessionInfo(session) : missing()
 })
 for (const entity of ['courses', 'card-plans']) {
-  read('/' + entity, 'USER', () => table(entity).filter(item => item.active))
+  read('/' + entity, 'USER', () => table(entity).filter(item => item.active && (entity !== 'card-plans' || !item.plan_kind || item.plan_kind === 'REGULAR')))
   read('/' + entity + '/:id', 'USER', ({ args }) => { const item = row(entity, args[0]); return item.active ? item : missing() })
 }
 read('/me/cards', st, ctx => only('cards', 'student_id', student(ctx)))
@@ -677,6 +775,11 @@ function fulfill(order: Row, reference: string, entry?: Row) {
   order.card_id = card.id
   if (entry) entry.matched_order_id = order.id
   journal('SALE', order.id, entry ? 'BANK' : 'CASH', 'AVAILABLE', minor(order.total_minor))
+  if (order.cohort_id) {
+    demoEnrollCohort(text(order.cohort_id), text(order.student_id), false, card.id, order.id)
+  } else if (order.special_session_id) {
+    confirmBooking(text(order.student_id), row('sessions', order.special_session_id), [card], true)
+  }
   const stu = table('students').find(item => item.id === order.student_id)
   if (stu) enqueueDemoNotification(stu.user_id, 'ORDER_FULFILLED', 'order_fulfilled:' + order.id, '課卡開通通知', '您的訂單已核帳完成並開通課卡。', { order_id: order.id, card_id: card.id })
   return { order_id: order.id, card_id: card.id, payment_id: payment.id }
@@ -842,9 +945,12 @@ for (const entity of catalog) {
         if (checkAt && date(checkAt) > date(next.starts_at)) conflict('自動停課檢核時間須在開課時間或之前。')
       }
       if (entity === 'pay-rules') {
-        if (['BASE_PLUS_HEAD', 'BASE_SALARY', 'PER_SESSION', 'HOURLY', 'PER_POINT'].includes(text(body.rule_type))) assert(minor(body.rate_minor) >= 0n, '費率不可為負。')
-        if (body.rule_type === 'ATTENDANCE_TIER') assert(Array.isArray(body.tiers) && body.tiers.length > 0, '至少需要一筆階梯。')
+        if (['BASE_PLUS_HEAD', 'BASE_PLUS_POINT', 'BASE_SALARY', 'PER_SESSION', 'HOURLY', 'PER_POINT'].includes(text(body.rule_type))) assert(minor(body.rate_minor ?? '0') >= 0n, '費率不可為負。')
+        if (['ATTENDANCE_TIER', 'POINT_TIER'].includes(text(body.rule_type))) assert(Array.isArray(body.tiers) && body.tiers.length > 0, '至少需要一筆階梯。')
         next.tiers = body.tiers ?? []
+        next.min_guarantee_minor = body.min_guarantee_minor ?? '0'
+        next.guarantee_mode = body.guarantee_mode ?? 'IF_ATTENDED'
+        next.threshold_points = body.threshold_points ?? '0'
         if (current) current.active = false
         return insert(entity, next)
       }
@@ -1171,22 +1277,71 @@ post('/teachers/me/sessions/:id/attendance', te, ctx => {
   }
   return { count: records.length }
 })
-function fee(rule: Row | undefined, people: number, minutes: number, points: bigint, revenue: bigint) {
-  if (!rule || !people) return 0n
+function computeDemoSessionPay(rule: Row | Data | undefined, params: { people: number; minutes: number; points: bigint; revenue: bigint }) {
+  if (!rule) return { computed_minor: 0n, min_guarantee_minor: 0n, guarantee_mode: 'IF_ATTENDED', guarantee_applied: false, final_amount_minor: 0n }
+  const { people, minutes, points, revenue } = params
   const rate = minor(rule.rate_minor ?? '0')
+  const extra = minor(rule.extra_minor ?? '0')
+  const thresholdPoints = minor(rule.threshold_points ?? '0')
+  const minGuarantee = minor(rule.min_guarantee_minor ?? '0')
+  const guaranteeMode = text(rule.guarantee_mode || 'IF_ATTENDED')
+  const tiers = (rule.tiers ?? []) as { min_people?: number; min_points?: string; amount_minor: string }[]
+  let computed = rate
   switch (rule.rule_type) {
-    case 'PER_SESSION': return rate
-    case 'HOURLY': return rate * BigInt(minutes) / 60n
-    case 'PER_POINT': return rate * points / 100n
-    case 'BASE_PLUS_HEAD': return rate + BigInt(Math.max(0, people - rule.threshold)) * minor(rule.extra_minor)
-    case 'REVENUE_SHARE': return revenue * BigInt(rule.share_bps ?? 0) / 10000n
-    case 'ATTENDANCE_TIER': {
-      const tiers = rule.tiers as { min_people: number; amount_minor: string }[]
-      return minor([...tiers].sort((a,b) => b.min_people - a.min_people).find(tier => tier.min_people <= people)?.amount_minor ?? '0')
+    case 'PER_SESSION': computed = rate; break
+    case 'HOURLY': computed = rate * BigInt(minutes) / 60n; break
+    case 'PER_POINT': computed = rate * points / 100n; break
+    case 'BASE_PLUS_HEAD': computed = rate + BigInt(Math.max(0, people - Number(rule.threshold ?? 0))) * extra; break
+    case 'BASE_PLUS_POINT': {
+      const excess = points > thresholdPoints ? points - thresholdPoints : 0n
+      computed = rate + (excess * extra) / 100n
+      break
     }
-    default: return 0n
+    case 'REVENUE_SHARE': computed = revenue * BigInt(Number(rule.share_bps ?? 0)) / 10000n; break
+    case 'ATTENDANCE_TIER': {
+      const sorted = [...tiers].sort((a, b) => Number(b.min_people ?? 0) - Number(a.min_people ?? 0))
+      computed = minor(sorted.find(tier => Number(tier.min_people ?? 0) <= people)?.amount_minor ?? '0')
+      break
+    }
+    case 'POINT_TIER': {
+      const sorted = [...tiers].sort((a, b) => {
+        const diff = minor(b.min_points ?? '0') - minor(a.min_points ?? '0')
+        return diff > 0n ? 1 : diff < 0n ? -1 : 0
+      })
+      computed = minor(sorted.find(tier => points >= minor(tier.min_points ?? '0'))?.amount_minor ?? '0')
+      break
+    }
+    default: computed = 0n
   }
+  const raw = people > 0 ? computed : 0n
+  let finalAmount = raw
+  let guaranteeApplied = false
+  if (minGuarantee > 0n) {
+    const eligible = guaranteeMode === 'ALWAYS_IF_COMPLETED' || people > 0
+    if (eligible && raw < minGuarantee) {
+      finalAmount = minGuarantee
+      guaranteeApplied = true
+    }
+  }
+  return { computed_minor: raw, min_guarantee_minor: minGuarantee, guarantee_mode: guaranteeMode, guarantee_applied: guaranteeApplied, final_amount_minor: finalAmount }
 }
+post('/admin/pay-rules/simulate', admin, ({ body }) => {
+  const people = Number(body.people)
+  const duration = Number(body.duration_minutes)
+  assert(Number.isInteger(people) && people >= 0 && Number.isInteger(duration) && duration >= 1 && duration <= 1440, '模擬參數格式不正確。')
+  const totalPoints = BigInt(people) * minor(body.unit_points)
+  const revenue = BigInt(people) * minor(body.unit_value_minor)
+  const calc = computeDemoSessionPay(body, { people, minutes: duration, points: totalPoints, revenue })
+  return {
+    people,
+    total_points: totalPoints.toString(),
+    revenue_minor: revenue.toString(),
+    computed_minor: calc.computed_minor.toString(),
+    min_guarantee_minor: calc.min_guarantee_minor.toString(),
+    guarantee_applied: calc.guarantee_applied,
+    final_amount_minor: calc.final_amount_minor.toString(),
+  }
+})
 post('/teachers/me/sessions/:id/complete', te, ctx => {
   const session = belongs(row('sessions', ctx.args[0]), 'actual_teacher_id', teacher(ctx))
   const bookings = sessionBookings(session.id)
@@ -1199,10 +1354,20 @@ post('/teachers/me/sessions/:id/complete', te, ctx => {
   const minutes = Math.round((date(session.ends_at) - date(session.starts_at)) / 60000)
   const points = paid.reduce((sum, item) => sum + minor(item.points_charged), 0n)
   const revenue = paid.reduce((sum, item) => sum + minor(item.value_charged_minor), 0n)
+  const calc = computeDemoSessionPay(rule, { people: paid.length, minutes, points, revenue })
   for (const booking of bookings) settleBooking(booking, false)
   session.status = 'COMPLETED'
   return insert('estimates', { session_id: session.id, starts_at: session.starts_at, teacher_id: session.actual_teacher_id,
-    minutes, people: paid.length, points: points.toString(), revenue_minor: revenue.toString(), amount_minor: fee(rule, paid.length, minutes, points, revenue).toString(), rule_snapshot: structuredClone(rule ?? null) })
+    minutes, people: paid.length, points: points.toString(), revenue_minor: revenue.toString(), amount_minor: calc.final_amount_minor.toString(),
+    rule_snapshot: {
+      ...(structuredClone(rule ?? {}) as Record<string, unknown>),
+      attended: bookings.filter(item => item.status === 'ATTENDED').length,
+      no_show: bookings.filter(item => item.status === 'NO_SHOW').length,
+      computed_minor: calc.computed_minor.toString(),
+      min_guarantee_minor: calc.min_guarantee_minor.toString(),
+      guarantee_mode: calc.guarantee_mode,
+      guarantee_applied: calc.guarantee_applied,
+    } })
 })
 read('/teachers/me/payroll/estimate', te, ctx => only('estimates', 'teacher_id', teacher(ctx)).filter(item => period(item.starts_at) === period()))
 read('/teachers/me/payroll/statements', te, ctx => only('payroll-statements', 'teacher_id', teacher(ctx)).filter(item => ['CONFIRMED','PAID'].includes(item.status)))
@@ -1767,6 +1932,435 @@ post('/admin/migrations/:id/rollback', admin, ({ args }) => {
   }
   batch.status = 'ROLLED_BACK'
   return { id: batch.id, status: batch.status }
+})
+
+function parallelLiveSummary() {
+  const activeStudents = table('students').filter(s => s.status === 'ACTIVE').length
+  const liveCards = table('cards').filter(c => c.status !== 'VOIDED' && c.status !== 'VOID')
+  const activeCards = liveCards.filter(c => c.status === 'ACTIVE').length
+  let availPts = 0n, resPts = 0n, deferred = 0n
+  for (const c of liveCards) {
+    availPts += minor(c.balance_points)
+    resPts += minor(c.reserved_points)
+    deferred += minor(c.available_value_minor) + minor(c.reserved_value_minor)
+  }
+  const upcoming = table('bookings').filter(b => b.status === 'CONFIRMED' && date(b.starts_at) > Date.now()).length
+  return {
+    active_students_count: activeStudents,
+    active_cards_count: activeCards,
+    total_available_points: availPts.toString(),
+    total_reserved_points: resPts.toString(),
+    total_points: (availPts + resPts).toString(),
+    total_deferred_minor: deferred.toString(),
+    upcoming_bookings_count: upcoming,
+  }
+}
+const parallelSummaryView = ({ report: _report, ...summary }: Row) => summary
+function consecutiveCleanDays(checks: Row[]) {
+  const byDate = new Map<string, Row>()
+  for (const chk of checks) {
+    const d = text(chk.check_date)
+    if (!byDate.has(d)) byDate.set(d, chk)
+  }
+  const dates = [...byDate.keys()].sort((a, b) => b.localeCompare(a))
+  if (!dates.length) return 0
+  let count = 0
+  let expected: string | null = null
+  for (const d of dates) {
+    if (expected && d !== expected) break
+    const chk = byDate.get(d)!
+    if (chk.status !== 'CLEAN' || text(chk.points_diff) !== '0') break
+    count++
+    const prevDate: Date = new Date(d + 'T00:00:00.000Z')
+    prevDate.setUTCDate(prevDate.getUTCDate() - 1)
+    expected = prevDate.toISOString().slice(0, 10)
+  }
+  return count
+}
+read('/admin/parallel/status', admin, () => {
+  const checks = [...table('parallel-checks')].sort((a, b) => date(b.created_at) - date(a.created_at))
+  const latestRec = table('reconciliation-runs')[0] ?? null
+  const cleanDays = consecutiveCleanDays(checks)
+  return {
+    taipei_today: day(),
+    live_summary: parallelLiveSummary(),
+    latest_reconciliation: latestRec ? { id: latestRec.id, result: latestRec.result, created_at: latestRec.created_at } : null,
+    latest_check: checks[0] ? parallelSummaryView(checks[0]) : null,
+    consecutive_clean_days: cleanDays,
+    cutover_ready: cleanDays >= 3 && latestRec?.result === 'PASS',
+    recent_checks: checks.slice(0, 10).map(parallelSummaryView),
+  }
+})
+read('/admin/parallel/checks', admin, () =>
+  [...table('parallel-checks')].sort((a, b) => date(b.created_at) - date(a.created_at)).slice(0, 30).map(parallelSummaryView),
+)
+read('/admin/parallel/checks/:id', admin, ({ args }) => row('parallel-checks', args[0]))
+post('/admin/parallel/compare', admin, ({ actor, body }) => {
+  const scale = body.points_scale === 'UNITS' ? 'UNITS' : 'DECIMAL'
+  const includeRes = body.include_reserved === true
+  const source = text(body.source).trim() || 'OMCEAN'
+  const note = text(body.note).trim().slice(0, 500)
+  const rawCsv = text(body.csv).replace(/^\uFEFF/, '')
+  assert(rawCsv.trim().length > 0, '請提供舊系統 CSV 內容。')
+  const rows = csvRows({ csv: rawCsv, mapping: body.mapping && Object.keys(body.mapping as Data).length ? body.mapping : undefined })
+  const parsePts = (val: unknown) => {
+    const s = text(val).trim()
+    if (!s) return 0n
+    const n = scale === 'UNITS' ? minor(s) : units(s)
+    assert(n >= 0n, '點數不可為負數。')
+    return n
+  }
+  const newMap = new Map<string, { student: Row; avail: bigint; res: bigint; total: bigint; legacyId: string | null }>()
+  for (const stu of table('students')) {
+    if (stu.status === 'ARCHIVED') continue
+    let avail = 0n, res = 0n
+    for (const c of only('cards', 'student_id', stu.id)) {
+      if (c.status === 'VOIDED' || c.status === 'VOID') continue
+      avail += minor(c.balance_points); res += minor(c.reserved_points)
+    }
+    const keyRow = table('migration-keys').find(k => k.source === source && k.kind === 'students' && k.target_id === stu.id)
+    newMap.set(stu.id, { student: stu, avail, res, total: includeRes ? avail + res : avail, legacyId: keyRow ? text(keyRow.legacy_id) : null })
+  }
+  const byEmail = new Map([...newMap.values()].map(v => [text(v.student.email).toLowerCase(), v.student.id]))
+  const byLegacy = new Map([...newMap.values()].filter(v => v.legacyId).map(v => [v.legacyId!, v.student.id]))
+  const legacyGroups = new Map<string, { studentId: string | null; legacyId: string | null; email: string | null; name: string | null; pts: bigint; count: number }>()
+  for (const r of rows) {
+    const email = text(r.email).trim().toLowerCase() || null
+    const legacyId = text(r.legacy_id).trim() || null
+    assert(email || legacyId, '每列 CSV 須至少提供 email 或 legacy_id。')
+    assert(text(r.remaining_points).trim() !== '', '每列 CSV 須提供 remaining_points。')
+    let pts = parsePts(r.remaining_points)
+    if (includeRes && r.reserved_points) pts += parsePts(r.reserved_points)
+    const matchedSid = (legacyId ? byLegacy.get(legacyId) : undefined) ?? (email ? byEmail.get(email) : undefined) ?? null
+    const groupKey = matchedSid ? 'S:' + matchedSid : (legacyId ? 'L:' + legacyId : 'E:' + email)
+    const cur = legacyGroups.get(groupKey)
+    if (cur) {
+      cur.pts += pts; cur.count++
+      cur.legacyId ??= legacyId; cur.email ??= email; cur.name ??= (text(r.name).trim() || null)
+    } else {
+      legacyGroups.set(groupKey, { studentId: matchedSid, legacyId, email, name: text(r.name).trim() || null, pts, count: 1 })
+    }
+  }
+  const items: Data[] = []
+  const seenSids = new Set<string>()
+  let legacyTotal = 0n, newTotal = 0n, matched = 0, drift = 0, onlyLegacy = 0, onlyNew = 0
+  for (const g of legacyGroups.values()) {
+    legacyTotal += g.pts
+    if (g.studentId) {
+      seenSids.add(g.studentId)
+      const nv = newMap.get(g.studentId)!
+      newTotal += nv.total
+      const diff = nv.total - g.pts
+      const cls = diff === 0n ? 'MATCHED' : 'POINT_DRIFT'
+      if (cls === 'MATCHED') matched++; else drift++
+      items.push({
+        classification: cls, student_id: g.studentId, legacy_id: g.legacyId ?? nv.legacyId,
+        email: text(nv.student.email), name: text(nv.student.name),
+        legacy_points: g.pts.toString(), new_points: nv.total.toString(),
+        new_available_points: nv.avail.toString(), new_reserved_points: nv.res.toString(),
+        diff_points: diff.toString(), legacy_rows_merged: g.count,
+      })
+    } else {
+      onlyLegacy++
+      items.push({
+        classification: 'ONLY_IN_LEGACY', student_id: null, legacy_id: g.legacyId, email: g.email, name: g.name,
+        legacy_points: g.pts.toString(), new_points: '0', new_available_points: '0', new_reserved_points: '0',
+        diff_points: (-g.pts).toString(), legacy_rows_merged: g.count,
+      })
+    }
+  }
+  for (const [sid, nv] of newMap.entries()) {
+    if (seenSids.has(sid) || nv.total <= 0n) continue
+    onlyNew++
+    newTotal += nv.total
+    items.push({
+      classification: 'ONLY_IN_NEW', student_id: sid, legacy_id: nv.legacyId,
+      email: text(nv.student.email), name: text(nv.student.name),
+      legacy_points: '0', new_points: nv.total.toString(),
+      new_available_points: nv.avail.toString(), new_reserved_points: nv.res.toString(),
+      diff_points: nv.total.toString(), legacy_rows_merged: 0,
+    })
+  }
+  const rank: Record<string, number> = { POINT_DRIFT: 0, ONLY_IN_LEGACY: 1, ONLY_IN_NEW: 2, MATCHED: 3 }
+  const absBig = (v: bigint) => (v < 0n ? -v : v)
+  items.sort((a, b) => rank[text(a.classification)] - rank[text(b.classification)] ||
+    (absBig(minor(b.diff_points)) > absBig(minor(a.diff_points)) ? 1 : absBig(minor(b.diff_points)) < absBig(minor(a.diff_points)) ? -1 : 0))
+  const pointsDiff = newTotal - legacyTotal
+  const status = drift === 0 && onlyLegacy === 0 && onlyNew === 0 && pointsDiff === 0n ? 'CLEAN' : 'DRIFT_DETECTED'
+  return insert('parallel-checks', {
+    check_date: day(), source, actor_id: actor!.id,
+    total_legacy_students: legacyGroups.size, total_new_students: seenSids.size + onlyNew,
+    matched_count: matched, drift_count: drift, only_legacy_count: onlyLegacy, only_new_count: onlyNew,
+    legacy_total_points: legacyTotal.toString(), new_total_points: newTotal.toString(), points_diff: pointsDiff.toString(),
+    status, note,
+    report: { options: { points_scale: scale, include_reserved: includeRes, source, csv_row_count: rows.length }, items },
+  })
+})
+read('/admin/parallel/export', admin, ({ query }) => {
+  const kind = query.get('kind')
+  assert(kind === 'students_balances' || kind === 'upcoming_bookings' || kind === 'recent_orders', '不支援的匯出類型。')
+  const taipeiToday = day()
+  const exported_at = clock()
+  const filename = `parallel-${kind}-${taipeiToday}.csv`
+  if (kind === 'students_balances') {
+    const headers = ['學員姓名', 'Email', '電話', '狀態', '舊系統編號', '可用點數', '預約保留點數', '預收剩餘價值（元）', '最早到期日']
+    const rows = table('students').map(stu => {
+      const cards = only('cards', 'student_id', stu.id).filter(c => c.status !== 'VOIDED' && c.status !== 'VOID')
+      let ap = 0n, rp = 0n, val = 0n
+      let earliest = ''
+      for (const c of cards) {
+        ap += minor(c.balance_points); rp += minor(c.reserved_points)
+        val += minor(c.available_value_minor) + minor(c.reserved_value_minor)
+        if (c.expires_at && (!earliest || date(c.expires_at) < date(earliest))) earliest = text(c.expires_at)
+      }
+      const keyRow = table('migration-keys').find(k => k.kind === 'students' && k.target_id === stu.id)
+      return [
+        text(stu.name), text(stu.email), text(stu.phone), text(stu.status), text(keyRow?.legacy_id),
+        formatUnits(ap), formatUnits(rp), formatUnits(val), earliest ? day(earliest) : '',
+      ]
+    })
+    return { kind, exported_at, taipei_today: taipeiToday, filename, headers, rows }
+  }
+  if (kind === 'upcoming_bookings') {
+    const headers = ['預約編號', '開課日期時間（台北）', '課程名稱', '教室', '授課老師', '學員姓名', 'Email', '扣除點數', '預約狀態']
+    const rows = table('bookings')
+      .filter(b => b.status === 'CONFIRMED' && date(b.starts_at) > Date.now())
+      .sort((a, b) => date(a.starts_at) - date(b.starts_at))
+      .map(b => {
+        const sess = row('sessions', b.session_id)
+        const info = sessionInfo(sess)
+        const stu = row('students', b.student_id)
+        const t = table('teachers').find(x => x.id === sess.actual_teacher_id)
+        return [b.id, text(b.starts_at), info.name, text(info.room_name), text(t?.name), text(stu.name), text(stu.email), formatUnits(minor(b.points_charged)), text(b.status)]
+      })
+    return { kind, exported_at, taipei_today: taipeiToday, filename, headers, rows }
+  }
+  const headers = ['訂單編號', '建立時間（台北）', '學員姓名', 'Email', '方案名稱', '原價', '折價券折扣', '實付金額', '訂單狀態', '付款方式', '核帳參考號']
+  const rows = table('orders').slice(0, 1000).map(o => {
+    const stu = table('students').find(s => s.id === o.student_id)
+    const pay = table('payments').find(p => p.order_id === o.id)
+    return [
+      o.id, text(o.created_at), text(stu?.name), text(stu?.email), text(o.plan_snapshot?.name),
+      formatUnits(minor(o.subtotal_minor)), formatUnits(minor(o.discount_minor)), formatUnits(minor(o.total_minor)),
+      text(o.status), o.bank_account_id ? '銀行轉帳' : '現金', text(pay?.reference),
+    ]
+  })
+  return { kind, exported_at, taipei_today: taipeiToday, filename, headers, rows }
+})
+
+function demoResolvePricing(item: Row) {
+  if (item.pricing_mode === 'POINTS_ONLY' || !item.direct_price_minor) {
+    return { active_direct_price_minor: null, is_early_bird: false }
+  }
+  const is_early_bird = Boolean(item.early_bird_price_minor && item.early_bird_until && date(item.early_bird_until) > Date.now())
+  return {
+    active_direct_price_minor: is_early_bird ? text(item.early_bird_price_minor) : text(item.direct_price_minor),
+    is_early_bird,
+  }
+}
+function demoSplitPoints(total: bigint, n: number): bigint[] {
+  assert(n > 0 && total >= BigInt(n), '整期總點數不足以均分各堂。')
+  let remPts = total, remCount = BigInt(n)
+  const out: bigint[] = []
+  for (let i = 0; i < n; i++) {
+    const pts = allocate(remPts, 1n, remCount)
+    out.push(pts); remPts -= pts; remCount -= 1n
+  }
+  return out
+}
+function demoListCohorts(publicOnly: boolean) {
+  return table('cohorts').flatMap(co => {
+    const rawSessions = only('sessions', 'cohort_id', co.id).sort((a, b) => date(a.starts_at) - date(b.starts_at))
+    const future = rawSessions.filter(s => s.status === 'OPEN' && date(s.starts_at) > Date.now()).map(sessionInfo)
+    if (publicOnly && (co.status !== 'OPEN' || future.length === 0)) return []
+    const enrolled = only('cohort-enrollments', 'cohort_id', co.id).filter(e => e.status === 'ENROLLED').length
+    const minLeft = future.length ? Math.min(...future.map(s => Math.max(0, s.capacity - s.booked_count))) : Number(co.capacity)
+    const course = table('courses').find(c => c.id === co.course_id)
+    const t = table('teachers').find(x => x.id === co.scheduled_teacher_id)
+    const r = co.room_id ? table('rooms').find(x => x.id === co.room_id) : undefined
+    return [{
+      ...co,
+      ...demoResolvePricing(co),
+      course_name: text(course?.name),
+      teacher_name: text(t?.name),
+      room_name: r ? text(r.name) : null,
+      session_count: rawSessions.filter(s => s.status !== 'CANCELLED').length,
+      future_session_count: future.length,
+      enrolled_count: enrolled,
+      remaining_seats: Math.max(0, Math.min(minLeft, Number(co.capacity) - enrolled)),
+      sessions: rawSessions.map(sessionInfo),
+    }]
+  })
+}
+function demoListSpecials(publicOnly: boolean) {
+  return table('sessions')
+    .filter(s => s.session_kind === 'SPECIAL' && (!publicOnly || (s.status === 'OPEN' && date(s.starts_at) > Date.now())))
+    .sort((a, b) => publicOnly ? date(a.starts_at) - date(b.starts_at) : date(b.starts_at) - date(a.starts_at))
+    .map(s => {
+      const info = sessionInfo(s)
+      const course = table('courses').find(c => c.id === s.course_id)
+      const t = table('teachers').find(x => x.id === s.actual_teacher_id)
+      return {
+        ...info,
+        ...demoResolvePricing(s),
+        course_name: text(course?.name),
+        teacher_name: text(t?.name),
+        remaining_seats: Math.max(0, info.capacity - info.booked_count),
+      }
+    })
+}
+function demoEnrollCohort(cohortId: string, studentId: string, previewOnly: boolean, dedicatedCardId?: string, orderId?: string) {
+  const cohort = row('cohorts', cohortId)
+  if (cohort.status !== 'OPEN') conflict('期班目前未開放報名。')
+  if (!dedicatedCardId && cohort.pricing_mode === 'CASH_ONLY') conflict('此期班僅支援學費直購。')
+  if (only('cohort-enrollments', 'cohort_id', cohortId).some(e => e.student_id === studentId && e.status === 'ENROLLED')) conflict('已報名此期班。')
+  const sessions = only('sessions', 'cohort_id', cohortId).filter(s => s.status === 'OPEN' && date(s.starts_at) > Date.now()).sort((a, b) => date(a.starts_at) - date(b.starts_at))
+  if (!sessions.length) conflict('此期班沒有未來可預約堂次。')
+  const cards = dedicatedCardId ? [row('cards', dedicatedCardId)] : table('cards')
+  if (previewOnly) {
+    const clonedCards = structuredClone(cards)
+    let totalPts = 0n, totalVal = 0n
+    const sessionPreviews = sessions.map(sess => {
+      const p = planBooking(studentId, sess, clonedCards, true)
+      for (const a of p.allocations) {
+        const c = clonedCards.find(x => x.id === a.card_id)!
+        c.balance_points = (minor(c.balance_points) - minor(a.points)).toString()
+        c.available_value_minor = (minor(c.available_value_minor) - minor(a.amount_minor)).toString()
+      }
+      totalPts += minor(p.points_charged); totalVal += minor(p.value_charged_minor)
+      return { session_id: sess.id, starts_at: sess.starts_at, ends_at: sess.ends_at, points_charged: p.points_charged, value_charged_minor: p.value_charged_minor, allocations: p.allocations }
+    })
+    return { cohort_id: cohort.id, session_count: sessions.length, total_points_charged: totalPts.toString(), total_value_charged_minor: totalVal.toString(), sessions: sessionPreviews }
+  }
+  const bookings = sessions.map(sess => confirmBooking(studentId, sess, cards, true))
+  const totalPts = bookings.reduce((acc, b) => acc + minor(b.points_charged), 0n)
+  const totalVal = bookings.reduce((acc, b) => acc + minor(b.value_charged_minor), 0n)
+  const enrollment = insert('cohort-enrollments', {
+    cohort_id: cohort.id, student_id: studentId, payment_mode: dedicatedCardId ? 'DIRECT' : 'POINTS',
+    order_id: orderId ?? null, status: 'ENROLLED', points_charged: totalPts.toString(), value_charged_minor: totalVal.toString(), session_count: sessions.length,
+  })
+  return { enrollment, bookings }
+}
+read('/cohorts', 'USER', () => demoListCohorts(true))
+read('/admin/cohorts', admin, () => demoListCohorts(false))
+read('/admin/cohorts/:id/enrollments', admin, ({ args }) => {
+  row('cohorts', args[0])
+  return only('cohort-enrollments', 'cohort_id', args[0]).map(e => {
+    const stu = table('students').find(s => s.id === e.student_id)
+    return { ...e, student_name: text(stu?.name), email: text(stu?.email) }
+  })
+})
+post('/admin/cohorts/preview', admin, ({ body }) => {
+  const { total_candidates, valid, conflicts } = evaluateDemoSeries(body)
+  return { total_candidates, valid, conflicts }
+})
+post('/admin/cohorts', admin, ({ body }) => {
+  const { uniqueWeekdays, roomId, valid, conflicts } = evaluateDemoSeries(body)
+  if ((body.conflict_policy ?? 'SKIP') === 'FAIL' && conflicts.length > 0) conflict(conflicts[0].reason)
+  if (!valid.length) conflict(conflicts[0]?.reason ?? 'NO_VALID_SESSIONS')
+  const totalPts = minor(body.total_points)
+  const ptsPerSession = demoSplitPoints(totalPts, valid.length)
+  const cohort = insert('cohorts', {
+    name: text(body.name).trim(), description: text(body.description).trim(),
+    course_id: body.course_id, scheduled_teacher_id: body.scheduled_teacher_id, room_id: roomId,
+    capacity: Number(body.capacity), min_students: Number(body.min_students ?? 0),
+    pricing_mode: body.pricing_mode ?? 'HYBRID', total_points: totalPts.toString(),
+    direct_price_minor: body.direct_price_minor ?? null, early_bird_price_minor: body.early_bird_price_minor ?? null,
+    early_bird_until: body.early_bird_until ?? null, weekdays: uniqueWeekdays,
+    start_minute: Number(body.start_minute), duration_minutes: Number(body.duration_minutes),
+    start_date: body.start_date, end_date: body.end_date, enrollment_deadline: body.enrollment_deadline ?? null,
+    allow_drop_in: body.allow_drop_in === true, cancel_hours: Number(body.cancel_hours ?? 24), status: 'OPEN',
+  })
+  if (cohort.pricing_mode !== 'POINTS_ONLY' && cohort.direct_price_minor) {
+    const fixedUntil = new Date(date(valid[valid.length - 1].ends_at) + 7 * DAY).toISOString()
+    cohort.direct_plan_id = insert('card-plans', { name: '[期班] ' + cohort.name, price_minor: cohort.direct_price_minor, grant_points: cohort.total_points, category: '__COHORT__:' + cohort.id, plan_kind: 'COHORT', activation_mode: 'FIXED_PERIOD', fixed_from: offset(-1), fixed_until: fixedUntil, active: true }).id
+    if (cohort.early_bird_price_minor) {
+      cohort.early_bird_plan_id = insert('card-plans', { name: '[期班早鳥] ' + cohort.name, price_minor: cohort.early_bird_price_minor, grant_points: cohort.total_points, category: '__COHORT__:' + cohort.id, plan_kind: 'COHORT', activation_mode: 'FIXED_PERIOD', fixed_from: offset(-1), fixed_until: fixedUntil, active: true }).id
+    }
+  }
+  const created_ids = valid.map((item, i) => insert('sessions', {
+    course_id: body.course_id, scheduled_teacher_id: body.scheduled_teacher_id, actual_teacher_id: body.scheduled_teacher_id,
+    room_id: roomId, starts_at: item.starts_at, ends_at: item.ends_at, capacity: Number(body.capacity),
+    points_cost_override: ptsPerSession[i].toString(), cancel_hours: Number(body.cancel_hours ?? 24), status: 'OPEN',
+    session_kind: 'COHORT', cohort_id: cohort.id, pricing_mode: cohort.pricing_mode, allow_drop_in: cohort.allow_drop_in,
+    direct_price_minor: cohort.direct_price_minor, early_bird_price_minor: cohort.early_bird_price_minor, early_bird_until: cohort.early_bird_until,
+    direct_plan_id: cohort.direct_plan_id ?? null, early_bird_plan_id: cohort.early_bird_plan_id ?? null,
+  }).id)
+  return { cohort, created_count: created_ids.length, created_ids, skipped: conflicts.map(({ date: d, reason }) => ({ date: d, reason })) }
+})
+post('/cohorts/:id/enroll/preview', st, ctx => demoEnrollCohort(ctx.args[0], student(ctx), true))
+post('/cohorts/:id/enroll', st, ctx => demoEnrollCohort(ctx.args[0], student(ctx), false))
+post('/cohorts/:id/order', st, ctx => {
+  const cohort = row('cohorts', ctx.args[0])
+  if (cohort.status !== 'OPEN' || cohort.pricing_mode === 'POINTS_ONLY') conflict('此期班不支援學費直購。')
+  const { is_early_bird } = demoResolvePricing(cohort)
+  const planId = (is_early_bird && cohort.early_bird_plan_id) ? cohort.early_bird_plan_id : cohort.direct_plan_id
+  const { plan, coupon, amounts } = quoteOrder({ ...ctx, body: { plan_id: planId, coupon_code: ctx.body.coupon_code } })
+  const qr = twqr('012', '0000000000000001', minor(amounts.total_minor))
+  if (coupon) row('coupons', coupon.id).redeemed_count++
+  return { ...insert('orders', { plan_id: plan.id, plan_snapshot: structuredClone(plan), student_id: student(ctx), cohort_id: cohort.id, ...amounts, status: 'PENDING_PAYMENT', bank_account_id: 'demo-012', twqr: qr }), is_early_bird }
+})
+post('/admin/cohorts/:id/withdraw', admin, ({ args, body }) => {
+  row('cohorts', args[0])
+  assert(text(body.reason).trim(), '請填寫退班原因。')
+  const enr = only('cohort-enrollments', 'cohort_id', args[0]).find(e => e.student_id === body.student_id && e.status === 'ENROLLED') ?? missing()
+  const cohortSessionIds = new Set(only('sessions', 'cohort_id', args[0]).filter(s => s.status === 'OPEN' && date(s.starts_at) > Date.now()).map(s => s.id))
+  let cancelled = 0, refundedPts = 0n, refundedVal = 0n
+  for (const bk of only('bookings', 'student_id', enr.student_id)) {
+    if (bk.status !== 'CONFIRMED' || !cohortSessionIds.has(bk.session_id)) continue
+    bk.status = 'CANCELLED'
+    settleBooking(bk, true)
+    cancelled++; refundedPts += minor(bk.points_charged); refundedVal += minor(bk.value_charged_minor)
+  }
+  enr.status = 'WITHDRAWN'
+  return { cohort_id: args[0], student_id: enr.student_id, cancelled_sessions: cancelled, refunded_points: refundedPts.toString(), refunded_value_minor: refundedVal.toString() }
+})
+post('/admin/cohorts/:id/cancel', admin, ({ args, body }) => {
+  assert(text(body.reason).trim(), '請填寫流班原因。')
+  const cohort = row('cohorts', args[0])
+  cohort.status = 'CANCELLED'
+  const cancelledIds: string[] = []
+  for (const s of only('sessions', 'cohort_id', cohort.id)) {
+    if (s.status === 'OPEN' && date(s.starts_at) > Date.now() && cancelSession(s, true)) cancelledIds.push(s.id)
+  }
+  for (const e of only('cohort-enrollments', 'cohort_id', cohort.id)) if (e.status === 'ENROLLED') e.status = 'CANCELLED'
+  return { cohort_id: cohort.id, cancelled_sessions: cancelledIds.length, cancelled_session_ids: cancelledIds }
+})
+read('/special-classes', 'USER', () => demoListSpecials(true))
+read('/admin/special-classes', admin, () => demoListSpecials(false))
+post('/admin/special-classes', admin, ({ body }) => {
+  const actual = checkSession(body)
+  const course = row('courses', body.course_id)
+  const resolved = cancellationSettings(body, course)
+  const sess = insert('sessions', {
+    course_id: body.course_id, scheduled_teacher_id: body.scheduled_teacher_id, actual_teacher_id: actual,
+    room_id: body.room_id || null, starts_at: body.starts_at, ends_at: body.ends_at, capacity: Number(body.capacity),
+    points_cost_override: body.points_cost_override ?? null, cancel_hours: Number(body.cancel_hours ?? 24), status: 'OPEN',
+    session_kind: 'SPECIAL', pricing_mode: body.pricing_mode ?? 'HYBRID', allow_drop_in: true,
+    special_title: text(body.special_title).trim(), special_description: text(body.special_description).trim(),
+    guest_teacher_name: body.guest_teacher_name || null,
+    direct_price_minor: body.direct_price_minor ?? null, early_bird_price_minor: body.early_bird_price_minor ?? null,
+    early_bird_until: body.early_bird_until ?? null, ...resolved,
+  })
+  const effectivePts = text(sess.points_cost_override ?? course.points_cost)
+  if (sess.pricing_mode !== 'POINTS_ONLY' && sess.direct_price_minor) {
+    const fixedUntil = new Date(date(sess.ends_at) + 7 * DAY).toISOString()
+    sess.direct_plan_id = insert('card-plans', { name: '[特別課] ' + sess.special_title, price_minor: sess.direct_price_minor, grant_points: effectivePts, category: '__SPECIAL__:' + sess.id, plan_kind: 'SPECIAL', activation_mode: 'FIXED_PERIOD', fixed_from: offset(-1), fixed_until: fixedUntil, active: true }).id
+    if (sess.early_bird_price_minor) {
+      sess.early_bird_plan_id = insert('card-plans', { name: '[特別課早鳥] ' + sess.special_title, price_minor: sess.early_bird_price_minor, grant_points: effectivePts, category: '__SPECIAL__:' + sess.id, plan_kind: 'SPECIAL', activation_mode: 'FIXED_PERIOD', fixed_from: offset(-1), fixed_until: fixedUntil, active: true }).id
+    }
+  }
+  return { ...sessionInfo(sess), ...demoResolvePricing(sess) }
+})
+post('/special-classes/:id/order', st, ctx => {
+  const sess = row('sessions', ctx.args[0])
+  if (sess.session_kind !== 'SPECIAL' || sess.status !== 'OPEN' || sess.pricing_mode === 'POINTS_ONLY') conflict('此特別課不支援直購。')
+  const { is_early_bird } = demoResolvePricing(sess)
+  const planId = (is_early_bird && sess.early_bird_plan_id) ? sess.early_bird_plan_id : sess.direct_plan_id
+  const { plan, coupon, amounts } = quoteOrder({ ...ctx, body: { plan_id: planId, coupon_code: ctx.body.coupon_code } })
+  const qr = twqr('012', '0000000000000001', minor(amounts.total_minor))
+  if (coupon) row('coupons', coupon.id).redeemed_count++
+  return { ...insert('orders', { plan_id: plan.id, plan_snapshot: structuredClone(plan), student_id: student(ctx), special_session_id: sess.id, ...amounts, status: 'PENDING_PAYMENT', bank_account_id: 'demo-012', twqr: qr }), is_early_bird }
 })
 
 export function demoRequest(path: string, method: string, headers: Headers, payload?: string): Response {

@@ -1,6 +1,6 @@
 import {
   Activity, Bell, BookOpen, Calendar, CalendarCheck, CircleUserRound, ClipboardCheck,
-  CreditCard, FileSpreadsheet, FileUp, LayoutDashboard, ListChecks, Search, Users, Wallet,
+  CreditCard, FileSpreadsheet, FileUp, LayoutDashboard, ListChecks, Search, Sparkles, Users, Wallet,
 } from 'lucide-vue-next'
 
 export const navigation = {
@@ -21,6 +21,7 @@ export const navigation = {
   ADMIN: [
     { key: 'overview', path: '/admin', name: '營運總覽', icon: LayoutDashboard },
     { key: 'schedule', path: '/admin/schedule', name: '課程與排班', icon: BookOpen },
+    { key: 'programs', path: '/admin/programs', name: '期班與特別課', icon: Sparkles },
     { key: 'people', path: '/admin/people', name: '師生與認領', icon: Users },
     { key: 'cards', path: '/admin/cards', name: '課卡與點數', icon: CreditCard },
     { key: 'orders', path: '/admin/orders', name: '訂單與對帳', icon: ListChecks },

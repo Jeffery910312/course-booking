@@ -99,6 +99,24 @@ POST /admin/sessions/:id/substitute（A）傳 actual_teacher_id,reason → 更�
 |POST /admin/session-series|A|同上加 conflict_policy?（SKIP 預設 / FAIL）→ {series,created_count,created_ids,skipped:[{date,reason}]}；FAIL 有衝突或 0 筆可建回 409 CONFLICT|
 |POST /admin/session-series/:id/cancel-future|F|{reason} → 將 series.active=false 並逐場鎖定取消未來未點名場次且原路全額退點，回 {series_id,cancelled_count,cancelled_ids}|
 
+### 期班系統（Cohorts）與特別課系統（Special Classes）
+
+公開 `GET /card-plans` 僅回傳 `plan_kind='GENERAL'` 之一般方案（自動隱藏期班／特別課內部方案）。`GET /sessions` 與 `GET /admin/sessions` 額外帶出 `session_kind`（`REGULAR`/`COHORT`/`SPECIAL`）、`cohort_id`、`cohort_name`、`pricing_mode`、`allow_drop_in`、`special_title`、`special_description`、`guest_teacher_name`、`direct_price_minor`、`early_bird_price_minor`、`early_bird_until`。一般 `POST /bookings` 對 `COHORT`（未開 `allow_drop_in`）回 409 `COHORT_ENROLL_ONLY`，對 `CASH_ONLY` 回 409 `CASH_ONLY_SESSION`。直購訂單於現金／銀行核帳同交易內原子開卡並自動完成期班或特別課預約。
+
+|方法及路徑|權限|輸入 → 回應|
+|---|---|---|
+|GET /cohorts、GET /admin/cohorts|U / A|期班清單（含 `course_name`, `teacher_name`, `room_name`, `session_count`, `future_session_count`, `enrolled_count`, `remaining_seats`, `active_direct_price_minor`, `is_early_bird`, `sessions[]`）|
+|GET /admin/cohorts/:id/enrollments|A|期班學員名單（含 `student_name`, `email`, `payment_mode`, `status`, `points_charged`, `value_charged_minor`）|
+|POST /admin/cohorts/preview|A|週期表單 → `{total_candidates,valid,conflicts}`（同週期排課 5 種衝突檢查）|
+|POST /admin/cohorts|F|建立期班（含 `name,description?,course_id,scheduled_teacher_id,room_id?,capacity,min_students?,pricing_mode,total_points,direct_price_minor?,early_bird_price_minor?,early_bird_until?,weekdays,start_minute,duration_minutes,start_date,end_date,enrollment_deadline?,allow_drop_in?,cancel_hours?,conflict_policy?`）→ `{cohort,created_count,created_ids,skipped}`|
+|POST /cohorts/:id/enroll/preview、POST /cohorts/:id/enroll|S|`{}` → 點數整期報名預覽／原子報名（跨卡精準分攤零餘數）|
+|POST /cohorts/:id/order|S|`{coupon_code?}` → 直購期班建單（自動套用早鳥價與折價券），回傳訂單加 `is_early_bird`, `twqr`|
+|POST /admin/cohorts/:id/withdraw|F|`{student_id,reason}` → 單一學員退班，原路退還未來未點名場次，回 `{cohort_id,student_id,cancelled_sessions,refunded_points,refunded_value_minor}`|
+|POST /admin/cohorts/:id/cancel|F|`{reason}` → 整期流班取消並全額退點通知，回 `{cohort_id,cancelled_sessions,cancelled_session_ids}`|
+|GET /special-classes、GET /admin/special-classes|U / A|特別課列表（含 `course_name`, `teacher_name`, `room_name`, `points_cost`, `active_direct_price_minor`, `is_early_bird`, `remaining_seats`）|
+|POST /admin/special-classes|F|建立特別課場次（含 `special_title,special_description?,guest_teacher_name?,pricing_mode,points_cost_override?,direct_price_minor?,early_bird_price_minor?,early_bird_until?,cancel_hours?` 及自動停課欄位）|
+|POST /special-classes/:id/order|S|`{coupon_code?}` → 直購特別課門票建單（早鳥價＋折價券＋`twqr`）；`POINTS_ONLY`/`HYBRID` 亦可直接用 `POST /bookings` 扣點預約|
+
 ## 訂單、銀行 CSV、課卡
 
 |方法及路徑|權限|輸入 → 回應|
@@ -183,7 +201,7 @@ allocations[] 含 card_id,points,amount_minor,remaining_points,activate,valid_fr
 |GET /teachers/me/payroll/statements|T|本人已核定及已發放薪資單|
 |GET /teachers/me/payroll/statements/:id|T|本人薪資明細，越權 403|
 
-規則欄位 teacher_id,course_id?,category?,rule_type,rate_minor?,extra_minor?,threshold?,share_bps?,pay_no_show?,tiers?。數值預設零，pay_no_show 預設 false。BASE_SALARY（每月底薪）、PER_SESSION（按堂）、HOURLY（時薪按場次分鐘折算）、PER_POINT（每顯示點）皆用 rate_minor。BASE_PLUS_HEAD 為 rate_minor 加上超出 threshold 的人數乘 extra_minor。REVENUE_SHARE 用 share_bps，4000 代表 40%。ATTENDANCE_TIER 傳 tiers:[{min_people:1,amount_minor:"50000"},{min_people:4,amount_minor:"80000"}]，選符合的最高門檻。零計薪人數授課費為零。以完課時實際老師的課程、分類、預設優先序取費率。底薪按試算時有效版本。已核定使用鎖定快照。
+規則欄位 teacher_id,course_id?,category?,rule_type,rate_minor?,extra_minor?,threshold?,threshold_points?,share_bps?,min_guarantee_minor?,guarantee_mode?,pay_no_show?,tiers?。數值預設零，pay_no_show 預設 false，guarantee_mode 預設 IF_ATTENDED（至少 1 人出席計薪才享保底）或 ALWAYS_IF_COMPLETED（0 人出席完課亦發保底費；BASE_SALARY 禁止設保底）。支援 9 種模式：BASE_SALARY（每月底薪）、PER_SESSION（按堂）、HOURLY（時薪按場次分鐘折算）、PER_POINT（每顯示點）、BASE_PLUS_HEAD（底薪加超出 threshold 人數乘 extra_minor）、BASE_PLUS_POINT（底薪加超出 threshold_points 點數乘 extra_minor / 100）、REVENUE_SHARE（share_bps，4000 代表 40%）、ATTENDANCE_TIER（tiers 按 min_people 取最高符合門檻）、POINT_TIER（tiers 按 min_points 取最高符合門檻）。`POST /admin/pay-rules/simulate`（A，免 reauth）傳規則欄位加 `{people,unit_points,unit_value_minor,duration_minutes}` 即時試算回傳 `{people,total_points,revenue_minor,computed_minor,min_guarantee_minor,guarantee_applied,final_amount_minor}`。完課快照 `rule_snapshot` 另記錄 `computed_minor`, `min_guarantee_minor`, `guarantee_mode`, `guarantee_applied`, `unit_points`。以完課時實際老師的課程、分類、預設優先序取費率。底薪按試算時有效版本。已核定使用鎖定快照。
 
 ## 帳務、監控
 
@@ -212,6 +230,15 @@ allocations[] 含 card_id,points,amount_minor,remaining_points,activate,valid_fr
 |GET /admin/erp/deferred-rollforward|A|query `from?,to?` → 預收款調節表（含 `internal_transfers_volume_minor`、`live_cards_total_minor`、`variance_minor`）|
 |GET /admin/erp/aging|A|query `from?,to?` → 台北今日 6 級到期帳齡分析 `{as_of_date,buckets[],totals}`|
 |GET /admin/erp/ledger|A|query `from?,to?,account?,kind?,limit?`（預設 200 上限 1000）→ 明細分類帳與累計餘額|
+
+### 新舊系統並行互備與每日雙向對帳（詳見 `docs/v03-parallel-contract.md`）
+
+|方法及路徑|權限|輸入 → 回應|
+|---|---|---|
+|GET /admin/parallel/status|A|即時點數／預收摘要、最新對帳結果、`consecutive_clean_days`、`cutover_ready`、`recent_checks[]`|
+|POST /admin/parallel/compare|A|`{csv,mapping?,points_scale?,include_reserved?,source?,note?}` → 雙系統餘點比對（`MATCHED`/`POINT_DRIFT`/`ONLY_IN_LEGACY`/`ONLY_IN_NEW`）並寫入不可篡改 `parallel_sync_checks`|
+|GET /admin/parallel/checks、GET /admin/parallel/checks/:id|A|最近 30 筆歷史對帳摘要／單筆完整比對明細 `report`|
+|GET /admin/parallel/export|A|query `kind=students_balances\|upcoming_bookings\|recent_orders` → `{kind,exported_at,taipei_today,filename,headers[],rows[][]}` 互備匯出資料|
 
 ## LINE 整合與通知佇列
 

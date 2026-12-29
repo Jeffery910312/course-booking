@@ -66,6 +66,17 @@ export interface Session extends AutoCancelSettings {
   booked_count: number
   points_cost: string
   status: string
+  session_kind?: 'REGULAR' | 'COHORT' | 'SPECIAL'
+  cohort_id?: string | null
+  pricing_mode?: PricingMode
+  special_title?: string | null
+  special_description?: string | null
+  guest_teacher_name?: string | null
+  direct_price_minor?: string | null
+  early_bird_price_minor?: string | null
+  early_bird_until?: string | null
+  active_direct_price_minor?: string | null
+  is_early_bird?: boolean
 }
 export interface Allocation extends Omit<AllocationDTO, 'expires_at'> {
   activate: boolean
@@ -130,6 +141,16 @@ export interface Attendance {
   name: string
   status: string
 }
+export interface EstimateRuleSnapshot {
+  rule_type?: string
+  computed_minor?: string
+  min_guarantee_minor?: string
+  guarantee_mode?: string
+  guarantee_applied?: boolean
+  attended?: number
+  no_show?: number
+  [key: string]: unknown
+}
 export interface Estimate {
   session_id: string
   starts_at: string
@@ -138,7 +159,7 @@ export interface Estimate {
   points: string
   revenue_minor: string
   amount_minor: string
-  rule_snapshot: unknown
+  rule_snapshot: EstimateRuleSnapshot | null
 }
 export interface Statement {
   id: string
@@ -375,4 +396,171 @@ export interface Announcement {
   created_by_email?: string | null
   created_at: string
   updated_at?: string
+}
+
+export type ParallelCheckStatus = 'CLEAN' | 'DRIFT_DETECTED'
+export type ParallelItemClassification = 'POINT_DRIFT' | 'ONLY_IN_LEGACY' | 'ONLY_IN_NEW' | 'MATCHED'
+export type ParallelExportKind = 'students_balances' | 'upcoming_bookings' | 'recent_orders'
+
+export interface ParallelCheckSummary {
+  id: string
+  created_at: string
+  check_date: string
+  source: string
+  actor_id: string
+  total_legacy_students: number
+  total_new_students: number
+  matched_count: number
+  drift_count: number
+  only_legacy_count: number
+  only_new_count: number
+  legacy_total_points: string
+  new_total_points: string
+  points_diff: string
+  status: ParallelCheckStatus
+  note: string
+}
+export interface ParallelCompareItem {
+  classification: ParallelItemClassification
+  student_id: string | null
+  legacy_id: string | null
+  email: string | null
+  name: string | null
+  legacy_points: string
+  new_points: string
+  new_available_points: string
+  new_reserved_points: string
+  diff_points: string
+  legacy_rows_merged: number
+}
+export interface ParallelCheckDetail extends ParallelCheckSummary {
+  report: {
+    options: {
+      points_scale: 'DECIMAL' | 'UNITS'
+      include_reserved: boolean
+      source: string
+      csv_row_count: number
+    }
+    items: ParallelCompareItem[]
+  }
+}
+export interface ParallelStatus {
+  taipei_today: string
+  live_summary: {
+    active_students_count: number
+    active_cards_count: number
+    total_available_points: string
+    total_reserved_points: string
+    total_points: string
+    total_deferred_minor: string
+    upcoming_bookings_count: number
+  }
+  latest_reconciliation: {
+    id: string
+    result: 'PASS' | 'FAIL'
+    created_at: string
+  } | null
+  latest_check: ParallelCheckSummary | null
+  consecutive_clean_days: number
+  cutover_ready: boolean
+  recent_checks: ParallelCheckSummary[]
+}
+export interface ParallelExportResult {
+  kind: ParallelExportKind
+  exported_at: string
+  taipei_today: string
+  filename: string
+  headers: string[]
+  rows: string[][]
+}
+
+export type PricingMode = 'POINTS_ONLY' | 'CASH_ONLY' | 'HYBRID'
+export type GuaranteeMode = 'IF_ATTENDED' | 'ALWAYS_IF_COMPLETED'
+
+export interface PaySimulateResult {
+  people: number
+  total_points: string
+  revenue_minor: string
+  computed_minor: string
+  min_guarantee_minor: string
+  guarantee_applied: boolean
+  final_amount_minor: string
+}
+export interface Cohort {
+  id: string
+  name: string
+  description: string
+  course_id: string
+  scheduled_teacher_id: string
+  room_id: string | null
+  capacity: number
+  min_students: number
+  pricing_mode: PricingMode
+  total_points: string
+  direct_price_minor: string | null
+  early_bird_price_minor: string | null
+  early_bird_until: string | null
+  active_direct_price_minor: string | null
+  is_early_bird: boolean
+  weekdays: number[]
+  start_minute: number
+  duration_minutes: number
+  start_date: string
+  end_date: string
+  enrollment_deadline: string | null
+  allow_drop_in: boolean
+  cancel_hours: number
+  status: string
+  created_at: string
+  course_name: string
+  teacher_name: string
+  room_name: string | null
+  session_count: number
+  future_session_count: number
+  enrolled_count: number
+  remaining_seats: number
+  sessions: Session[]
+}
+export interface CohortEnrollment {
+  id: string
+  cohort_id: string
+  student_id: string
+  student_name: string
+  email: string
+  payment_mode: 'POINTS' | 'DIRECT'
+  order_id: string | null
+  status: 'ENROLLED' | 'WITHDRAWN' | 'CANCELLED'
+  points_charged: string
+  value_charged_minor: string
+  session_count: number
+  created_at: string
+}
+export interface CohortEnrollPreview {
+  cohort_id: string
+  session_count: number
+  total_points_charged: string
+  total_value_charged_minor: string
+  sessions: {
+    session_id: string
+    starts_at: string
+    ends_at: string
+    points_charged: string
+    value_charged_minor: string
+    allocations: Allocation[]
+  }[]
+}
+export interface SpecialClass extends Session {
+  course_name: string
+  teacher_name: string
+  room_name: string | null
+  remaining_seats: number
+  pricing_mode: PricingMode
+  special_title: string
+  special_description: string
+  guest_teacher_name: string | null
+  direct_price_minor: string | null
+  early_bird_price_minor: string | null
+  early_bird_until: string | null
+  active_direct_price_minor: string | null
+  is_early_bird: boolean
 }

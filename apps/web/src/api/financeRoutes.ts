@@ -3,6 +3,8 @@ const financeRoutes: [string, RegExp][] = [
   ['POST', /^\/admin\/sessions\/[^/]+\/cancel$/],
   ['POST', /^\/admin\/sessions\/auto-cancel$/],
   ['POST', /^\/admin\/session-series\/[^/]+\/cancel-future$/],
+  ['POST', /^\/admin\/cohorts(?:\/[^/]+\/(?:withdraw|cancel))?$/],
+  ['POST', /^\/admin\/special-classes$/],
   ['POST', /^\/admin\/orders\/[^/]+\/confirm-payment$/],
   ['POST', /^\/admin\/bank\/(?:import|settle-green|[^/]+\/match)$/],
   ['POST', /^\/admin\/cards\/(?:expire|rollover|transfer|[^/]+\/(?:extend|adjustments))$/],

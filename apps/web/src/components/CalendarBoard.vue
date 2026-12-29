@@ -131,10 +131,14 @@ function create(day = selected.value, minute = 540, roomId?: string | null) {
   emit('slot-click', { ...slotAt(day, minute), roomId })
 }
 function palette(item: T) {
+  if (item.session_kind === 'COHORT') return 3
+  if (item.session_kind === 'SPECIAL') return 4
   const key = props.colorFor?.(item) || item.name
   const type = ['GROUP', 'ONE_ON_ONE', 'WORKSHOP'].indexOf(key)
   return type >= 0 ? type : Array.from(key).reduce((n, char) => (n * 31 + char.charCodeAt(0)) % 5, 0)
 }
+const displayTitle = (item: T) => (item.session_kind === 'SPECIAL' && item.special_title) ? item.special_title : item.name
+const kindTag = (item: T) => item.session_kind === 'COHORT' ? '期班' : item.session_kind === 'SPECIAL' ? '特別課' : ''
 const time = (item: T) => timeLabel(item.starts_at) + '–' + timeLabel(item.ends_at)
 const seatBadge = (item: T) => {
   if (item.status === 'CANCELLED') return '停課'
@@ -221,9 +225,10 @@ const laneStyle = (lane: number, lanes: number) => ({
               :aria-label="eventLabel(entry.item)" :title="eventLabel(entry.item)" @click="emit('select', entry.item)">
               <span class="event-top">
                 <small class="event-time">{{ minuteLabel(entry.start) }}</small>
+                <span v-if="kindTag(entry.item)" class="event-chip">{{ kindTag(entry.item) }}</span>
                 <span v-if="seatBadge(entry.item)" class="event-chip">{{ seatBadge(entry.item) }}</span>
               </span>
-              <strong class="event-title">{{ entry.item.name }}</strong>
+              <strong class="event-title">{{ displayTitle(entry.item) }}</strong>
               <small v-if="mode !== 'rooms'" class="event-sub">{{ roomLabel(entry.item) }}<template v-if="entry.item.points_cost != null && entry.lanes === 1"> · {{ points(entry.item.points_cost) }}</template></small>
               <small v-else class="event-sub">{{ meta(entry.item) }}<template v-if="entry.item.min_attendees"> · 門檻 {{ entry.item.min_attendees }} 人</template></small>
             </button>
@@ -256,7 +261,7 @@ const laneStyle = (lane: number, lanes: number) => ({
           <div v-for="entry in activeDay.events" :key="entry.item.id" class="agenda-row">
             <div class="agenda-time"><b>{{ minuteLabel(entry.start) }}</b><small>{{ minuteLabel(entry.end) }}</small></div>
             <button type="button" class="event agenda-event" :data-color="palette(entry.item)" :class="{ cancelled: entry.item.status === 'CANCELLED' }" @click="emit('select', entry.item)">
-              <span class="event-top"><strong>{{ entry.item.name }}</strong><span v-if="seatBadge(entry.item)" class="event-chip">{{ seatBadge(entry.item) }}</span></span>
+              <span class="event-top"><strong><span v-if="kindTag(entry.item)" class="event-chip">{{ kindTag(entry.item) }}</span> {{ displayTitle(entry.item) }}</strong><span v-if="seatBadge(entry.item)" class="event-chip">{{ seatBadge(entry.item) }}</span></span>
               <small>{{ roomLabel(entry.item) }}<template v-if="meta(entry.item)"> · {{ meta(entry.item) }}</template></small>
               <small v-if="autoCancelNotice(entry.item)" class="event-cancellation">{{ autoCancelNotice(entry.item) }}</small>
             </button>
@@ -295,7 +300,7 @@ const laneStyle = (lane: number, lanes: number) => ({
         <button type="button" class="month-date" :class="{ 'today-circle': item.day === today }" :aria-label="fullDate(item.day) + ' 查看當日場次'" :aria-current="item.day === today ? 'date' : undefined" @click="openDay(item.day)">{{ dayParts(item.day).date }}</button>
         <button v-for="entry in item.events.slice(0, 2)" :key="entry.item.id" type="button" class="event month-event"
           :data-color="palette(entry.item)" :class="{ cancelled: entry.item.status === 'CANCELLED' }" :title="eventLabel(entry.item)" :aria-label="eventLabel(entry.item)" @click="emit('select', entry.item)">
-          <span class="month-time">{{ minuteLabel(entry.start) }}</span> {{ entry.item.name }}
+          <span class="month-time">{{ minuteLabel(entry.start) }}</span> <template v-if="kindTag(entry.item)">[{{ kindTag(entry.item) }}] </template>{{ displayTitle(entry.item) }}
         </button>
         <button v-if="item.events.length > 2" type="button" class="month-more" @click="openDay(item.day)">+{{ item.events.length - 2 }} 堂（看全部）</button>
       </div>

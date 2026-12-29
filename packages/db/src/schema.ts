@@ -205,6 +205,21 @@ export const class_sessions = pgTable("class_sessions", {
  ...autoCancelColumns(),
  auto_cancel_at:timestamp("auto_cancel_at",{withTimezone:true,precision:3}),
   series_id: uuid("series_id"),
+  session_kind: text("session_kind").notNull().default("REGULAR"),
+  cohort_id: uuid("cohort_id"),
+  pricing_mode: text("pricing_mode").notNull().default("POINTS_ONLY"),
+  allow_drop_in: boolean("allow_drop_in").notNull().default(true),
+  special_title: text("special_title"),
+  special_description: text("special_description"),
+  guest_teacher_name: text("guest_teacher_name"),
+  direct_price_minor: bigint("direct_price_minor", { mode: "bigint" }),
+  early_bird_price_minor: bigint("early_bird_price_minor", { mode: "bigint" }),
+  early_bird_until: timestamp("early_bird_until", {
+    withTimezone: true,
+    precision: 3,
+  }),
+  direct_plan_id: uuid("direct_plan_id"),
+  early_bird_plan_id: uuid("early_bird_plan_id"),
   id: uuid("id").defaultRandom().primaryKey(),
   created_at: timestamp("created_at", { withTimezone: true })
     .notNull()
@@ -230,6 +245,7 @@ export const card_plans = pgTable("card_plans", {
   price_minor: bigint("price_minor", { mode: "bigint" }).notNull(),
   grant_points: bigint("grant_points", { mode: "bigint" }).notNull(),
   category: text("category"),
+  plan_kind: text("plan_kind").notNull().default("GENERAL"),
   activation_mode: text("activation_mode").notNull(),
   valid_days: integer("valid_days"),
   valid_months: integer("valid_months"),
@@ -272,6 +288,8 @@ export const orders = pgTable("orders", {
   bank_account_id: text("bank_account_id"),
   last5: text("last5"),
   transfer_at: timestamp("transfer_at", { withTimezone: true }),
+  cohort_id: uuid("cohort_id"),
+  special_session_id: uuid("special_session_id"),
 });
 export const coupon_redemptions=pgTable("coupon_redemptions",{
  id:uuid("id").defaultRandom().primaryKey(),
@@ -537,7 +555,14 @@ export const teacher_pay_rules = pgTable("teacher_pay_rules", {
   rate_minor: bigint("rate_minor", { mode: "bigint" }).notNull(),
   extra_minor: bigint("extra_minor", { mode: "bigint" }).notNull(),
   threshold: integer("threshold").notNull(),
+  threshold_points: bigint("threshold_points", { mode: "bigint" })
+    .notNull()
+    .default(0n),
   share_bps: integer("share_bps").notNull(),
+  min_guarantee_minor: bigint("min_guarantee_minor", { mode: "bigint" })
+    .notNull()
+    .default(0n),
+  guarantee_mode: text("guarantee_mode").notNull().default("IF_ATTENDED"),
   pay_no_show: boolean("pay_no_show").notNull(),
   active: boolean("active").notNull(),
 });
@@ -548,6 +573,7 @@ export const teacher_pay_tiers = pgTable("teacher_pay_tiers", {
     .defaultNow(),
   rule_id: uuid("rule_id").notNull(),
   min_people: integer("min_people").notNull(),
+  min_points: bigint("min_points", { mode: "bigint" }).notNull().default(0n),
   amount_minor: bigint("amount_minor", { mode: "bigint" }).notNull(),
 });
 export const teacher_salary_contracts = pgTable("teacher_salary_contracts", {
@@ -722,4 +748,78 @@ export const announcements = pgTable("announcements", {
   updated_at: timestamp("updated_at", { withTimezone: true })
     .notNull()
     .defaultNow(),
+});
+export const cohorts = pgTable("cohorts", {
+  id: uuid("id").defaultRandom().primaryKey(),
+  created_at: timestamp("created_at", { withTimezone: true, precision: 3 })
+    .notNull()
+    .defaultNow(),
+  name: text("name").notNull(),
+  description: text("description").notNull().default(""),
+  course_id: uuid("course_id").notNull(),
+  scheduled_teacher_id: uuid("scheduled_teacher_id").notNull(),
+  room_id: uuid("room_id"),
+  capacity: integer("capacity").notNull(),
+  min_students: integer("min_students").notNull().default(0),
+  pricing_mode: text("pricing_mode").notNull().default("HYBRID"),
+  total_points: bigint("total_points", { mode: "bigint" }).notNull(),
+  direct_price_minor: bigint("direct_price_minor", { mode: "bigint" }),
+  early_bird_price_minor: bigint("early_bird_price_minor", { mode: "bigint" }),
+  early_bird_until: timestamp("early_bird_until", {
+    withTimezone: true,
+    precision: 3,
+  }),
+  direct_plan_id: uuid("direct_plan_id"),
+  early_bird_plan_id: uuid("early_bird_plan_id"),
+  weekdays: integer("weekdays").array().notNull(),
+  start_minute: integer("start_minute").notNull(),
+  duration_minutes: integer("duration_minutes").notNull(),
+  start_date: date("start_date").notNull(),
+  end_date: date("end_date").notNull(),
+  enrollment_deadline: timestamp("enrollment_deadline", {
+    withTimezone: true,
+    precision: 3,
+  }),
+  allow_drop_in: boolean("allow_drop_in").notNull().default(false),
+  cancel_hours: integer("cancel_hours").notNull().default(24),
+  status: text("status").notNull().default("OPEN"),
+});
+export const cohort_enrollments = pgTable("cohort_enrollments", {
+  id: uuid("id").defaultRandom().primaryKey(),
+  created_at: timestamp("created_at", { withTimezone: true, precision: 3 })
+    .notNull()
+    .defaultNow(),
+  cohort_id: uuid("cohort_id").notNull(),
+  student_id: uuid("student_id").notNull(),
+  payment_mode: text("payment_mode").notNull(),
+  order_id: uuid("order_id"),
+  status: text("status").notNull().default("ENROLLED"),
+  points_charged: bigint("points_charged", { mode: "bigint" }).notNull(),
+  value_charged_minor: bigint("value_charged_minor", {
+    mode: "bigint",
+  }).notNull(),
+  session_count: integer("session_count").notNull(),
+});
+export const parallel_sync_checks = pgTable("parallel_sync_checks", {
+  id: uuid("id").defaultRandom().primaryKey(),
+  created_at: timestamp("created_at", { withTimezone: true, precision: 3 })
+    .notNull()
+    .defaultNow(),
+  check_date: date("check_date").notNull(),
+  source: text("source").notNull().default("OMCEAN"),
+  actor_id: uuid("actor_id").notNull(),
+  total_legacy_students: integer("total_legacy_students").notNull(),
+  total_new_students: integer("total_new_students").notNull(),
+  matched_count: integer("matched_count").notNull(),
+  drift_count: integer("drift_count").notNull(),
+  only_legacy_count: integer("only_legacy_count").notNull(),
+  only_new_count: integer("only_new_count").notNull(),
+  legacy_total_points: bigint("legacy_total_points", {
+    mode: "bigint",
+  }).notNull(),
+  new_total_points: bigint("new_total_points", { mode: "bigint" }).notNull(),
+  points_diff: bigint("points_diff", { mode: "bigint" }).notNull(),
+  status: text("status").notNull(),
+  report: jsonb("report").notNull(),
+  note: text("note").notNull().default(""),
 });

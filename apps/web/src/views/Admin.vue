@@ -7,6 +7,7 @@ const page = computed(() => String(route.params.page ?? 'overview'))
 const pages = {
   overview: { title: '營運總覽', view: defineAsyncComponent(() => import('./admin/Overview.vue')) },
   schedule: { title: '課程、排班與代課', view: defineAsyncComponent(() => import('./admin/Schedule.vue')) },
+  programs: { title: '期班與特別課管理', view: defineAsyncComponent(() => import('./admin/Programs.vue')) },
   people: { title: '師生名冊與帳號認領', view: defineAsyncComponent(() => import('./admin/People.vue')) },
   cards: { title: '課卡方案與點數管理', view: defineAsyncComponent(() => import('./admin/Cards.vue')) },
   orders: { title: '訂單與網銀對帳', view: defineAsyncComponent(() => import('./admin/Orders.vue')) },

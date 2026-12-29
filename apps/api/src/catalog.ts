@@ -129,7 +129,7 @@ export function catalog(route: Route) {
       access = path === "card-plans" ? "FINANCE" : "ADMIN";
     const sessions = path === "sessions";
     const select = sessions
-      ? "select a.*,coalesce(a.points_cost_override,p.points_cost,c.points_cost) points_cost,c.name,r.name room_name from class_sessions a join courses c on c.id=a.course_id left join rooms r on r.id=a.room_id left join course_price_rules p on p.course_id=a.course_id and p.teacher_id=a.scheduled_teacher_id"
+      ? "select a.*,coalesce(a.points_cost_override,p.points_cost,c.points_cost) points_cost,c.name,r.name room_name,co.name cohort_name from class_sessions a join courses c on c.id=a.course_id left join rooms r on r.id=a.room_id left join cohorts co on co.id=a.cohort_id left join course_price_rules p on p.course_id=a.course_id and p.teacher_id=a.scheduled_teacher_id"
       : "select a.* from " + table + " a";
     route("GET", base, "ADMIN", empty, async ({ s }) =>
       s.rows(select + " order by a.created_at"),
@@ -137,7 +137,9 @@ export function catalog(route: Route) {
     if (pub) {
       const filter = sessions
         ? "a.status='PUBLISHED' and a.starts_at>now() and c.active"
-        : "a.active";
+        : path === "card-plans"
+          ? "a.active and a.plan_kind='GENERAL'"
+          : "a.active";
       route("GET", "/" + path, "ANY", empty, async ({ s }) =>
         s.rows(
           select +

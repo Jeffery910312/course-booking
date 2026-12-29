@@ -36,6 +36,8 @@ import { series } from "./series.ts";
 import { erpReports } from "./erpReports.ts";
 import { line } from "./line.ts";
 import { announcements } from "./announcements.ts";
+import { cohorts } from "./cohorts.ts";
+import { parallel } from "./parallel.ts";
 const profile =
   "select u.id,u.email,u.password_hash,t.id teacher_id,d.id student_id,array(select r.code from user_roles ur join roles r on r.id=ur.role_id where ur.user_id=u.id) roles from users u left join teachers t on t.user_id=u.id left join students d on d.user_id=u.id ";
 export async function build() {
@@ -340,6 +342,8 @@ export async function build() {
     series,
     erpReports,
     announcements,
+    cohorts,
+    parallel,
   ])
     register(route);
   line(route, app);

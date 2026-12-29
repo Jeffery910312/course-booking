@@ -72,5 +72,14 @@ export const labels: Record<string, string> = {
   CLASS_REMINDER_24H: '課前 24 小時提醒', CLASS_REMINDER_2H: '課前 2 小時提醒',
   CARD_EXPIRING_7D: '課卡 7 天到期提醒', CARD_EXPIRING_3D: '課卡 3 天到期提醒',
   ANNOUNCEMENT: '教室公告',
+  CLEAN: '零差異', DRIFT_DETECTED: '發現差異',
+  MATCHED: '完全一致', POINT_DRIFT: '點數差異',
+  ONLY_IN_LEGACY: '僅舊系統', ONLY_IN_NEW: '僅新系統',
+  BASE_PLUS_POINT: '保底＋超額每點加給', POINT_TIER: '總點數階梯',
+  IF_ATTENDED: '出席才保底', ALWAYS_IF_COMPLETED: '開課即保底',
+  POINTS_ONLY: '僅扣點', CASH_ONLY: '僅直購', HYBRID: '點數或直購',
+  COHORT: '期班', SPECIAL: '特別課',
+  ENROLLED: '已報名', WITHDRAWN: '已退班',
+  POINTS: '點數報名', DIRECT: '學費直購',
 }
 export const statusLabel = (value: string) => labels[value] ?? value

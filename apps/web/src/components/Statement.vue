@@ -3,11 +3,22 @@ import { computed, ref } from 'vue'
 import { formatUnits } from '@booking/shared'
 import type { Statement } from '../api/types'
 import { downloadCsv } from '../lib/export'
-import { money, shortId, statusLabel } from '../lib/format'
+import { money, points, shortId, statusLabel } from '../lib/format'
 import Badge from './Badge.vue'
 import Empty from './Empty.vue'
 const props = defineProps<{ statement: Statement; teacherName?: string; teacherAccount?: string }>()
-const items: Record<string, string> = { SESSION: '授課費', BASE_SALARY: '月底薪', ADJUSTMENT: '人工加減項' }
+const items: Record<string, string> = { SESSION: '授課費', BASE: '月底薪', BASE_SALARY: '月底薪', ADJUSTMENT: '人工加減項' }
+function itemSnapshot(item: Record<string, unknown>) {
+  const raw = item.detail
+  if (!raw) return null
+  try {
+    const parsed = typeof raw === 'string' ? JSON.parse(raw) : raw
+    const snap = parsed?.rule_snapshot ?? parsed
+    return snap && typeof snap === 'object' ? { snap, people: parsed?.people, points: parsed?.points } : null
+  } catch {
+    return null
+  }
+}
 const enteredName = ref('')
 const knownName = computed(() => props.teacherName?.trim() || props.statement.teacher_name?.trim())
 const name = computed(() => knownName.value || enteredName.value.trim())
@@ -38,7 +49,21 @@ function printStatement() { window.print() }
       </dl>
       <Empty v-if="!statement.items?.length" text="這張薪資單沒有明細項目" />
       <div v-else class="table-scroll"><table><thead><tr><th scope="col">項目</th><th scope="col">來源</th><th scope="col">金額</th></tr></thead><tbody>
-        <tr v-for="(item, index) in statement.items" :key="item.id ?? index"><td>{{ items[item.item_type] ?? item.item_type }}</td><td>{{ item.source_id ?? '—' }}</td><td>{{ money(item.amount_minor) }}</td></tr>
+        <tr v-for="(item, index) in statement.items" :key="item.id ?? index">
+          <td>
+            {{ items[item.item_type] ?? item.item_type }}
+            <template v-if="itemSnapshot(item as Record<string, unknown>)?.snap?.guarantee_applied">
+              <span class="badge good">已套用保底</span>
+            </template>
+          </td>
+          <td>
+            {{ item.source_id ?? '—' }}
+            <small v-if="itemSnapshot(item as Record<string, unknown>)?.snap?.guarantee_applied" class="quiet">
+              <br />出席 {{ itemSnapshot(item as Record<string, unknown>)?.people ?? '—' }} 人 · 計薪 {{ itemSnapshot(item as Record<string, unknown>)?.points ? points(String(itemSnapshot(item as Record<string, unknown>)?.points)) : '—' }} · 原始計算 {{ money(String(itemSnapshot(item as Record<string, unknown>)?.snap?.computed_minor ?? '0')) }}
+            </small>
+          </td>
+          <td>{{ money(item.amount_minor) }}</td>
+        </tr>
       </tbody></table></div>
     </article>
   </Teleport>

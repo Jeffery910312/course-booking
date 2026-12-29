@@ -1,7 +1,7 @@
 import type { AutoCancelSettings, Room, Session } from '../api/types'
 
 export type CalendarItem = AutoCancelSettings & Pick<Session, 'id' | 'name' | 'starts_at' | 'ends_at' | 'status'> &
-  Partial<Pick<Session, 'points_cost' | 'capacity' | 'booked_count' | 'room_id' | 'room_name'>>
+  Partial<Pick<Session, 'points_cost' | 'capacity' | 'booked_count' | 'room_id' | 'room_name' | 'session_kind' | 'special_title' | 'pricing_mode'>>
 export interface CalendarLeave { id: string; starts_at: string; ends_at: string; label: string }
 export interface CalendarSlot { startsAt: string; endsAt: string; roomId?: string | null }
 
