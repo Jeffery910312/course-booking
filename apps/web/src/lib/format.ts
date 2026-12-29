@@ -32,15 +32,22 @@ const taipei = new Intl.DateTimeFormat('zh-TW', {
 export const dateTime = (value?: string | null) => value ? taipei.format(new Date(value)) : '—'
 export const today = () => new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Taipei' }).format(new Date())
 export function localInput(value: string) {
+  const parsed = Date.parse(value)
+  if (!Number.isFinite(parsed)) return ''
   const taipeiOffsetMs = 8 * 60 * 60 * 1000
-  return new Date(Date.parse(value) + taipeiOffsetMs).toISOString().slice(0, -1)
+  return new Date(parsed + taipeiOffsetMs).toISOString().slice(0, 16)
 }
-export const taipeiISO = (value: string) => new Date(value + '+08:00').toISOString()
+export function taipeiISO(value: string) {
+  const trimmed = value.trim()
+  const parsed = Date.parse(trimmed + '+08:00')
+  if (!trimmed || !Number.isFinite(parsed)) throw new Error('請輸入有效的日期與時間。')
+  return new Date(parsed).toISOString()
+}
 export const shortId = (value: string) => value.slice(0, 8)
 
 export const labels: Record<string, string> = {
   ACTIVE: '有效', INACTIVE: '停用', PENDING_CLAIM: '待認領', ARCHIVED: '已封存', EXPIRED: '已到期',
-  UNACTIVATED: '待啟用', DEPLETED: '已用完', VOID: '作廢', VOIDED: '作廢', PENDING: '待處理',
+  UNACTIVATED: '待啟用', PENDING_ACTIVATION: '待首次上課開卡', DEPLETED: '已用完', VOID: '作廢', VOIDED: '作廢', PENDING: '待處理',
   OPEN: '開放', PUBLISHED: '開放', SCHEDULED: '已排課', CLOSED: '已關帳', COMPLETED: '已完課', CANCELLED: '已取消',
   LATE_CANCEL: '逾期取消', CONFIRMED: '已確認', ATTENDED: '出席', NO_SHOW: '未到',
   WAITING: '候補中', PROMOTED: '已遞補', SKIPPED: '已跳過',
@@ -81,5 +88,16 @@ export const labels: Record<string, string> = {
   COHORT: '期班', SPECIAL: '特別課',
   ENROLLED: '已報名', WITHDRAWN: '已退班',
   POINTS: '點數報名', DIRECT: '學費直購',
+  SUSPENDED: '已停權',
+  RECONCILIATION_MISSING: '尚未執行六大帳務健檢',
+  RECONCILIATION_FAILED: '最新六大帳務健檢未通過',
+  RECONCILIATION_STALE: '六大帳務健檢超過 24 小時未更新',
+  NO_PARALLEL_CHECKS: '尚未執行任何雙系統並行對帳',
+  LATEST_CHECK_HAS_DRIFT: '最新一次對帳仍有差異',
+  PARALLEL_CHECK_STALE: '最新對帳非今日或昨日',
+  CONSECUTIVE_CLEAN_DAYS_BELOW_3: '連續零差異天數尚未達 3 天',
+  APPROVED: '待打款', REFUND_DEBIT: '退款扣點', REFUND_APPROVE: '核准退款',
+  REFUND_PAID: '已打款退款', REFUND_PAYABLE: '應付退款', MANUAL_ADJUST: '人工調整',
+  CASH: '現金', BANK: '銀行轉帳',
 }
 export const statusLabel = (value: string) => labels[value] ?? value

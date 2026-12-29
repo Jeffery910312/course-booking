@@ -6,6 +6,8 @@
   <executable>C:\Program Files\nodejs\node.exe</executable>
   <arguments>scripts/dev-pg.mjs start</arguments>
   <workingdirectory>D:\MyProgram\course-booking</workingdirectory>
+  <!-- Uncomment for production deployments behind HTTPS: -->
+  <!-- <env name="NODE_ENV" value="production" /> -->
   <serviceaccount>
     <!-- WinSW v2 reads domain/user. WinSW v3 reads username. -->
     <domain>NT AUTHORITY</domain>
@@ -19,7 +21,7 @@
   <onfailure action="restart" delay="15 sec" />
   <onfailure action="restart" delay="60 sec" />
   <onfailure action="restart" delay="120 sec" />
-  <onfailure action="none" />
+  <onfailure action="restart" delay="300 sec" />
   <resetfailure>1 hour</resetfailure>
   <logpath>%BASE%\logs\api</logpath>
   <log mode="roll-by-size-time">

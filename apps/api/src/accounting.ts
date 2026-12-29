@@ -4,6 +4,7 @@ import {
   id,
   date,
   ensure,
+  fail,
   tx,
   epoch,
   type Sql,
@@ -13,6 +14,7 @@ import {
 import { expire } from "./cards.ts";
 import { autoCancel } from "./bookings.ts";
 import { scanScheduledNotifications } from "./line.ts";
+import { expireSeatHolds } from "./sales.ts";
 // All checks run under one PostgreSQL snapshot. Amounts never pass through JS Number.
 const rules = {
   CARD_BALANCE: `select c.id from student_cards c left join card_ledger l on l.card_id=c.id group by c.id
@@ -48,7 +50,28 @@ or (p.method='BANK')<>(b.id is not null) or b.amount_minor<>p.amount_minor or b.
 or (c.id is not null and not exists(select from card_ledger where card_id=c.id and event_type='PURCHASE_CREDIT' and available_value_delta_minor=p.amount_minor))
 or (p.id is not null and not exists(select from journal_entries e join journal_lines l on l.entry_id=e.id where e.kind='SALE' and e.source_id=p.id and l.account=p.method and l.debit_minor=p.amount_minor))
 or (select coalesce(sum(amount_minor),0) from refunds where payment_id=p.id)>p.amount_minor
-union select cp.id from coupons cp where cp.redeemed_count<>(select count(*) from coupon_redemptions cr where cr.coupon_id=cp.id)
+union select cp.id from coupons cp where cp.redeemed_count<>(select count(*) from active_coupon_redemptions cr where cr.coupon_id=cp.id)
+union select cr.id from coupon_redemptions cr join orders o on o.id=cr.order_id left join coupon_releases l on l.redemption_id=cr.id
+ where (o.status='CANCELLED')<>(l.id is not null) or l.order_id<>o.id or l.coupon_id<>cr.coupon_id or l.student_id<>cr.student_id
+union select p.id from payments p join refund_requests r on r.payment_id=p.id where r.status<>'CANCELLED' group by p.id having sum(r.amount_minor)>p.amount_minor
+union select r.id from refund_requests r join payments p on p.id=r.payment_id join student_cards c on c.id=r.card_id
+ left join order_items i on i.id=c.order_item_id left join card_ledger d on d.id=r.id left join refunds f on f.id=r.refund_id
+ where r.order_id is distinct from p.order_id or i.order_id is distinct from p.order_id or r.student_id<>c.student_id
+ or d.id is null or d.event_type<>'REFUND_DEBIT' or d.card_id<>r.card_id or d.available_points_delta<>-r.points or d.available_value_delta_minor<>-r.amount_minor
+ or (r.status='PAID')<>(f.id is not null) or f.payment_id<>p.id or f.amount_minor<>r.amount_minor
+union select id from card_ledger d where event_type='REFUND_DEBIT' and not exists(select from refund_requests where id=d.id)
+union select id from refunds f where not exists(select from refund_requests where refund_id=f.id)
+union select coalesce(x.source_id,j.source_id) from
+ (select id source_id,'REFUND_APPROVE' kind,'AVAILABLE' dr,'REFUND_PAYABLE' cr,amount_minor amount from refund_requests
+  union all select refund_id,'REFUND_PAID','REFUND_PAYABLE',payment_method,amount_minor from refund_requests where status='PAID') x
+ full join (select * from journal_entries where kind in ('REFUND_APPROVE','REFUND_PAID')) j using(source_id,kind)
+ where x.source_id is null or j.id is null or (select count(*) from journal_lines where entry_id=j.id)<>2
+ or not exists(select from journal_lines where entry_id=j.id and account=x.dr and debit_minor=x.amount)
+ or not exists(select from journal_lines where entry_id=j.id and account=x.cr and credit_minor=x.amount)
+union select o.id from orders o where o.session_ids_snapshot is not null and o.status='FULFILLED' and (
+ cardinality(o.session_ids_snapshot)<>(select count(*) from order_seat_holds h where h.order_id=o.id and h.status='CONVERTED' and h.session_id=any(o.session_ids_snapshot))
+ or (o.cohort_id is not null and not exists(select from cohort_enrollments ce where ce.order_id=o.id and ce.student_id=o.student_id and ce.cohort_id=o.cohort_id
+ and ce.points_charged=o.expected_points_snapshot and ce.value_charged_minor=o.total_minor and ce.session_count=cardinality(o.session_ids_snapshot))))
 union select t.id from card_transfers t join student_cards f on f.id=t.from_card_id
 join student_cards d on d.id=t.to_card_id left join card_value_lots v on v.card_id=d.id
 where (t.kind='ROLLOVER')<>(f.student_id=d.student_id)
@@ -88,7 +111,47 @@ export async function check(s: Sql) {
     await s.insert("reconciliation_issues", { run_id: run.id, ...i });
   return { ...run, issues };
 }
+// One read statement gives both precheck and close a consistent MVCC snapshot.
+const checkCounts = Object.entries(rules)
+  .map(([key, sql]) => `'${key}',(select count(*) from (${sql}) issue)`)
+  .join(",");
+async function precheck(s: Sql, ref: string) {
+  const row = await s.one(
+    `with p as (select *,period_start::timestamp at time zone 'Asia/Taipei' lo,period_end::timestamp at time zone 'Asia/Taipei' hi from accounting_periods where id=$1),
+ sessions as (select a.* from class_sessions a,p where a.starts_at>=p.lo and a.starts_at<p.hi)
+ select p.status,p.hi<=clock_timestamp() elapsed,
+ (select count(*)::int from sessions where starts_at<=clock_timestamp() and status='PUBLISHED') uncompleted_sessions,
+ (select count(*)::int from bookings b join sessions a on a.id=b.session_id where b.status='CONFIRMED' and a.ends_at<=clock_timestamp()) unsettled_bookings,
+ (select count(*)::int from sessions a where status='COMPLETED' and not exists(select from session_pay_snapshots where session_id=a.id)) missing_pay_snapshots,
+ ((exists(select from sessions where status='COMPLETED') or exists(select from teacher_salary_contracts sc join teacher_pay_rules pr on pr.id=sc.rule_id where pr.active and sc.created_at<p.hi))
+ and not exists(select from payroll_runs r where r.period_start=p.period_start and r.period_end=p.period_end and r.status in ('CONFIRMED','PAID')))::int unconfirmed_payroll_runs,
+ (select count(*)::int from refund_requests where status='APPROVED' and created_at<p.hi) pending_refunds,
+ json_build_object(${checkCounts}) summary from p`,
+    ref,
+  );
+  const blockers = [
+    "uncompleted_sessions",
+    "unsettled_bookings",
+    "missing_pay_snapshots",
+    "unconfirmed_payroll_runs",
+    "pending_refunds",
+  ].filter((key) => row[key] > 0);
+  const result = Object.values(row.summary).every((n) => n === 0)
+    ? "PASS"
+    : "FAIL";
+  if (result === "FAIL") blockers.push("reconciliation_failed");
+  if (!row.elapsed) blockers.push("period_pending");
+  if (row.status !== "OPEN") blockers.push("period_closed");
+  return { ...row, result, blockers, can_close: !blockers.length };
+}
 export function accounting(route: Route) {
+  route(
+    "GET",
+    "/admin/accounting-periods/:id/precheck",
+    "ADMIN",
+    empty,
+    ({ s, ref }) => precheck(s, ref),
+  );
   route(
     "GET",
     "/admin/accounting/deferred-revenue",
@@ -145,8 +208,20 @@ export function accounting(route: Route) {
     "/admin/accounting-periods/:id/close",
     "FINANCE",
     empty,
-    async ({ s, ref, u }) => {
+    async ({ s, ref, u, reply }) => {
       await s.rows("select pg_advisory_xact_lock(47111)");
+      const report = await precheck(s, ref);
+      if (!report.can_close) {
+        const message = report.blockers.join(",");
+        reply.serializer(() =>
+          JSON.stringify({
+            error: "CONFLICT",
+            message,
+            blockers: report.blockers,
+          }),
+        );
+        fail("CONFLICT", 409, message);
+      }
       ensure((await check(s)).result === "PASS", "RECONCILIATION_FAILED");
       return s.one(
         "update accounting_periods set status='CLOSED',closed_by=$2 where id=$1 and status='OPEN' and period_end<=(now() at time zone 'Asia/Taipei')::date returning *",
@@ -158,13 +233,12 @@ export function accounting(route: Route) {
 }
 
 export async function nightly() {
-  await tx(
-    async (s) => {
+  const tasks: Record<string, (s: Sql) => Promise<unknown>> = {
+    expire: async (s) => {
       const actor = await s.one(
         "select id from users where email='system@internal.invalid'",
       );
-      const ctx = { s, u: actor } as Ctx;
-      const n = await expire(ctx);
+      const n = await expire({ s, u: actor } as Ctx);
       if (n.expired)
         await s.insert("audit_logs", {
           actor_id: actor.id,
@@ -174,14 +248,17 @@ export async function nightly() {
           detail: n,
           epoch: epoch(),
         });
-      await autoCancel(ctx);
-      await scanScheduledNotifications(s);
     },
-    true,
-    false,
-  );
-  await tx(
-    async (s) => {
+    autoCancel: async (s) =>
+      autoCancel({
+        s,
+        u: await s.one(
+          "select id from users where email='system@internal.invalid'",
+        ),
+      } as Ctx),
+    expireSeatHolds,
+    scanScheduledNotifications,
+    check: async (s) => {
       if (
         await s.maybe(
           "insert into job_runs(job_key) values('check-'||(now() at time zone 'Asia/Taipei'-interval '2 hours')::date) on conflict do nothing returning id",
@@ -192,7 +269,16 @@ export async function nightly() {
           console.error("Reconciliation failed", report.id);
       }
     },
-    true,
-    true,
-  );
+  };
+  for (const [name, job] of Object.entries(tasks)) {
+    try {
+      await tx(job, true, name === "check");
+    } catch (e) {
+      console.error(
+        "Maintenance failed",
+        name,
+        e instanceof Error ? e.message : "unknown",
+      );
+    }
+  }
 }

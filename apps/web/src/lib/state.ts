@@ -21,7 +21,8 @@ export function finishReauth(password: string | null) {
 
 export function connectAuth(redirect: () => void) {
   configureClient({
-    onUnauthorized: () => { setSession(); user.value = undefined; redirect() },
+    onUnauthorized: () => { finishReauth(null); authIssue.value = ''; setSession(); user.value = undefined; redirect() },
+    onSessionChanged: accept,
     reauth: message => new Promise(resolve => {
       finishReauth(null)
       reauth.value = { message, resolve }
@@ -30,7 +31,7 @@ export function connectAuth(redirect: () => void) {
 }
 
 function accept(session: SessionDTO) {
-  setSession(session.csrfToken)
+  setSession(session.csrfToken, session.user.id)
   user.value = session.user
   authIssue.value = ''
 }
@@ -49,6 +50,8 @@ export async function loginWithLine(idToken: string) {
   accept(await write<SessionDTO>('/auth/line/liff', { id_token: idToken, mode: 'login' }))
 }
 export async function logout() {
+  finishReauth(null)
+  authIssue.value = ''
   try {
     await write('/auth/logout')
   } catch (error) {

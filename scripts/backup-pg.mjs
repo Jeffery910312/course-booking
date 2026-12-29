@@ -26,7 +26,21 @@ export const keyTables = [
 
 export function backupSettings() {
   const envFile = path.join(projectDir, ".env");
-  if (existsSync(envFile)) process.loadEnvFile(envFile);
+  if (existsSync(envFile)) {
+    try {
+      process.loadEnvFile(envFile);
+    } catch (error) {
+      if (error && (error.code === "EACCES" || error.code === "EPERM")) {
+        if (!process.env.BACKUP_PASSPHRASE?.trim()) {
+          throw new Error(
+            "Cannot read .env due to file permissions and BACKUP_PASSPHRASE is not set in the environment.",
+          );
+        }
+      } else {
+        throw error;
+      }
+    }
+  }
   const passphrase = process.env.BACKUP_PASSPHRASE;
   if (!passphrase?.trim()) throw new Error("Set BACKUP_PASSPHRASE before running.");
   return {
@@ -147,10 +161,22 @@ async function backup() {
       !dumpUrl.username || dumpUrl.pathname.length < 2) {
     throw new Error("DATABASE_URL must specify a PostgreSQL host, user and database.");
   }
+  const allowedParams = [
+    "sslmode",
+    "sslrootcert",
+    "sslcert",
+    "sslkey",
+    "channel_binding",
+    "ssl",
+    "connect_timeout",
+    "application_name",
+  ];
   for (const key of dumpUrl.searchParams.keys()) {
-    if (!["sslmode", "sslrootcert", "sslcert", "sslkey"].includes(key) ||
+    if (!allowedParams.includes(key) ||
         dumpUrl.searchParams.getAll(key).length !== 1) {
-      throw new Error("DATABASE_URL only supports sslmode, sslrootcert, sslcert and sslkey query parameters for backup.");
+      throw new Error(
+        `DATABASE_URL only supports ${allowedParams.join(", ")} query parameters for backup.`,
+      );
     }
   }
   const password = decodeURIComponent(dumpUrl.password) || process.env.PGPASSWORD;

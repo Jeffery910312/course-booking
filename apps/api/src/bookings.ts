@@ -18,6 +18,26 @@ import {
 import { validity, expire, cards } from "./cards.ts";
 import { snapshot } from "./payroll.ts";
 import { enqueueNotification } from "./line.ts";
+function taipeiTime(date: Date) {
+  return new Intl.DateTimeFormat("sv-SE", {
+    timeZone: "Asia/Taipei",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    hourCycle: "h23",
+  }).format(date);
+}
+export async function checkCapacity(c: Ctx, a: any, student: string) {
+  const state = await c.s.one(
+    `select active_holds($1) held,exists(select from order_seat_holds where session_id=$1 and student_id=$2 and status='ACTIVE' and expires_at>clock_timestamp()) own`,
+    a.id,
+    student,
+  );
+  if (a.booked_count + state.held >= a.capacity) fail("FULL");
+  ensure(!state.own, "ORDER_PENDING");
+}
 export async function loadSessionForBooking(c: Ctx, sid: string) {
   return c.s.one(
     `select a.*,coalesce(a.points_cost_override,p.points_cost,k.points_cost) cost,k.category,
@@ -33,6 +53,7 @@ export interface ReserveOptions {
   dedicatedCardId?: string;
   pointsOverride?: bigint;
   suppressNotification?: boolean;
+  cohortEnrollmentId?: string;
 }
 export async function reserveSession(
   c: Ctx,
@@ -48,7 +69,7 @@ export async function reserveSession(
     suppressNotification = false,
   } = opts;
   const { s } = c;
-  if (a.booked_count >= a.capacity) fail("FULL");
+  await checkCapacity(c, a, student);
   ensure(a.starts_at > new Date(), "STARTED");
   const stu = await s.one(
     "select id,user_id from students where id=$1 for update",
@@ -121,6 +142,7 @@ export async function reserveSession(
   if (needed) fail("INSUFFICIENT_POINTS");
   const data = {
     session_id: a.id,
+    cohort_enrollment_id: opts.cohortEnrollmentId,
     student_id: student,
     starts_at: a.starts_at,
     ends_at: a.ends_at,
@@ -173,8 +195,8 @@ export async function reserveSession(
         (promoted ? "waitlist_promoted:" : "booking_confirmed:") + b.id,
       title: promoted ? "候補遞補成功通知" : "課程預約成功通知",
       body: promoted
-        ? `您已成功候補遞補課程，上課時間：${new Date(a.starts_at).toISOString()}`
-        : `您已成功預約課程，上課時間：${new Date(a.starts_at).toISOString()}`,
+        ? `您已成功候補遞補課程，上課時間：${taipeiTime(a.starts_at)}`
+        : `您已成功預約課程，上課時間：${taipeiTime(a.starts_at)}`,
       meta: { booking_id: b.id, session_id: a.id, starts_at: a.starts_at },
     });
   }
@@ -259,48 +281,77 @@ async function promote(c: Ctx, a: any) {
   }
 }
 // The caller holds the same session row lock used for reservations and attendance.
-export async function cancelSession(c:Ctx,a:any,automatic:boolean){
- const {s}=c;
- if(await s.maybe("select from attendance_records x join bookings b on x.booking_id=b.id where b.session_id=$1",a.id)){
-  if(automatic)return null;
-  fail("CONFLICT",409,"ATTENDANCE_EXISTS");
- }
- await openDate(s,a.starts_at);
- const confirmed=await s.rows("select b.*,st.user_id from bookings b join students st on st.id=b.student_id where b.session_id=$1 and b.status='CONFIRMED' order by b.student_id for update of b",a.id);
- ensure(confirmed.length===a.booked_count,"BOOKING_COUNT_MISMATCH");
- for(const b of confirmed)await settleBooking(c,b,"CANCELLED");
- for(const b of confirmed){
-  await enqueueNotification(s,{
-   user_id:b.user_id,
-   event_type:automatic?"SESSION_AUTO_CANCELLED":"SESSION_CANCELLED",
-   dedupe_key:(automatic?"session_auto_cancelled:":"session_cancelled:")+a.id+":"+b.id,
-   title:automatic?"未達開班人數自動停課通知":"課程停課通知",
-   body:automatic?"該場次因未達最低開班人數已自動停課，扣除點數已全額原路退還。":"該場次已停課，扣除點數已全額原路退還。",
-   meta:{session_id:a.id,booking_id:b.id},
-  });
- }
- await s.rows("update waitlist_entries set status='CANCELLED' where session_id=$1 and status='WAITING'",a.id);
- return s.one("update class_sessions set status='CANCELLED',booked_count=0 where id=$1 and status='PUBLISHED' returning *",a.id);
+export async function cancelSession(c: Ctx, a: any, automatic: boolean) {
+  const { s } = c;
+  if (
+    await s.maybe(
+      "select from attendance_records x join bookings b on x.booking_id=b.id where b.session_id=$1",
+      a.id,
+    )
+  ) {
+    if (automatic) return null;
+    fail("CONFLICT", 409, "ATTENDANCE_EXISTS");
+  }
+  await openDate(s, a.starts_at);
+  const confirmed = await s.rows(
+    "select b.*,st.user_id from bookings b join students st on st.id=b.student_id where b.session_id=$1 and b.status='CONFIRMED' order by b.student_id for update of b",
+    a.id,
+  );
+  ensure(confirmed.length === a.booked_count, "BOOKING_COUNT_MISMATCH");
+  for (const b of confirmed) await settleBooking(c, b, "CANCELLED");
+  for (const b of confirmed) {
+    await enqueueNotification(s, {
+      user_id: b.user_id,
+      event_type: automatic ? "SESSION_AUTO_CANCELLED" : "SESSION_CANCELLED",
+      dedupe_key:
+        (automatic ? "session_auto_cancelled:" : "session_cancelled:") +
+        a.id +
+        ":" +
+        b.id,
+      title: automatic ? "未達開班人數自動停課通知" : "課程停課通知",
+      body: automatic
+        ? "該場次因未達最低開班人數已自動停課，扣除點數已全額原路退還。"
+        : "該場次已停課，扣除點數已全額原路退還。",
+      meta: { session_id: a.id, booking_id: b.id },
+    });
+  }
+  await s.rows(
+    "update waitlist_entries set status='CANCELLED' where session_id=$1 and status='WAITING'",
+    a.id,
+  );
+  return s.one(
+    "update class_sessions set status='CANCELLED',booked_count=0 where id=$1 and status='PUBLISHED' returning *",
+    a.id,
+  );
 }
-export async function autoCancel(c:Ctx){
- const session_ids:string[]=[];
- // FOR UPDATE rechecks the predicate after any concurrent booking releases the lock.
- const due=await c.s.rows(`select * from class_sessions where status='PUBLISHED' and min_attendees>0
+export async function autoCancel(c: Ctx) {
+  const session_ids: string[] = [];
+  // FOR UPDATE rechecks the predicate after any concurrent booking releases the lock.
+  const due = await c.s
+    .rows(`select * from class_sessions where status='PUBLISHED' and min_attendees>0
   and auto_cancel_at is not null and auto_cancel_at<=now() and booked_count<min_attendees
   order by auto_cancel_at,id for update`);
- for(const a of due){
-  if(!await cancelSession(c,a,true))continue;
-  await c.s.insert("audit_logs",{
-   actor_id:c.u.id,action:"AUTO_CANCEL",reason:"AUTO_CANCEL_UNDER_MIN",
-   ip:c.r?.ip??"local",epoch:epoch(),
-   detail:{session_id:a.id,auto_cancel_at:a.auto_cancel_at,min_attendees:a.min_attendees,booked_count:a.booked_count}
-  });
-  session_ids.push(a.id);
- }
- return {cancelled:session_ids.length,session_ids};
+  for (const a of due) {
+    if (!(await cancelSession(c, a, true))) continue;
+    await c.s.insert("audit_logs", {
+      actor_id: c.u.id,
+      action: "AUTO_CANCEL",
+      reason: "AUTO_CANCEL_UNDER_MIN",
+      ip: c.r?.ip ?? "local",
+      epoch: epoch(),
+      detail: {
+        session_id: a.id,
+        auto_cancel_at: a.auto_cancel_at,
+        min_attendees: a.min_attendees,
+        booked_count: a.booked_count,
+      },
+    });
+    session_ids.push(a.id);
+  }
+  return { cancelled: session_ids.length, session_ids };
 }
 export function bookings(route: Route) {
- route("POST","/admin/sessions/auto-cancel","FINANCE",empty,autoCancel);
+  route("POST", "/admin/sessions/auto-cancel", "FINANCE", empty, autoCancel);
   cards(route);
   const req = z.strictObject({ session_id: id });
   for (const path of ["/bookings", "/bookings/preview"])
@@ -317,7 +368,7 @@ export function bookings(route: Route) {
     });
   route("GET", "/me/bookings", "STUDENT", empty, async ({ s, u }) =>
     s.rows(
-      "select * from bookings where student_id=$1 and status<>'VOIDED' order by starts_at desc",
+      "select b.*,c.name course_name,a.special_title,a.session_kind,r.name room_name from bookings b join class_sessions a on a.id=b.session_id join courses c on c.id=a.course_id left join rooms r on r.id=a.room_id where b.student_id=$1 and b.status<>'VOIDED' order by b.starts_at desc",
       u.student_id,
     ),
   );
@@ -329,7 +380,8 @@ export function bookings(route: Route) {
     );
     ensure(a.pricing_mode !== "CASH_ONLY", "CASH_ONLY_SESSION");
     ensure(
-      a.booked_count === a.capacity &&
+      a.booked_count + (await c.s.one("select active_holds($1) n", a.id)).n ===
+        a.capacity &&
         a.deadline > new Date() &&
         !(await c.s.maybe(
           "select from bookings where session_id=$1 and student_id=$2 and status='CONFIRMED'",
@@ -400,65 +452,69 @@ export function bookings(route: Route) {
     z.strictObject({ reason: str }),
     async (c) => {
       const a = await loadSessionForBooking(c, c.ref);
-      return cancelSession(c,a,false);
+      return cancelSession(c, a, false);
     },
   );
 
-  const base = "/teachers/me/sessions/:id";
-  route("GET", base + "/students", "TEACHER", empty, async ({ s, u, ref }) =>
-    s.rows(
-      "select b.id booking_id,d.name,r.status from class_sessions a join bookings b on b.session_id=a.id join students d on d.id=b.student_id left join attendance_records r on r.booking_id=b.id where a.id=$1 and a.actual_teacher_id=$2 and b.status in ('CONFIRMED','ATTENDED','NO_SHOW')",
-      ref,
-      u.teacher_id,
-    ),
-  );
-  route(
-    "POST",
-    base + "/attendance",
-    "TEACHER",
-    z.strictObject({
-      records: z
-        .array(
-          z.strictObject({
-            booking_id: id,
-            status: z.enum(["ATTENDED", "NO_SHOW"]),
-          }),
-        )
-        .min(1),
-    }),
-    async (c, b) => {
+  for (const role of ["TEACHER", "ADMIN"] as const) {
+    const base =
+      role === "ADMIN" ? "/admin/sessions/:id" : "/teachers/me/sessions/:id";
+    route("GET", base + "/students", role, empty, async ({ s, u, ref }) =>
+      s.rows(
+        "select b.id booking_id,d.name,r.status from class_sessions a join bookings b on b.session_id=a.id join students d on d.id=b.student_id left join attendance_records r on r.booking_id=b.id where a.id=$1 and ($3::boolean or a.actual_teacher_id=$2) and b.status in ('CONFIRMED','ATTENDED','NO_SHOW')",
+        ref,
+        u.teacher_id,
+        role === "ADMIN",
+      ),
+    );
+    route(
+      "POST",
+      base + "/attendance",
+      role,
+      z.strictObject({
+        records: z
+          .array(
+            z.strictObject({
+              booking_id: id,
+              status: z.enum(["ATTENDED", "NO_SHOW"]),
+            }),
+          )
+          .min(1),
+      }),
+      async (c, b) => {
+        const a = await loadSessionForBooking(c, c.ref);
+        if (role === "TEACHER") owned(a.actual_teacher_id === c.u.teacher_id);
+        ensure(a.starts_at <= new Date());
+        await openDate(c.s, a.starts_at);
+        for (const x of b.records) {
+          await c.s.one(
+            "select from bookings where id=$1 and session_id=$2 and status='CONFIRMED'",
+            x.booking_id,
+            a.id,
+          );
+          await c.s.insert("attendance_records", { ...x, checked_by: c.u.id });
+        }
+        return { count: b.records.length };
+      },
+    );
+    route("POST", base + "/complete", role, empty, async (c) => {
       const a = await loadSessionForBooking(c, c.ref);
-      owned(a.actual_teacher_id === c.u.teacher_id);
-      ensure(a.starts_at <= new Date());
+      if (role === "TEACHER") owned(a.actual_teacher_id === c.u.teacher_id);
+      ensure(a.ends_at <= new Date());
       await openDate(c.s, a.starts_at);
-      for (const x of b.records) {
-        await c.s.one(
-          "select from bookings where id=$1 and session_id=$2 and status='CONFIRMED'",
-          x.booking_id,
-          a.id,
-        );
-        await c.s.insert("attendance_records", { ...x, checked_by: c.u.id });
+      const bs = await c.s.rows(
+        "select b.*,r.status attended from bookings b left join attendance_records r on r.booking_id=b.id where b.session_id=$1 and b.status='CONFIRMED' order by b.student_id",
+        a.id,
+      );
+      for (const b of bs) {
+        ensure(b.attended, "MISSING_ATTENDANCE");
+        await settleBooking(c, b, b.attended);
       }
-      return { count: b.records.length };
-    },
-  );
-  route("POST", base + "/complete", "TEACHER", empty, async (c) => {
-    const a = await loadSessionForBooking(c, c.ref);
-    owned(a.actual_teacher_id === c.u.teacher_id);
-    ensure(a.ends_at <= new Date());
-    await openDate(c.s, a.starts_at);
-    const bs = await c.s.rows(
-      "select b.*,r.status attended from bookings b left join attendance_records r on r.booking_id=b.id where b.session_id=$1 and b.status='CONFIRMED' order by b.student_id",
-      a.id,
-    );
-    for (const b of bs) {
-      ensure(b.attended, "MISSING_ATTENDANCE");
-      await settleBooking(c, b, b.attended);
-    }
-    await c.s.rows(
-      "update class_sessions set status='COMPLETED' where id=$1",
-      a.id,
-    );
-    return snapshot(c, a, bs);
-  });
+      await c.s.rows(
+        "update class_sessions set status='COMPLETED' where id=$1",
+        a.id,
+      );
+      return snapshot(c, a, bs);
+    });
+  }
 }

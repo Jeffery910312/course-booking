@@ -1,4 +1,5 @@
-import { allocate, twqr } from "@booking/shared";
+import { randomUUID } from "node:crypto";
+import { allocate, twqr, calculateCouponDiscount } from "@booking/shared";
 import {
   z,
   empty,
@@ -15,9 +16,10 @@ import {
   type Sql,
 } from "./core.ts";
 import { validity } from "./cards.ts";
-import { quote } from "./coupons.ts";
+import { quote as baseQuote, orderInput } from "./coupons.ts";
 import {
   loadSessionForBooking,
+  checkCapacity,
   reserveSession,
   settleBooking,
   cancelSession,
@@ -106,6 +108,108 @@ const directOrderSchema = z.strictObject({
   coupon_code: couponCodeSchema.optional(),
 });
 
+// The original coupon module owns validation and management routes. Its usage
+// counter predates release events, so all order types share this effective count.
+export async function quote(
+  c: Ctx,
+  input: z.infer<typeof orderInput>,
+  redeem: boolean,
+) {
+  const result = await baseQuote(c, { plan_id: input.plan_id }, redeem);
+  if (!input.coupon_code) return result;
+  const { s, u } = c,
+    { plan, pricing } = result;
+  const cp = await s.maybe(
+    "select * from coupons where code=$1" + (redeem ? " for update" : ""),
+    input.coupon_code,
+  );
+  ensure(cp?.active, "COUPON_INACTIVE");
+  const state = await s.one(
+    `select (starts_at is null or starts_at<=statement_timestamp()) and (ends_at is null or ends_at>statement_timestamp()) live,
+ (select count(*) from active_coupon_redemptions where coupon_id=$1 and student_id=$2)<per_student_limit allowed from coupons where id=$1`,
+    cp.id,
+    u.student_id,
+  );
+  ensure(state.live, "COUPON_TIME");
+  ensure(!cp.card_plan_id || cp.card_plan_id === plan.id, "COUPON_PLAN");
+  ensure(
+    BigInt(plan.price_minor) >= BigInt(cp.min_order_minor),
+    "COUPON_MINIMUM",
+  );
+  ensure(
+    cp.max_redemptions === null || cp.redeemed_count < cp.max_redemptions,
+    "COUPON_EXHAUSTED",
+  );
+  ensure(state.allowed, "COUPON_STUDENT_LIMIT");
+  const { discountMinor, totalMinor } = calculateCouponDiscount(
+    BigInt(plan.price_minor),
+    cp,
+  );
+  const {
+    id,
+    code,
+    name,
+    discount_type,
+    discount_minor,
+    discount_bps,
+    max_discount_minor,
+  } = cp;
+  pricing.coupon = {
+    id,
+    code,
+    name,
+    discount_type,
+    discount_minor,
+    discount_bps,
+    max_discount_minor,
+  };
+  pricing.discount_minor = discountMinor.toString();
+  pricing.total_minor = totalMinor.toString();
+  return result;
+}
+async function cohortRoom(s: Sql, cohort: any) {
+  const { used } = await s.one(
+    `select (select count(*) from cohort_enrollments where cohort_id=$1 and status='ENROLLED')+
+ (select count(distinct h.order_id) from order_seat_holds h join orders o on o.id=h.order_id
+ where o.cohort_id=$1 and h.status='ACTIVE' and h.expires_at>clock_timestamp()) used`,
+    cohort.id,
+  );
+  if (BigInt(used) >= BigInt(cohort.capacity)) fail("FULL");
+}
+async function holdSnapshot(
+  c: Ctx,
+  cohort: string | null,
+  special: string | null,
+  ids: string[],
+  points: string,
+) {
+  const { s, u } = c;
+  ensure(
+    !(await s.maybe(
+      `select from orders where student_id=$1 and (cohort_id=$2 or special_session_id=$3)
+ and status in ('PENDING_PAYMENT','PENDING_REVIEW')`,
+      u.student_id,
+      cohort,
+      special,
+    )),
+    "ORDER_PENDING",
+  );
+  const { until } = await s.one(
+    "select (clock_timestamp()+interval '24 hours')::timestamptz(3) until",
+  );
+  return {
+    session_ids_snapshot: ids,
+    expected_points_snapshot: points,
+    hold_expires_at: until,
+  };
+}
+async function holdSeats(s: Sql, o: any) {
+  await s.rows(
+    `insert into order_seat_holds(order_id,session_id,student_id,expires_at)
+ select id,unnest(session_ids_snapshot),student_id,hold_expires_at from orders where id=$1`,
+    o.id,
+  );
+}
 function bank() {
   const { BANK_CODE: b, BANK_ACCOUNT: a } = process.env;
   return b && a
@@ -138,8 +242,8 @@ function resolveActivePricing(row: {
   }
   const is_early_bird = Boolean(
     row.early_bird_price_minor &&
-      row.early_bird_until &&
-      new Date(row.early_bird_until) > new Date(),
+    row.early_bird_until &&
+    new Date(row.early_bird_until) > new Date(),
   );
   return {
     active_direct_price_minor: is_early_bird
@@ -215,21 +319,14 @@ async function enrollCohortInternal(
     cohortId,
   );
   ensure(cohort.status === "OPEN", "COHORT_NOT_OPEN");
-  if (!dedicatedCardId) {
+  await cohortRoom(s, cohort);
+  if (!dedicatedCardId)
     ensure(cohort.pricing_mode !== "CASH_ONLY", "CASH_ONLY_COHORT");
-    if (cohort.enrollment_deadline) {
-      ensure(
-        new Date(cohort.enrollment_deadline) > new Date(),
-        "ENROLLMENT_CLOSED",
-      );
-    }
-  }
-
-  const stu = await s.one(
-    "select id, user_id from students where id=$1" +
-      (preview ? "" : " for update"),
-    studentId,
+  ensure(
+    !cohort.enrollment_deadline || cohort.enrollment_deadline > new Date(),
+    "ENROLLMENT_CLOSED",
   );
+
   ensure(
     !(await s.maybe(
       "select from cohort_enrollments where cohort_id=$1 and student_id=$2 and status='ENROLLED'",
@@ -251,8 +348,13 @@ async function enrollCohortInternal(
   );
   ensure(sessions.length > 0, "NO_FUTURE_SESSIONS");
 
+  const stu = await s.one(
+    "select id,user_id from students where id=$1" +
+      (preview ? "" : " for update"),
+    studentId,
+  );
   for (const a of sessions) {
-    if (a.booked_count >= a.capacity) fail("FULL");
+    await checkCapacity(c, a, studentId);
     ensure(
       !(await s.maybe(
         "select from bookings where student_id=$1 and status='CONFIRMED' and tstzrange(starts_at,ends_at)&&tstzrange($2,$3)",
@@ -372,12 +474,14 @@ async function enrollCohortInternal(
     };
   }
 
+  const cohortEnrollmentId = randomUUID();
   const createdBookings = [];
   let totalPoints = 0n;
   let totalValue = 0n;
   for (let i = 0; i < sessions.length; i++) {
     const bk = await reserveSession(c, sessions[i], studentId, {
       dedicatedCardId,
+      cohortEnrollmentId,
       pointsOverride: sessionPoints[i],
       suppressNotification: true,
     });
@@ -387,6 +491,7 @@ async function enrollCohortInternal(
   }
 
   const enrollment = await s.insert("cohort_enrollments", {
+    id: cohortEnrollmentId,
     cohort_id: cohort.id,
     student_id: studentId,
     payment_mode: dedicatedCardId ? "DIRECT" : "POINTS",
@@ -448,7 +553,7 @@ async function listCohorts(s: Sql, publicOnly: boolean) {
        (select count(*)::int from class_sessions cs where cs.cohort_id = co.id and cs.status <> 'CANCELLED') session_count,
        (select count(*)::int from class_sessions cs where cs.cohort_id = co.id and cs.status = 'PUBLISHED' and cs.starts_at > now()) future_session_count,
        (select count(*)::int from cohort_enrollments ce where ce.cohort_id = co.id and ce.status = 'ENROLLED') enrolled_count,
-       (select coalesce(min(cs.capacity - cs.booked_count), co.capacity)::int from class_sessions cs where cs.cohort_id = co.id and cs.status = 'PUBLISHED' and cs.starts_at > now()) min_seat_left
+       (select coalesce(min(cs.capacity - cs.booked_count - active_holds(cs.id)), co.capacity)::int from class_sessions cs where cs.cohort_id = co.id and cs.status = 'PUBLISHED' and cs.starts_at > now()) min_seat_left
      from cohorts co
      join courses c on c.id = co.course_id
      join teachers t on t.id = co.scheduled_teacher_id
@@ -480,7 +585,10 @@ async function listCohorts(s: Sql, publicOnly: boolean) {
     const pricing = resolveActivePricing(r);
     const remaining_seats = Math.max(
       0,
-      Math.min(Number(min_seat_left), Number(r.capacity) - Number(r.enrolled_count)),
+      Math.min(
+        Number(min_seat_left),
+        Number(r.capacity) - Number(r.enrolled_count),
+      ),
     );
     return {
       ...rest,
@@ -494,7 +602,7 @@ async function listCohorts(s: Sql, publicOnly: boolean) {
 async function listSpecialClasses(s: Sql, publicOnly: boolean) {
   const rows = await s.rows(
     `select
-       a.*,
+       a.*,active_holds(a.id) active_holds,
        coalesce(a.points_cost_override, p.points_cost, c.points_cost) points_cost,
        c.name course_name,
        t.name teacher_name,
@@ -511,11 +619,89 @@ async function listSpecialClasses(s: Sql, publicOnly: boolean) {
   return rows.map((r) => ({
     ...r,
     ...resolveActivePricing(r),
-    remaining_seats: Math.max(0, Number(r.capacity) - Number(r.booked_count)),
+    remaining_seats: Math.max(
+      0,
+      Number(r.capacity) - Number(r.booked_count) - r.active_holds,
+    ),
   }));
 }
 
 export function cohorts(route: Route) {
+  route("GET", "/me/cohorts", "STUDENT", empty, ({ s, u }) =>
+    s.rows(
+      `select e.*,c.name,c.status cohort_status,c.start_date,c.end_date from cohort_enrollments e join cohorts c on c.id=e.cohort_id where e.student_id=$1 order by e.created_at desc`,
+      u.student_id,
+    ),
+  );
+  route(
+    "PATCH",
+    "/admin/cohorts/:id",
+    "ADMIN",
+    z
+      .strictObject({
+        name: str,
+        description: z.string().trim().max(4000),
+        enrollment_deadline: time.nullable(),
+        allow_drop_in: z.boolean(),
+        status: z.enum(["OPEN", "CLOSED"]),
+      })
+      .partial()
+      .refine((b) => Object.keys(b).length > 0),
+    async (c, b) => {
+      const { s, ref } = c;
+      const old = await s.one(
+        "select * from cohorts where id=$1 and status<>'CANCELLED' for update",
+        ref,
+      );
+      c.before = old;
+      const n = { ...old, ...b };
+      if (b.allow_drop_in !== undefined)
+        await s.rows(
+          "update class_sessions set allow_drop_in=$2 where cohort_id=$1 and status='PUBLISHED'",
+          ref,
+          b.allow_drop_in,
+        );
+      return s.one(
+        "update cohorts set name=$2,description=$3,enrollment_deadline=$4,allow_drop_in=$5,status=$6 where id=$1 returning *",
+        ref,
+        n.name,
+        n.description,
+        n.enrollment_deadline,
+        n.allow_drop_in,
+        n.status,
+      );
+    },
+  );
+  route(
+    "PATCH",
+    "/admin/special-classes/:id",
+    "ADMIN",
+    z
+      .strictObject({
+        special_title: str,
+        special_description: z.string().trim().max(4000),
+        guest_teacher_name: str.nullable(),
+        cancel_hours: z.int().min(0).max(720),
+      })
+      .partial()
+      .refine((b) => Object.keys(b).length > 0),
+    async (c, b) => {
+      const old = await c.s.one(
+        "select * from class_sessions where id=$1 and status='PUBLISHED' and session_kind='SPECIAL' for update",
+        c.ref,
+      );
+      c.before = old;
+      const n = { ...old, ...b };
+      return c.s.one(
+        "update class_sessions set special_title=$2,special_description=$3,guest_teacher_name=$4,cancel_hours=$5 where id=$1 returning *",
+        c.ref,
+        n.special_title,
+        n.special_description,
+        n.guest_teacher_name,
+        n.cancel_hours,
+      );
+    },
+  );
   // === COHORTS ===
   route("GET", "/cohorts", "ANY", empty, ({ s }) => listCohorts(s, true));
   route("GET", "/admin/cohorts", "ADMIN", empty, ({ s }) =>
@@ -702,11 +888,12 @@ export function cohorts(route: Route) {
     async (c, b) => {
       const { s, u, ref } = c;
       const cohort = await s.one(
-        "select * from cohorts where id=$1 for share",
+        "select * from cohorts where id=$1 for update",
         ref,
       );
       ensure(cohort.status === "OPEN", "COHORT_NOT_OPEN");
       ensure(cohort.pricing_mode !== "POINTS_ONLY", "POINTS_ONLY_COHORT");
+      await cohortRoom(s, cohort);
       if (cohort.enrollment_deadline) {
         ensure(
           new Date(cohort.enrollment_deadline) > new Date(),
@@ -725,12 +912,19 @@ export function cohorts(route: Route) {
       const sessions = await s.rows(
         `select * from class_sessions
          where cohort_id=$1 and status='PUBLISHED' and starts_at > now()
-         order by starts_at, id`,
+         order by starts_at, id for update`,
         ref,
       );
       ensure(sessions.length > 0, "NO_FUTURE_SESSIONS");
+      ensure(
+        sessions.reduce(
+          (sum, a) => sum + BigInt(a.points_cost_override ?? 0),
+          0n,
+        ) === BigInt(cohort.total_points),
+        "INCOMPLETE_COHORT",
+      );
       for (const a of sessions) {
-        if (a.booked_count >= a.capacity) fail("FULL");
+        await checkCapacity(c, a, u.student_id!);
         ensure(
           !(await s.maybe(
             "select from bookings where student_id=$1 and status='CONFIRMED' and tstzrange(starts_at,ends_at)&&tstzrange($2,$3)",
@@ -758,6 +952,13 @@ export function cohorts(route: Route) {
       const { coupon, subtotal_minor, discount_minor, total_minor } = pricing;
 
       const o = await s.insert("orders", {
+        ...(await holdSnapshot(
+          c,
+          ref,
+          null,
+          sessions.map((a) => a.id),
+          plan.grant_points,
+        )),
         student_id: u.student_id,
         subtotal_minor,
         discount_minor,
@@ -768,6 +969,7 @@ export function cohorts(route: Route) {
         bank_account_id: a?.key,
         cohort_id: cohort.id,
       });
+      await holdSeats(s, o);
       await s.insert("order_items", {
         order_id: o.id,
         plan_id: plan.id,
@@ -818,6 +1020,7 @@ export function cohorts(route: Route) {
          join class_sessions cs on cs.id = bk.session_id
          where cs.cohort_id = $1
            and bk.student_id = $2
+ and (bk.cohort_enrollment_id=$3 or bk.cohort_enrollment_id is null)
            and bk.status = 'CONFIRMED'
            and cs.status = 'PUBLISHED'
            and cs.starts_at > now()
@@ -827,6 +1030,7 @@ export function cohorts(route: Route) {
          order by cs.starts_at, bk.id`,
         ref,
         b.student_id,
+        enrollment.id,
       );
 
       let cancelled_sessions = 0;
@@ -901,10 +1105,7 @@ export function cohorts(route: Route) {
         ref,
       );
       c.before = cohort;
-      await s.rows(
-        "update cohorts set status='CANCELLED' where id=$1",
-        ref,
-      );
+      await s.rows("update cohorts set status='CANCELLED' where id=$1", ref);
 
       const planIds = [cohort.direct_plan_id, cohort.early_bird_plan_id].filter(
         Boolean,
@@ -1029,7 +1230,7 @@ export function cohorts(route: Route) {
         starts_at: b.starts_at,
         ends_at: b.ends_at,
         capacity: b.capacity,
-        points_cost_override: b.points_cost_override ?? null,
+        points_cost_override: effectivePoints,
         cancel_hours: b.cancel_hours,
         min_attendees: resolved.min_attendees,
         auto_cancel_mode: resolved.auto_cancel_mode,
@@ -1101,12 +1302,12 @@ export function cohorts(route: Route) {
       const { s, u, ref } = c;
       const a = await s.one(
         `select * from class_sessions
-         where id=$1 and session_kind='SPECIAL' and status='PUBLISHED' for share`,
+         where id=$1 and session_kind='SPECIAL' and status='PUBLISHED' for update`,
         ref,
       );
       ensure(a.starts_at > new Date(), "STARTED");
       ensure(a.pricing_mode !== "POINTS_ONLY", "POINTS_ONLY_SESSION");
-      if (a.booked_count >= a.capacity) fail("FULL");
+      await checkCapacity(c, a, u.student_id!);
       ensure(
         !(await s.maybe(
           "select from bookings where session_id=$1 and student_id=$2 and status='CONFIRMED'",
@@ -1141,6 +1342,7 @@ export function cohorts(route: Route) {
       const { coupon, subtotal_minor, discount_minor, total_minor } = pricing;
 
       const o = await s.insert("orders", {
+        ...(await holdSnapshot(c, null, ref, [a.id], plan.grant_points)),
         student_id: u.student_id,
         subtotal_minor,
         discount_minor,
@@ -1151,6 +1353,7 @@ export function cohorts(route: Route) {
         bank_account_id: bk?.key,
         special_session_id: a.id,
       });
+      await holdSeats(s, o);
       await s.insert("order_items", {
         order_id: o.id,
         plan_id: plan.id,

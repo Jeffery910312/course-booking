@@ -3,7 +3,7 @@ import type { AllocationDTO, BankMatch, CouponSnapshot, OrderDTO, PreviewDTO } f
 export interface Card {
   id: string
   student_id: string
-  plan_snapshot: { name?: string; transferred_from?: string }
+  plan_snapshot: { name?: string; category?: string | null; plan_kind?: string; transferred_from?: string }
   origin_transfer_id?: string | null
   balance_points: string
   reserved_points: string
@@ -68,6 +68,9 @@ export interface Session extends AutoCancelSettings {
   status: string
   session_kind?: 'REGULAR' | 'COHORT' | 'SPECIAL'
   cohort_id?: string | null
+  cohort_name?: string | null
+  course_name?: string
+  allow_drop_in?: boolean
   pricing_mode?: PricingMode
   special_title?: string | null
   special_description?: string | null
@@ -93,6 +96,9 @@ export interface Preview extends Omit<PreviewDTO, 'allocations'> {
 export interface Booking extends Omit<Preview, 'allocations'> {
   id: string
   status: string
+  course_name?: string | null
+  special_title?: string | null
+  room_name?: string | null
 }
 export interface Waitlist {
   id: string
@@ -102,6 +108,7 @@ export interface Waitlist {
 }
 export interface Order extends Partial<Pick<OrderDTO, 'twqr'>>, Omit<OrderDTO, 'twqr'> {
   student_id: string
+  plan_name?: string | null
   bank_account_id: string | null
   last5: string | null
   transfer_at: string | null
@@ -161,6 +168,13 @@ export interface Estimate {
   amount_minor: string
   rule_snapshot: EstimateRuleSnapshot | null
 }
+export interface PayrollItem {
+  id?: string
+  item_type: string
+  source_id: string | null
+  amount_minor: string
+  detail?: string | Record<string, unknown>
+}
 export interface Statement {
   id: string
   run_id: string
@@ -169,9 +183,10 @@ export interface Statement {
   revision: number
   net_minor: string
   status?: string
+  paid?: boolean
   period_start?: string
   period_end?: string
-  items?: { id?: string; item_type: string; source_id: string | null; amount_minor: string }[]
+  items?: PayrollItem[]
 }
 export interface HealthRun {
   id: string
@@ -220,7 +235,7 @@ export interface SeriesCreateResult {
 export interface ErpTrialBalanceAccount {
   account: string
   name: string
-  category: 'ASSET' | 'LIABILITY' | 'EQUITY' | 'REVENUE' | 'EXPENSE'
+  category: 'ASSET' | 'LIABILITY' | 'EQUITY' | 'REVENUE' | 'EXPENSE' | 'OTHER'
   normal_side: 'DEBIT' | 'CREDIT'
   opening_debit_minor: string
   opening_credit_minor: string
@@ -263,6 +278,7 @@ export interface ErpIncomeStatement {
     cash_in_minor: string
     bank_in_minor: string
     payroll_paid_out_minor: string
+    refunds_paid_out_minor?: string
   }
 }
 export interface ErpDeferredRollforward {
@@ -277,6 +293,7 @@ export interface ErpDeferredRollforward {
   additions_opening_migration_minor: string
   deductions_revenue_minor: string
   deductions_expiry_hold_minor: string
+  deductions_refund_minor?: string
   other_adjustments_minor: string
   internal_transfers_volume_minor: string
   closing_available_minor: string
@@ -463,6 +480,7 @@ export interface ParallelStatus {
   latest_check: ParallelCheckSummary | null
   consecutive_clean_days: number
   cutover_ready: boolean
+  cutover_blockers?: string[]
   recent_checks: ParallelCheckSummary[]
 }
 export interface ParallelExportResult {
@@ -563,4 +581,50 @@ export interface SpecialClass extends Session {
   early_bird_until: string | null
   active_direct_price_minor: string | null
   is_early_bird: boolean
+}
+
+export interface RefundRequest {
+  id: string
+  order_id: string
+  payment_id: string
+  card_id: string
+  student_id: string
+  student_name?: string
+  email?: string
+  points: string
+  amount_minor: string
+  status: 'APPROVED' | 'PAID'
+  reason: string
+  payment_method?: 'CASH' | 'BANK' | null
+  reference?: string | null
+  paid_at?: string | null
+  created_at: string
+}
+export interface PeriodPrecheck {
+  status: string
+  elapsed: boolean
+  uncompleted_sessions: number
+  unsettled_bookings: number
+  missing_pay_snapshots: number
+  unconfirmed_payroll_runs: number
+  pending_refunds: number
+  summary: Record<string, number>
+  result: 'PASS' | 'FAIL'
+  blockers: string[]
+  can_close: boolean
+}
+export interface MyCohortEnrollment {
+  id: string
+  cohort_id: string
+  student_id: string
+  name: string
+  cohort_status: string
+  start_date: string
+  end_date: string
+  payment_mode: 'POINTS' | 'DIRECT'
+  status: 'ENROLLED' | 'WITHDRAWN' | 'CANCELLED'
+  points_charged: string
+  value_charged_minor: string
+  session_count: number
+  created_at: string
 }

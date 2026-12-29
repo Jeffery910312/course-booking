@@ -229,31 +229,57 @@ export function parallel(route: Route) {
     );
 
     const dailyRows = await s.rows(
-      `with daily as (
+      `with today_ref as (
+         select (current_timestamp at time zone 'Asia/Taipei')::date as taipei_today
+       ),
+       daily as (
          select distinct on (check_date)
            check_date,
+           source,
+           coalesce(report->'options'->>'include_reserved', 'false') as include_reserved,
            status,
            points_diff
          from parallel_sync_checks
          order by check_date desc, created_at desc, id desc
        )
        select
-         check_date,
-         status,
-         points_diff,
-         (lag(check_date) over (order by check_date desc) - check_date) as day_gap
-       from daily
-       order by check_date desc
+         d.check_date,
+         d.source,
+         d.include_reserved,
+         d.status,
+         d.points_diff,
+         (t.taipei_today - d.check_date) as age_days,
+         (lag(d.check_date) over (order by d.check_date desc) - d.check_date) as day_gap
+       from daily d
+       cross join today_ref t
+       order by d.check_date desc
        limit 365`,
     );
 
     let consecutiveCleanDays = 0;
-    for (let i = 0; i < dailyRows.length; i++) {
-      const r = dailyRows[i];
-      const isClean = r.status === "CLEAN" && toBigInt(r.points_diff) === 0n;
-      if (!isClean) break;
-      if (i > 0 && Number.parseInt(String(r.day_gap), 10) !== 1) break;
-      consecutiveCleanDays++;
+    let latestAgeDays: number | null = null;
+    let latestClean = false;
+    if (dailyRows.length > 0) {
+      const first = dailyRows[0];
+      latestAgeDays = Number.parseInt(String(first.age_days), 10);
+      latestClean =
+        first.status === "CLEAN" && toBigInt(first.points_diff) === 0n;
+      const isFresh = latestAgeDays >= 0 && latestAgeDays <= 1;
+      if (latestClean && isFresh) {
+        const refSource = String(first.source);
+        const refIncludeReserved = String(first.include_reserved);
+        consecutiveCleanDays = 1;
+        for (let i = 1; i < dailyRows.length; i++) {
+          const r = dailyRows[i];
+          const isClean =
+            r.status === "CLEAN" && toBigInt(r.points_diff) === 0n;
+          if (!isClean) break;
+          if (Number.parseInt(String(r.day_gap), 10) !== 1) break;
+          if (String(r.source) !== refSource) break;
+          if (String(r.include_reserved) !== refIncludeReserved) break;
+          consecutiveCleanDays++;
+        }
+      }
     }
 
     const totalAvailablePoints = toBigInt(live.total_available_points);
@@ -269,10 +295,32 @@ export function parallel(route: Route) {
         }
       : null;
 
+    const reconFresh =
+      latestReconciliation !== null &&
+      latestReconciliation.result === "PASS" &&
+      Date.now() - Date.parse(latestReconciliation.created_at) <= 24 * 3600000;
+
+    const cutover_blockers: string[] = [];
+    if (!latestReconciliation) {
+      cutover_blockers.push("RECONCILIATION_MISSING");
+    } else if (latestReconciliation.result !== "PASS") {
+      cutover_blockers.push("RECONCILIATION_FAILED");
+    } else if (!reconFresh) {
+      cutover_blockers.push("RECONCILIATION_STALE");
+    }
+    if (dailyRows.length === 0) {
+      cutover_blockers.push("NO_PARALLEL_CHECKS");
+    } else if (!latestClean) {
+      cutover_blockers.push("LATEST_CHECK_HAS_DRIFT");
+    } else if (latestAgeDays === null || latestAgeDays < 0 || latestAgeDays > 1) {
+      cutover_blockers.push("PARALLEL_CHECK_STALE");
+    } else if (consecutiveCleanDays < 3) {
+      cutover_blockers.push("CONSECUTIVE_CLEAN_DAYS_BELOW_3");
+    }
+
     const recentChecks = recentRows.map(formatSummary);
     const latestCheck = recentChecks[0] ?? null;
-    const cutoverReady =
-      consecutiveCleanDays >= 3 && latestReconciliation?.result === "PASS";
+    const cutoverReady = cutover_blockers.length === 0;
 
     return {
       taipei_today: String(live.taipei_today),
@@ -289,6 +337,7 @@ export function parallel(route: Route) {
       latest_check: latestCheck,
       consecutive_clean_days: consecutiveCleanDays,
       cutover_ready: cutoverReady,
+      cutover_blockers,
       recent_checks: recentChecks,
     };
   });

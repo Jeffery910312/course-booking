@@ -17,7 +17,7 @@ import Feedback from '../../components/Feedback.vue'
 import Modal from '../../components/Modal.vue'
 import { useCommand } from '../../lib/commands'
 import { minuteLabel } from '../../lib/calendar'
-import { dateTime, decimalToMinor, money, points, statusLabel, taipeiISO, today } from '../../lib/format'
+import { dateTime, decimalToMinor, localInput, money, points, statusLabel, taipeiISO, today } from '../../lib/format'
 import { reason } from '../../lib/forms'
 import { useAction } from '../../lib/state'
 
@@ -171,7 +171,8 @@ function createCohort() {
     if (directMinor !== null && (BigInt(directMinor) <= 0n || BigInt(directMinor) % 100n !== 0n)) {
       throw new Error('直購原價須為正整元。')
     }
-    const ebMinor = cohortForm.early_bird_price.trim() ? decimalToMinor(cohortForm.early_bird_price) : null
+    const ebMinor = cohortForm.pricing_mode !== 'POINTS_ONLY' && cohortForm.early_bird_price.trim()
+      ? decimalToMinor(cohortForm.early_bird_price) : null
     if (ebMinor !== null) {
       if (!directMinor || BigInt(ebMinor) >= BigInt(directMinor) || BigInt(ebMinor) % 100n !== 0n) {
         throw new Error('早鳥價須為正整元且低於直購原價。')
@@ -187,7 +188,7 @@ function createCohort() {
       total_points: totalPoints,
       direct_price_minor: directMinor,
       early_bird_price_minor: ebMinor,
-      early_bird_until: cohortForm.early_bird_until ? taipeiISO(cohortForm.early_bird_until) : null,
+      early_bird_until: ebMinor !== null && cohortForm.early_bird_until ? taipeiISO(cohortForm.early_bird_until) : null,
       enrollment_deadline: cohortForm.enrollment_deadline ? taipeiISO(cohortForm.enrollment_deadline) : null,
       allow_drop_in: cohortForm.allow_drop_in,
       cancel_hours: Number(cohortForm.cancel_hours || 24),
@@ -211,23 +212,6 @@ function openEnrollments(item: Cohort) {
     enrollments.value = await get<CohortEnrollment[]>('/admin/cohorts/' + item.id + '/enrollments')
   })
 }
-function withdrawStudent(cohort: Cohort, enr: CohortEnrollment) {
-  post<{ cancelled_sessions: number; refunded_points: string; refunded_value_minor: string }>(
-    '/admin/cohorts/' + cohort.id + '/withdraw',
-    {
-      title: '期班中途退班',
-      description: '將退除「' + enr.student_name + '」在期班「' + cohort.name + '」尚未開課之未來場次，並原路退還對應點數與價值。',
-      fields: [reason],
-      destructive: true,
-      button: '確認退班並退點',
-    },
-    async result => {
-      await loadAll()
-      if (rosterCohort.value?.id === cohort.id) await openEnrollments(cohort)
-      notice.value = `已完成退班：取消 ${result.cancelled_sessions} 堂未來場次，退還 ${points(result.refunded_points)}（${money(result.refunded_value_minor)}）。`
-    },
-  )
-}
 function withdrawWithStudent(cohort: Cohort, enr: CohortEnrollment) {
   const path = '/admin/cohorts/' + cohort.id + '/withdraw'
   command.value = {
@@ -247,7 +231,6 @@ function withdrawWithStudent(cohort: Cohort, enr: CohortEnrollment) {
     },
   }
 }
-void withdrawStudent
 
 function cancelCohort(cohort: Cohort) {
   post<{ cancelled_sessions: number }>(
@@ -264,6 +247,66 @@ function cancelCohort(cohort: Cohort) {
       notice.value = '已取消期班「' + cohort.name + '」，共取消 ' + result.cancelled_sessions + ' 堂未來課程。'
     },
   )
+}
+
+const editCohortTarget = ref<Cohort>()
+const editCohortForm = reactive({ name: '', description: '', enrollment_deadline: '', allow_drop_in: false, status: 'OPEN' as 'OPEN' | 'CLOSED' })
+const editCohortAction = useAction()
+function openEditCohort(item: Cohort) {
+  editCohortTarget.value = item
+  editCohortForm.name = item.name
+  editCohortForm.description = item.description ?? ''
+  editCohortForm.enrollment_deadline = item.enrollment_deadline ? localInput(item.enrollment_deadline) : ''
+  editCohortForm.allow_drop_in = item.allow_drop_in
+  editCohortForm.status = item.status === 'CLOSED' ? 'CLOSED' : 'OPEN'
+  editCohortAction.error.value = ''
+}
+function saveEditCohort() {
+  if (!editCohortTarget.value) return
+  const id = editCohortTarget.value.id
+  return editCohortAction.run(async () => {
+    if (!editCohortForm.name.trim()) throw new Error('請填寫期班名稱。')
+    await write('/admin/cohorts/' + id, {
+      name: editCohortForm.name.trim(),
+      description: editCohortForm.description.trim(),
+      enrollment_deadline: editCohortForm.enrollment_deadline ? taipeiISO(editCohortForm.enrollment_deadline) : null,
+      allow_drop_in: editCohortForm.allow_drop_in,
+      status: editCohortForm.status,
+    }, 'PATCH')
+    editCohortTarget.value = undefined
+    await loadAll()
+    notice.value = '已更新期班設定。'
+  })
+}
+
+const editSpecialTarget = ref<SpecialClass>()
+const editSpecialForm = reactive({ special_title: '', special_description: '', guest_teacher_name: '', cancel_hours: '24' })
+const editSpecialAction = useAction()
+function openEditSpecial(sp: SpecialClass) {
+  editSpecialTarget.value = sp
+  editSpecialForm.special_title = sp.special_title
+  editSpecialForm.special_description = sp.special_description ?? ''
+  editSpecialForm.guest_teacher_name = sp.guest_teacher_name ?? ''
+  editSpecialForm.cancel_hours = String((sp as unknown as { cancel_hours?: number }).cancel_hours ?? 24)
+  editSpecialAction.error.value = ''
+}
+function saveEditSpecial() {
+  if (!editSpecialTarget.value) return
+  const id = editSpecialTarget.value.id
+  return editSpecialAction.run(async () => {
+    if (!editSpecialForm.special_title.trim()) throw new Error('請填寫特別課標題。')
+    const cancelHours = Number(editSpecialForm.cancel_hours)
+    if (!Number.isInteger(cancelHours) || cancelHours < 0 || cancelHours > 720) throw new Error('免費取消時數須為 0 至 720。')
+    await write('/admin/special-classes/' + id, {
+      special_title: editSpecialForm.special_title.trim(),
+      special_description: editSpecialForm.special_description.trim(),
+      guest_teacher_name: editSpecialForm.guest_teacher_name.trim() || null,
+      cancel_hours: cancelHours,
+    }, 'PATCH')
+    editSpecialTarget.value = undefined
+    await loadAll()
+    notice.value = '已更新特別課資訊。'
+  })
 }
 
 // === 特別課建立與停課 ===
@@ -289,6 +332,8 @@ const specialForm = reactive({
   min_attendees: '',
   auto_cancel_mode: '',
   auto_cancel_hours: '',
+  auto_cancel_days_before: '',
+  auto_cancel_minute: '',
 })
 function openSpecialModal() {
   const firstCourse = courses.value.find(c => c.active !== false)
@@ -313,6 +358,8 @@ function openSpecialModal() {
   specialForm.min_attendees = ''
   specialForm.auto_cancel_mode = ''
   specialForm.auto_cancel_hours = ''
+  specialForm.auto_cancel_days_before = ''
+  specialForm.auto_cancel_minute = ''
   specialAction.error.value = ''
   specialOpen.value = true
 }
@@ -330,7 +377,8 @@ function createSpecial() {
     if (directMinor !== null && (BigInt(directMinor) <= 0n || BigInt(directMinor) % 100n !== 0n)) {
       throw new Error('直購價須為正整元。')
     }
-    const ebMinor = specialForm.early_bird_price.trim() ? decimalToMinor(specialForm.early_bird_price) : null
+    const ebMinor = specialForm.pricing_mode !== 'POINTS_ONLY' && specialForm.early_bird_price.trim()
+      ? decimalToMinor(specialForm.early_bird_price) : null
     if (ebMinor !== null && (!directMinor || BigInt(ebMinor) >= BigInt(directMinor) || !specialForm.early_bird_until)) {
       throw new Error('早鳥價須低於直購原價且填寫早鳥截止時間。')
     }
@@ -345,15 +393,23 @@ function createSpecial() {
       special_description: specialForm.special_description.trim(),
       guest_teacher_name: specialForm.guest_teacher_name.trim() || null,
       pricing_mode: specialForm.pricing_mode,
-      points_cost_override: specialForm.points_cost_override.trim() ? decimalToMinor(specialForm.points_cost_override) : null,
+      points_cost_override: specialForm.pricing_mode !== 'CASH_ONLY' && specialForm.points_cost_override.trim()
+        ? decimalToMinor(specialForm.points_cost_override) : null,
       direct_price_minor: directMinor,
       early_bird_price_minor: ebMinor,
-      early_bird_until: specialForm.early_bird_until ? taipeiISO(specialForm.early_bird_until) : null,
+      early_bird_until: ebMinor !== null && specialForm.early_bird_until ? taipeiISO(specialForm.early_bird_until) : null,
       cancel_hours: Number(specialForm.cancel_hours || 24),
     }
     if (specialForm.min_attendees.trim() !== '') payload.min_attendees = Number(specialForm.min_attendees)
-    if (specialForm.auto_cancel_mode) payload.auto_cancel_mode = specialForm.auto_cancel_mode
-    if (specialForm.auto_cancel_hours.trim() !== '') payload.auto_cancel_hours = Number(specialForm.auto_cancel_hours)
+    if (specialForm.auto_cancel_mode) {
+      payload.auto_cancel_mode = specialForm.auto_cancel_mode
+      if (specialForm.auto_cancel_mode === 'HOURS_BEFORE' && specialForm.auto_cancel_hours.trim() !== '') {
+        payload.auto_cancel_hours = Number(specialForm.auto_cancel_hours)
+      } else if (specialForm.auto_cancel_mode === 'FIXED_TIME') {
+        if (specialForm.auto_cancel_days_before.trim() !== '') payload.auto_cancel_days_before = Number(specialForm.auto_cancel_days_before)
+        if (specialForm.auto_cancel_minute.trim() !== '') payload.auto_cancel_minute = parseMinute(specialForm.auto_cancel_minute, '固定檢核時間')
+      }
+    }
     await write('/admin/special-classes', payload)
     specialOpen.value = false
     await loadAll()
@@ -429,6 +485,7 @@ function cancelSpecial(sp: SpecialClass) {
             <td><Badge :value="item.status" /></td>
             <td>
               <div class="actions nowrap">
+                <button v-if="item.status !== 'CANCELLED'" type="button" class="secondary small" @click="openEditCohort(item)">編輯</button>
                 <button type="button" class="secondary small" @click="openEnrollments(item)">學員名單</button>
                 <button v-if="item.status === 'OPEN'" type="button" class="danger small" @click="cancelCohort(item)">流班取消</button>
               </div>
@@ -484,7 +541,10 @@ function cancelSpecial(sp: SpecialClass) {
             </td>
             <td><Badge :value="sp.status" /></td>
             <td>
-              <button v-if="!['CANCELLED', 'COMPLETED'].includes(sp.status)" type="button" class="danger small" @click="cancelSpecial(sp)">停課退點</button>
+              <div class="actions nowrap">
+                <button v-if="!['CANCELLED', 'COMPLETED'].includes(sp.status)" type="button" class="secondary small" @click="openEditSpecial(sp)">編輯</button>
+                <button v-if="!['CANCELLED', 'COMPLETED'].includes(sp.status)" type="button" class="danger small" @click="cancelSpecial(sp)">停課退點</button>
+              </div>
             </td>
           </tr>
         </tbody>
@@ -645,14 +705,55 @@ function cancelSpecial(sp: SpecialClass) {
             <option value="">沿用課程</option>
             <option value="NONE">不自動停課</option>
             <option value="HOURS_BEFORE">開課前 N 小時</option>
+            <option value="FIXED_TIME">固定時段</option>
           </select>
         </label>
         <label v-if="specialForm.auto_cancel_mode === 'HOURS_BEFORE'">開課前幾小時<input v-model="specialForm.auto_cancel_hours" type="number" min="1" :disabled="specialAction.busy.value" /></label>
+        <label v-if="specialForm.auto_cancel_mode === 'FIXED_TIME'">提前天數（0–30）<input v-model="specialForm.auto_cancel_days_before" type="number" min="0" max="30" :disabled="specialAction.busy.value" /></label>
+        <label v-if="specialForm.auto_cancel_mode === 'FIXED_TIME'">固定檢核時間（台北）<input v-model="specialForm.auto_cancel_minute" type="time" :disabled="specialAction.busy.value" /></label>
       </div>
       <Feedback :busy="specialAction.busy.value" :error="specialAction.error.value" />
       <div class="actions end">
         <button type="button" class="secondary" :disabled="specialAction.busy.value" @click="specialOpen = false">關閉</button>
         <button type="submit" class="primary" :disabled="specialAction.busy.value">確認建立特別課</button>
+      </div>
+    </form>
+  </Modal>
+
+  <Modal v-if="editCohortTarget" title="編輯期班設定" :locked="editCohortAction.busy.value" @close="editCohortTarget = undefined">
+    <form class="stack" @submit.prevent="saveEditCohort">
+      <label>期班名稱<input v-model="editCohortForm.name" type="text" required :disabled="editCohortAction.busy.value" /></label>
+      <label>簡介<textarea v-model="editCohortForm.description" rows="3" :disabled="editCohortAction.busy.value"></textarea></label>
+      <div class="form-grid">
+        <label>報名截止時間（台北）<span class="optional">選填</span><input v-model="editCohortForm.enrollment_deadline" type="datetime-local" :disabled="editCohortAction.busy.value" /></label>
+        <label>招生狀態
+          <select v-model="editCohortForm.status" :disabled="editCohortAction.busy.value">
+            <option value="OPEN">開放報名（OPEN）</option>
+            <option value="CLOSED">暫停招生（CLOSED）</option>
+          </select>
+        </label>
+      </div>
+      <label class="check-label"><input v-model="editCohortForm.allow_drop_in" type="checkbox" :disabled="editCohortAction.busy.value" /> 允許單堂插班（allow_drop_in）</label>
+      <Feedback :busy="editCohortAction.busy.value" :error="editCohortAction.error.value" />
+      <div class="actions end">
+        <button type="button" class="secondary" :disabled="editCohortAction.busy.value" @click="editCohortTarget = undefined">取消</button>
+        <button type="submit" class="primary" :disabled="editCohortAction.busy.value">儲存變更</button>
+      </div>
+    </form>
+  </Modal>
+
+  <Modal v-if="editSpecialTarget" title="編輯特別課資訊" :locked="editSpecialAction.busy.value" @close="editSpecialTarget = undefined">
+    <form class="stack" @submit.prevent="saveEditSpecial">
+      <label>特別課標題<input v-model="editSpecialForm.special_title" type="text" required :disabled="editSpecialAction.busy.value" /></label>
+      <label>簡介<textarea v-model="editSpecialForm.special_description" rows="3" :disabled="editSpecialAction.busy.value"></textarea></label>
+      <div class="form-grid">
+        <label>客座師資姓名<span class="optional">選填</span><input v-model="editSpecialForm.guest_teacher_name" type="text" :disabled="editSpecialAction.busy.value" /></label>
+        <label>免費取消（課前小時）<input v-model="editSpecialForm.cancel_hours" type="number" min="0" max="720" required :disabled="editSpecialAction.busy.value" /></label>
+      </div>
+      <Feedback :busy="editSpecialAction.busy.value" :error="editSpecialAction.error.value" />
+      <div class="actions end">
+        <button type="button" class="secondary" :disabled="editSpecialAction.busy.value" @click="editSpecialTarget = undefined">取消</button>
+        <button type="submit" class="primary" :disabled="editSpecialAction.busy.value">儲存變更</button>
       </div>
     </form>
   </Modal>

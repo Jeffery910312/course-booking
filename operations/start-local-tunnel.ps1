@@ -4,8 +4,10 @@ param(
     [switch]$Quick,
 
     [Parameter(ParameterSetName = 'Named')]
-    [ValidateNotNullOrEmpty()]
-    [string]$Token = $env:CLOUDFLARED_TOKEN
+    [string]$Token = $env:CLOUDFLARED_TOKEN,
+
+    [ValidateRange(1, 65535)]
+    [int]$Port = 3000
 )
 
 $ErrorActionPreference = 'Stop'
@@ -21,8 +23,8 @@ if ($cloudflared) {
 }
 
 if ($Quick) {
-    Write-Host 'Open the https://*.trycloudflare.com URL printed below. Press Ctrl+C to stop.'
-    & $executable tunnel --url 'http://127.0.0.1:3000'
+    Write-Host "Open the https://*.trycloudflare.com URL printed below (origin http://127.0.0.1:$Port). Press Ctrl+C to stop."
+    & $executable tunnel --url "http://127.0.0.1:$Port"
     exit $LASTEXITCODE
 }
 

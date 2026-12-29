@@ -153,6 +153,8 @@ function simulateRule() {
     const duration = Number(simForm.duration_minutes)
     if (!Number.isInteger(people) || people < 0) throw new Error('模擬計薪人數須為非負整數。')
     if (!Number.isInteger(duration) || duration < 1 || duration > 1440) throw new Error('課程時長須為 1 至 1440 分鐘。')
+    const unitPts = decimalToMinor(simForm.unit_points)
+    if (BigInt(unitPts) <= 0n) throw new Error('單人課程點數須大於 0。')
     const payload: Record<string, unknown> = {
       rule_type: ruleType,
       rate_minor: values.rate_minor ? decimalToMinor(String(values.rate_minor)) : '0',
@@ -164,7 +166,7 @@ function simulateRule() {
       guarantee_mode: ruleType === 'BASE_SALARY' ? 'IF_ATTENDED' : String(values.guarantee_mode || 'IF_ATTENDED'),
       tiers: (ruleType === 'ATTENDANCE_TIER' || ruleType === 'POINT_TIER') ? buildTiers(ruleType) : [],
       people,
-      unit_points: decimalToMinor(simForm.unit_points),
+      unit_points: unitPts,
       unit_value_minor: decimalToMinor(simForm.unit_value),
       duration_minutes: duration,
     }
@@ -178,7 +180,12 @@ function disableRule(id: string) {
   })
 }
 function createRun() {
-  const start = month.value + '-01'
+  if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(month.value.trim())) {
+    load.error.value = '請輸入有效的薪資月份（格式 YYYY-MM）。'
+    return
+  }
+  load.error.value = ''
+  const start = month.value.trim() + '-01'
   const nextMonth = new Date(start + 'T00:00:00Z')
   nextMonth.setUTCMonth(nextMonth.getUTCMonth() + 1)
   const end = nextMonth.toISOString().slice(0, 10)
@@ -242,7 +249,7 @@ function payment(id: string) {
   <template v-else>
     <section class="panel stack">
       <div class="section-head"><h2>薪資週期</h2><button class="secondary small" :disabled="load.busy.value" @click="refresh">重新整理</button></div>
-      <form class="actions form-actions" @submit.prevent="createRun"><label>建立月份<input v-model="month" type="month" required /></label><button class="primary" type="submit">建立月結週期</button></form>
+      <form class="actions form-actions" @submit.prevent="createRun"><label>建立月份<input v-model="month" type="month" placeholder="YYYY-MM" required /></label><button class="primary" type="submit">建立月結週期</button></form>
       <DataTable :rows="runs" :columns="{ period_start: '開始日', period_end: '結束日（不含）', revision: '版本', status: '狀態' }">
         <template #actions="{ row }"><button class="secondary small" :disabled="detail.busy.value" @click="refreshRun((row as Run).id)">查看週期</button></template>
       </DataTable>

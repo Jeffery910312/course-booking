@@ -31,36 +31,60 @@ const ruleTypeEnum = z.enum([
   "POINT_TIER",
 ]);
 const guaranteeModeEnum = z.enum(["IF_ATTENDED", "ALWAYS_IF_COMPLETED"]);
-const rule = z.strictObject({
-  teacher_id: id,
-  course_id: id.optional(),
-  category: str.optional(),
-  rule_type: ruleTypeEnum,
-  rate_minor: money.default("0"),
-  extra_minor: money.default("0"),
-  threshold: z.int().nonnegative().default(0),
-  threshold_points: money.default("0"),
-  share_bps: z.int().min(0).max(10000).default(0),
-  min_guarantee_minor: money.default("0"),
-  guarantee_mode: guaranteeModeEnum.default("IF_ATTENDED"),
-  pay_no_show: z.boolean().default(false),
-  tiers: z.array(tierItem).default([]),
-});
-const simulateSchema = z.strictObject({
-  rule_type: ruleTypeEnum,
-  rate_minor: money.default("0"),
-  extra_minor: money.default("0"),
-  threshold: z.int().nonnegative().default(0),
-  threshold_points: money.default("0"),
-  share_bps: z.int().min(0).max(10000).default(0),
-  min_guarantee_minor: money.default("0"),
-  guarantee_mode: guaranteeModeEnum.default("IF_ATTENDED"),
-  tiers: z.array(tierItem).default([]),
-  people: z.int().nonnegative(),
-  unit_points: pos,
-  unit_value_minor: money,
-  duration_minutes: z.int().min(1).max(1440),
-});
+function validTiers(r: {
+  rule_type: string;
+  tiers: z.infer<typeof tierItem>[];
+}) {
+  if (r.rule_type !== "POINT_TIER" && r.rule_type !== "ATTENDANCE_TIER")
+    return true;
+  const points = r.rule_type === "POINT_TIER";
+  return (
+    r.tiers.length > 0 &&
+    r.tiers.every((t) =>
+      points ? t.min_people === 0 : t.min_points === "0",
+    ) &&
+    new Set(r.tiers.map((t) => (points ? t.min_points : t.min_people))).size ===
+      r.tiers.length
+  );
+}
+const rule = z
+  .strictObject({
+    teacher_id: id,
+    course_id: id.optional(),
+    category: str.optional(),
+    rule_type: ruleTypeEnum,
+    rate_minor: money.default("0"),
+    extra_minor: money.default("0"),
+    threshold: z.int().nonnegative().default(0),
+    threshold_points: money.default("0"),
+    share_bps: z.int().min(0).max(10000).default(0),
+    min_guarantee_minor: money.default("0"),
+    guarantee_mode: guaranteeModeEnum.default("IF_ATTENDED"),
+    pay_no_show: z.boolean().default(false),
+    tiers: z.array(tierItem).default([]),
+  })
+  .refine(validTiers, "INVALID_TIERS");
+const simulateSchema = z
+  .strictObject({
+    rule_type: ruleTypeEnum,
+    rate_minor: money.default("0"),
+    extra_minor: money.default("0"),
+    threshold: z.int().nonnegative().default(0),
+    threshold_points: money.default("0"),
+    share_bps: z.int().min(0).max(10000).default(0),
+    min_guarantee_minor: money.default("0"),
+    guarantee_mode: guaranteeModeEnum.default("IF_ATTENDED"),
+    tiers: z.array(tierItem).default([]),
+    people: z.int().nonnegative(),
+    attended_count: z.int().nonnegative().optional(),
+    unit_points: pos,
+    unit_value_minor: money,
+    duration_minutes: z.int().min(1).max(1440),
+  })
+  .refine(validTiers, "INVALID_TIERS")
+  .refine(
+    (b) => b.attended_count === undefined || b.attended_count <= b.people,
+  );
 export interface PayCalcRule {
   rule_type: string;
   rate_minor: bigint | string;
@@ -80,12 +104,15 @@ export function computeSessionPay(
   r: PayCalcRule,
   params: {
     people: number;
+    attended_count?: number;
     points: bigint;
     revenue_minor: bigint;
     minutes: number;
   },
 ) {
   const { people, points, revenue_minor, minutes } = params;
+  const attended_count = params.attended_count ?? people,
+    payable_count = people;
   const rate = BigInt(r.rate_minor ?? 0);
   const extra = BigInt(r.extra_minor ?? 0);
   const thresholdPoints = BigInt(r.threshold_points ?? 0);
@@ -139,13 +166,16 @@ export function computeSessionPay(
   let finalAmount = raw;
   let guaranteeApplied = false;
   if (minGuarantee > 0n) {
-    const eligible = guaranteeMode === "ALWAYS_IF_COMPLETED" || people > 0;
+    const eligible =
+      guaranteeMode === "ALWAYS_IF_COMPLETED" || attended_count > 0;
     if (eligible && raw < minGuarantee) {
       finalAmount = minGuarantee;
       guaranteeApplied = true;
     }
   }
   return {
+    attended_count,
+    payable_count,
     computed_minor: raw,
     min_guarantee_minor: minGuarantee,
     guarantee_mode: guaranteeMode,
@@ -188,7 +218,13 @@ export async function snapshot(c: Ctx, a: any, bs: any[]) {
   const minutes = Math.ceil((a.ends_at - a.starts_at) / 60000);
   const calc = computeSessionPay(
     { ...rule, tiers },
-    { people, points, revenue_minor, minutes },
+    {
+      people,
+      attended_count: bs.filter((b) => b.attended === "ATTENDED").length,
+      points,
+      revenue_minor,
+      minutes,
+    },
   );
   const unit_points = String(a.cost ?? "0");
   return s.insert("session_pay_snapshots", {
@@ -203,7 +239,9 @@ export async function snapshot(c: Ctx, a: any, bs: any[]) {
       tiers,
       scheduled_teacher_id: a.scheduled_teacher_id,
       course_id: a.course_id,
-      attended: bs.filter((b) => b.attended === "ATTENDED").length,
+      attended: calc.attended_count,
+      attended_count: calc.attended_count,
+      payable_count: calc.payable_count,
       no_show: bs.filter((b) => b.attended === "NO_SHOW").length,
       unit_points,
       computed_minor: calc.computed_minor.toString(),
@@ -257,14 +295,9 @@ export function payroll(route: Route) {
           );
         if (b.rule_type === "BASE_SALARY")
           ensure(
-            !b.category &&
-              !b.course_id &&
-              BigInt(b.min_guarantee_minor) === 0n,
+            !b.category && !b.course_id && BigInt(b.min_guarantee_minor) === 0n,
           );
-        if (
-          b.rule_type === "ATTENDANCE_TIER" ||
-          b.rule_type === "POINT_TIER"
-        )
+        if (b.rule_type === "ATTENDANCE_TIER" || b.rule_type === "POINT_TIER")
           ensure(tiers.length > 0);
         await s.rows(
           "update teacher_pay_rules set active=false where active and teacher_id=$1 and course_id is not distinct from $2 and category is not distinct from $3 and (rule_type='BASE_SALARY')=$4",
@@ -291,38 +324,32 @@ export function payroll(route: Route) {
       ref,
     ),
   );
-  route(
-    "POST",
-    rules + "/simulate",
-    "ADMIN",
-    simulateSchema,
-    async (_c, b) => {
-      if (b.rule_type === "BASE_SALARY")
-        ensure(BigInt(b.min_guarantee_minor) === 0n);
-      if (
-        b.rule_type === "ATTENDANCE_TIER" ||
-        b.rule_type === "POINT_TIER"
-      )
-        ensure(b.tiers.length > 0);
-      const total_points = BigInt(b.people) * BigInt(b.unit_points);
-      const revenue_minor = BigInt(b.people) * BigInt(b.unit_value_minor);
-      const calc = computeSessionPay(b, {
-        people: b.people,
-        points: total_points,
-        revenue_minor,
-        minutes: b.duration_minutes,
-      });
-      return {
-        people: b.people,
-        total_points: total_points.toString(),
-        revenue_minor: revenue_minor.toString(),
-        computed_minor: calc.computed_minor.toString(),
-        min_guarantee_minor: calc.min_guarantee_minor.toString(),
-        guarantee_applied: calc.guarantee_applied,
-        final_amount_minor: calc.final_amount_minor.toString(),
-      };
-    },
-  );
+  route("POST", rules + "/simulate", "ADMIN", simulateSchema, async (_c, b) => {
+    if (b.rule_type === "BASE_SALARY")
+      ensure(BigInt(b.min_guarantee_minor) === 0n);
+    if (b.rule_type === "ATTENDANCE_TIER" || b.rule_type === "POINT_TIER")
+      ensure(b.tiers.length > 0);
+    const total_points = BigInt(b.people) * BigInt(b.unit_points);
+    const revenue_minor = BigInt(b.people) * BigInt(b.unit_value_minor);
+    const calc = computeSessionPay(b, {
+      people: b.people,
+      attended_count: b.attended_count,
+      points: total_points,
+      revenue_minor,
+      minutes: b.duration_minutes,
+    });
+    return {
+      people: b.people,
+      attended_count: calc.attended_count,
+      payable_count: calc.payable_count,
+      total_points: total_points.toString(),
+      revenue_minor: revenue_minor.toString(),
+      computed_minor: calc.computed_minor.toString(),
+      min_guarantee_minor: calc.min_guarantee_minor.toString(),
+      guarantee_applied: calc.guarantee_applied,
+      final_amount_minor: calc.final_amount_minor.toString(),
+    };
+  });
   route(
     "POST",
     runs,
@@ -345,7 +372,10 @@ export function payroll(route: Route) {
   );
   route("GET", runs + "/:id", "ADMIN", empty, async ({ s, ref }) =>
     s.rows(
-      "select st.* from payroll_statements st join payroll_runs r on r.id=st.run_id and r.revision=st.revision where r.id=$1",
+      `select st.*,case when pp.id is not null then 'PAID' else r.status end status,pp.id is not null paid,pp.paid_at,
+ (select coalesce(json_agg(i order by i.id),'[]'::json) from payroll_items i where i.statement_id=st.id) items
+ from payroll_statements st join payroll_runs r on r.id=st.run_id and r.revision=st.revision
+ left join payroll_payments pp on pp.statement_id=st.id where r.id=$1`,
       ref,
     ),
   );
@@ -485,7 +515,7 @@ export function payroll(route: Route) {
   );
   route("GET", me + "/statements", "TEACHER", empty, async ({ s, u }) =>
     s.rows(
-      "select t.*,r.status,r.period_start,r.period_end from payroll_statements t join payroll_runs r on r.id=t.run_id and r.revision=t.revision where t.teacher_id=$1 and r.status<>'DRAFT'",
+      "select t.*,case when pp.id is not null then 'PAID' else r.status end status,pp.id is not null paid,pp.paid_at,r.period_start,r.period_end from payroll_statements t join payroll_runs r on r.id=t.run_id and r.revision=t.revision left join payroll_payments pp on pp.statement_id=t.id where t.teacher_id=$1 and r.status<>'DRAFT'",
       u.teacher_id,
     ),
   );
@@ -497,7 +527,7 @@ export function payroll(route: Route) {
       empty,
       async ({ s, u, ref }) => {
         const st = await s.one(
-          "select t.*,r.status,r.revision current_revision from payroll_statements t join payroll_runs r on r.id=t.run_id where t.id=$1",
+          "select t.*,case when pp.id is not null then 'PAID' else r.status end status,pp.id is not null paid,pp.paid_at,r.revision current_revision from payroll_statements t join payroll_runs r on r.id=t.run_id left join payroll_payments pp on pp.statement_id=t.id where t.id=$1",
           ref,
         );
         if (path.startsWith("/teachers"))
@@ -509,7 +539,7 @@ export function payroll(route: Route) {
         return {
           ...st,
           items: await s.rows(
-            "select id,item_type,source_id,amount_minor from payroll_items where statement_id=$1",
+            "select id,item_type,source_id,amount_minor,detail from payroll_items where statement_id=$1",
             ref,
           ),
         };

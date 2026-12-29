@@ -8,6 +8,8 @@
   <!-- Keep the real token in the ACL-protected file outside Git. Never commit it. -->
   <arguments>tunnel --no-autoupdate run --token-file "C:\ProgramData\CourseBooking\cloudflared-token.txt"</arguments>
   <workingdirectory>%BASE%</workingdirectory>
+  <!-- Uncomment for production environment tagging: -->
+  <!-- <env name="NODE_ENV" value="production" /> -->
   <serviceaccount>
     <!-- WinSW v2 reads domain/user. WinSW v3 reads username. -->
     <domain>NT AUTHORITY</domain>
@@ -20,7 +22,7 @@
   <onfailure action="restart" delay="15 sec" />
   <onfailure action="restart" delay="60 sec" />
   <onfailure action="restart" delay="120 sec" />
-  <onfailure action="none" />
+  <onfailure action="restart" delay="300 sec" />
   <resetfailure>1 hour</resetfailure>
   <logpath>%BASE%\logs\tunnel</logpath>
   <log mode="roll-by-size-time">

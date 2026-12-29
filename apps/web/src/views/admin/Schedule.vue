@@ -1,7 +1,7 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref } from 'vue'
+import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { get, write } from '../../api/client'
-import type { Room, Row, SeriesCreateResult, SeriesPreview, Session, SessionSeries } from '../../api/types'
+import type { Attendance, Room, Row, SeriesCreateResult, SeriesPreview, Session, SessionSeries } from '../../api/types'
 import Badge from '../../components/Badge.vue'
 import CalendarBoard from '../../components/CalendarBoard.vue'
 import Command from '../../components/Command.vue'
@@ -30,6 +30,43 @@ const leaves = ref<(Row & { teacher_id: string; starts_at: string; ends_at: stri
 const teacherFilter = ref('')
 const roomFilter = ref('')
 const detailId = ref('')
+const detailStudents = ref<Attendance[]>([])
+const detailChoices = ref<Record<string, string>>({})
+const detailRosterAction = useAction()
+const detailPending = computed(() => detailStudents.value.filter(item => !item.status || item.status === 'CONFIRMED'))
+const detailRecords = computed(() => detailPending.value.flatMap(item => {
+  const status = detailChoices.value[item.booking_id]
+  return status === 'ATTENDED' || status === 'NO_SHOW' ? [{ booking_id: item.booking_id, status }] : []
+}))
+function loadDetailStudents(id: string) {
+  detailStudents.value = []
+  detailChoices.value = {}
+  if (!id) return
+  void detailRosterAction.run(async () => {
+    detailStudents.value = await get<Attendance[]>('/admin/sessions/' + id + '/students')
+  })
+}
+watch(detailId, id => { loadDetailStudents(id) })
+function adminSaveAttendance() {
+  if (!detail.value || !detailRecords.value.length) return
+  const id = detail.value.id
+  return detailRosterAction.run(async () => {
+    const saved = await write<{ count: number }>('/admin/sessions/' + id + '/attendance', { records: detailRecords.value })
+    detailRosterAction.notice.value = '已代為登記 ' + saved.count + ' 筆點名。'
+    detailStudents.value = await get<Attendance[]>('/admin/sessions/' + id + '/students')
+    detailChoices.value = {}
+  })
+}
+function adminCompleteSession() {
+  if (!detail.value) return
+  const id = detail.value.id
+  return detailRosterAction.run(async () => {
+    await write('/admin/sessions/' + id + '/complete')
+    detailRosterAction.notice.value = '已完成管理員代完課並鎖定計薪快照。'
+    await reloadOptions()
+    detailStudents.value = await get<Attendance[]>('/admin/sessions/' + id + '/students')
+  })
+}
 const seriesOpen = ref(false)
 const seriesPreview = ref<SeriesPreview>()
 const seriesAction = useAction()
@@ -106,7 +143,7 @@ function cancellationFields(session = false): Field[] {
   const mode = (values: FormState) => values.auto_cancel_mode ||
     (session ? courses.value.find(course => course.id === values.course_id)?.auto_cancel_mode : 'NONE')
   return [
-    { ...integer('min_attendees', '開班最低人數', 0, 2147483647), optional: session, initial: session ? '' : '0',
+    { ...integer('min_attendees', '開班最低人數', 0, 10000), optional: session, initial: session ? '' : '0',
       hint: session ? '留白沿用課程。輸入 0 可關閉本場次自動停課。' : '輸入 0 可關閉自動停課。' },
     { ...select('auto_cancel_mode', '自動停課模式', settings, session), initial: session ? '' : 'NONE',
       hint: session ? '留白時沿用課程的自動停課模式。' : undefined },
@@ -143,7 +180,7 @@ const configs = computed<Record<string, { fields: Field[]; columns: Record<strin
       columns: { teacher_id: '老師', course_id: '課程', points_cost: '點數' },
     },
     sessions: {
-      fields: [select('course_id', '課程', options(courses.value)), select('scheduled_teacher_id', '原排課老師', options(teachers.value)), select('room_id', '教室', options(activeRooms.value), true), starts, ends, capacity, decimal('points_cost_override', '覆寫點數（點）', true), { ...integer('cancel_hours', '免費取消（課前小時）'), optional: true, hint: '未填時預設 12 小時。' }, ...cancellationFields(true)],
+      fields: [select('course_id', '課程', options(courses.value)), select('scheduled_teacher_id', '原排課老師', options(teachers.value)), select('room_id', '教室', options(activeRooms.value), true), starts, ends, capacity, decimal('points_cost_override', '覆寫點數（點）', true), { ...integer('cancel_hours', '免費取消（課前小時）', 0, 720), optional: true, hint: '未填時預設 12 小時。' }, ...cancellationFields(true)],
       columns: { name: '課程', starts_at: '開始', ends_at: '結束', room_name: '教室', scheduled_name: '原排老師', teacher_name: '實際老師', capacity: '容量', booked_count: '已預約', points_cost: '點數', status: '狀態' },
     },
   }
@@ -235,18 +272,20 @@ function buildSeriesPayload() {
     payload.min_attendees = min
   }
   if (seriesForm.auto_cancel_mode) payload.auto_cancel_mode = seriesForm.auto_cancel_mode
-  if (seriesForm.auto_cancel_hours.trim() !== '') {
+  if (seriesCancelMode.value === 'HOURS_BEFORE' && seriesForm.auto_cancel_hours.trim() !== '') {
     const hrs = Number(seriesForm.auto_cancel_hours)
     if (!Number.isInteger(hrs) || hrs < 1) throw new Error('開課前幾小時須為正整數。')
     payload.auto_cancel_hours = hrs
   }
-  if (seriesForm.auto_cancel_days_before.trim() !== '') {
-    const days = Number(seriesForm.auto_cancel_days_before)
-    if (!Number.isInteger(days) || days < 0 || days > 30) throw new Error('提前天數須為 0 至 30。')
-    payload.auto_cancel_days_before = days
-  }
-  if (seriesForm.auto_cancel_minute.trim() !== '') {
-    payload.auto_cancel_minute = parseMinute(seriesForm.auto_cancel_minute, '固定檢核時間')
+  if (seriesCancelMode.value === 'FIXED_TIME') {
+    if (seriesForm.auto_cancel_days_before.trim() !== '') {
+      const days = Number(seriesForm.auto_cancel_days_before)
+      if (!Number.isInteger(days) || days < 0 || days > 30) throw new Error('提前天數須為 0 至 30。')
+      payload.auto_cancel_days_before = days
+    }
+    if (seriesForm.auto_cancel_minute.trim() !== '') {
+      payload.auto_cancel_minute = parseMinute(seriesForm.auto_cancel_minute, '固定檢核時間')
+    }
   }
   return payload
 }
@@ -465,6 +504,24 @@ function autoCancel() {
       <button type="button" class="secondary" @click="substitute(detail, reloadOptions)">指派代課</button>
       <button type="button" class="danger" @click="cancel(detail, reloadOptions)">停課退點</button>
     </div>
+    <section v-if="detail.status !== 'CANCELLED'" class="stack" style="border-top: 1px solid var(--line); padding-top: 12px;">
+      <div class="section-head"><h3>學員名單與代點名／完課</h3><button type="button" class="secondary small" :disabled="detailRosterAction.busy.value" @click="loadDetailStudents(detail.id)">重整名單</button></div>
+      <Feedback :busy="detailRosterAction.busy.value" :error="detailRosterAction.error.value" :notice="detailRosterAction.notice.value" />
+      <p v-if="!detailStudents.length && !detailRosterAction.busy.value" class="quiet">此場次尚無預約學員。</p>
+      <div v-for="item in detailStudents" :key="item.booking_id" class="section-head">
+        <strong>{{ item.name }}</strong>
+        <select v-if="(!item.status || item.status === 'CONFIRMED') && detail.status !== 'COMPLETED'" v-model="detailChoices[item.booking_id]" class="inline-select" :disabled="detailRosterAction.busy.value">
+          <option value="">未選擇</option>
+          <option value="ATTENDED">出席</option>
+          <option value="NO_SHOW">未到</option>
+        </select>
+        <Badge v-else :value="item.status || 'CONFIRMED'" />
+      </div>
+      <div v-if="detail.status !== 'COMPLETED'" class="actions end">
+        <button type="button" class="secondary small" :disabled="detailRosterAction.busy.value || !detailRecords.length || Date.now() < Date.parse(detail.starts_at)" @click="adminSaveAttendance">代送點名（{{ detailRecords.length }}）</button>
+        <button type="button" class="primary small" :disabled="detailRosterAction.busy.value || !!detailPending.length || Date.now() < Date.parse(detail.ends_at)" @click="adminCompleteSession">管理員代完課</button>
+      </div>
+    </section>
   </Modal>
   <Command v-if="command" v-bind="command" @close="command = undefined" />
 </template>

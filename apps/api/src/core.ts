@@ -120,7 +120,7 @@ export async function tx<T>(
       return out;
     } catch (e: any) {
       await c.query("rollback").catch(() => {});
-      if (repeat && e?.code === "40001" && attempt < 3) {
+      if (((repeat && e?.code === "40001") || e?.code === "40P01") && attempt < 3) {
         await new Promise((ok) => setTimeout(ok, 25 * (attempt + 1)));
         continue;
       }
@@ -131,16 +131,41 @@ export async function tx<T>(
   }
 }
 export async function renew() {
+  const autoReclaim =
+    process.env.AUTO_RECLAIM_LEASE !== "false" ||
+    process.env.LOCAL_DEMO === "1" ||
+    process.env.ISOLATED_TEST === "1" ||
+    process.env.EMBEDDED_LOCAL === "1";
   return pool.query(
     "update write_leases set lease_until=clock_timestamp()+interval '45 seconds' where scope='business' and holder_node_id=$1 and epoch=$2 and state='ACTIVE' and (lease_until>clock_timestamp() or $3)",
-    [
-      node(),
-      epoch(),
-      process.env.LOCAL_DEMO === "1" ||
-        process.env.ISOLATED_TEST === "1" ||
-        process.env.EMBEDDED_LOCAL === "1",
-    ],
+    [node(), epoch(), autoReclaim],
   );
+}
+function isLoopbackAddr(addr: string | undefined): boolean {
+  if (!addr) return false;
+  return (
+    addr === "127.0.0.1" ||
+    addr === "::1" ||
+    addr === "::ffff:127.0.0.1" ||
+    addr.startsWith("127.")
+  );
+}
+export function clientIp(req: FastifyRequest): string {
+  const remote = req.socket?.remoteAddress;
+  if (isLoopbackAddr(remote)) {
+    const cf = req.headers["cf-connecting-ip"];
+    if (typeof cf === "string") {
+      const trimmed = cf.trim();
+      if (
+        trimmed &&
+        trimmed.length <= 64 &&
+        /^[0-9a-fA-F:.]+$/.test(trimmed)
+      ) {
+        return trimmed;
+      }
+    }
+  }
+  return req.ip;
 }
 export type Ctx = {
   s: Sql;

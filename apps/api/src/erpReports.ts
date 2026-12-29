@@ -1,12 +1,7 @@
 import { z, date, fail, type Route, type Sql } from "./core.ts";
 
 export type AccountCategory =
-  | "ASSET"
-  | "LIABILITY"
-  | "EQUITY"
-  | "REVENUE"
-  | "EXPENSE"
-  | "OTHER";
+  "ASSET" | "LIABILITY" | "EQUITY" | "REVENUE" | "EXPENSE" | "OTHER";
 
 export type NormalSide = "DEBIT" | "CREDIT";
 
@@ -53,6 +48,12 @@ const ACCOUNTS: Record<string, AccountMeta> = {
     category: "LIABILITY",
     normal_side: "CREDIT",
     order: 60,
+  },
+  REFUND_PAYABLE: {
+    name: "應付退款",
+    category: "LIABILITY",
+    normal_side: "CREDIT",
+    order: 65,
   },
   OPENING: {
     name: "期初開帳結轉",
@@ -281,7 +282,10 @@ export function erpReports(route: Route) {
             closing_credit_minor: closingCredit.toString(),
           };
         })
-        .sort((a, bRow) => a._order - bRow._order || a.account.localeCompare(bRow.account))
+        .sort(
+          (a, bRow) =>
+            a._order - bRow._order || a.account.localeCompare(bRow.account),
+        )
         .map(({ _order: _, ...item }) => item);
 
       const balanced =
@@ -381,6 +385,7 @@ export function erpReports(route: Route) {
            sales_cf.net_cash_in_minor,
            sales_cf.cash_in_minor,
            sales_cf.bank_in_minor,
+(select coalesce(sum(l.debit_minor),0) from journal_lines l join journal_entries e on e.id=l.entry_id where e.kind='REFUND_PAID' and l.account='REFUND_PAYABLE' and e.posting_date between $1::date and $2::date) refunds_paid_out_minor,
            payroll_cf.payroll_paid_out_minor
          from rev, sess_cost, base_adj, sales_cf, payroll_cf`,
         from,
@@ -427,6 +432,9 @@ export function erpReports(route: Route) {
           cash_in_minor: cashIn.toString(),
           bank_in_minor: bankIn.toString(),
           payroll_paid_out_minor: payrollPaidOut.toString(),
+          refunds_paid_out_minor: toBigInt(
+            row.refunds_paid_out_minor,
+          ).toString(),
         },
       };
     },
@@ -462,7 +470,8 @@ export function erpReports(route: Route) {
              coalesce(sum(credit_net) filter (where posting_date >= $1::date and kind in ('IMPORT', 'IMPORT_RESERVED', 'ROLLBACK', 'OPENING', 'MIGRATION')), 0) as additions_opening_migration_minor,
              coalesce(sum(-credit_net) filter (where posting_date >= $1::date and kind in ('ATTENDED', 'NO_SHOW', 'LATE_CANCEL')), 0) as deductions_revenue_minor,
              coalesce(sum(-credit_net) filter (where posting_date >= $1::date and kind in ('EXPIRY', 'RESTORE')), 0) as deductions_expiry_hold_minor,
-             coalesce(sum(credit_net) filter (where posting_date >= $1::date and kind not in ('SALE', 'IMPORT', 'IMPORT_RESERVED', 'ROLLBACK', 'OPENING', 'MIGRATION', 'ATTENDED', 'NO_SHOW', 'LATE_CANCEL', 'EXPIRY', 'RESTORE')), 0) as other_adjustments_minor,
+coalesce(sum(-credit_net) filter(where posting_date >= $1::date and kind='REFUND_APPROVE'),0) as deductions_refund_minor,
+             coalesce(sum(credit_net) filter (where posting_date >= $1::date and kind not in ('REFUND_APPROVE','SALE', 'IMPORT', 'IMPORT_RESERVED', 'ROLLBACK', 'OPENING', 'MIGRATION', 'ATTENDED', 'NO_SHOW', 'LATE_CANCEL', 'EXPIRY', 'RESTORE')), 0) as other_adjustments_minor,
              coalesce(sum(credit_net) filter (where account = 'AVAILABLE'), 0) as closing_available_minor,
              coalesce(sum(credit_net) filter (where account = 'RESERVED'), 0) as closing_reserved_minor
            from def_lines
@@ -523,10 +532,12 @@ export function erpReports(route: Route) {
         opening_reserved_minor: openingReserved.toString(),
         opening_total_minor: openingTotal.toString(),
         additions_sales_minor: additionsSales.toString(),
-        additions_opening_migration_minor:
-          additionsOpeningMigration.toString(),
+        additions_opening_migration_minor: additionsOpeningMigration.toString(),
         deductions_revenue_minor: deductionsRevenue.toString(),
         deductions_expiry_hold_minor: deductionsExpiryHold.toString(),
+        deductions_refund_minor: toBigInt(
+          row.deductions_refund_minor,
+        ).toString(),
         other_adjustments_minor: otherAdjustments.toString(),
         internal_transfers_volume_minor: internalTransfersVolume.toString(),
         closing_available_minor: closingAvailable.toString(),

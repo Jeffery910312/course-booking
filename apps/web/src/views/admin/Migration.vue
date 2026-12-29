@@ -20,7 +20,7 @@ import Modal from '../../components/Modal.vue'
 import { useCommand } from '../../lib/commands'
 import { blankCsv, prepareCsv, type CsvDraft, type CsvField } from '../../lib/csv'
 import { downloadCsv } from '../../lib/export'
-import { dateTime, money, points } from '../../lib/format'
+import { dateTime, money, points, statusLabel } from '../../lib/format'
 import { textField } from '../../lib/forms'
 import { useAction } from '../../lib/state'
 
@@ -236,6 +236,9 @@ function step(operation: 'dry-run' | 'commit' | 'rollback') {
         <template v-else>
           <strong>尚未達切轉門檻：</strong>連續零差異天數 <strong>{{ parallelStatus.consecutive_clean_days }} / 3 天</strong>；最新六大帳務健檢：
           <strong>{{ parallelStatus.latest_reconciliation ? (parallelStatus.latest_reconciliation.result === 'PASS' ? '通過（PASS）' : '異常（FAIL）') : '尚未執行' }}</strong>。
+          <ul v-if="parallelStatus.cutover_blockers?.length" style="margin: 6px 0 0; padding-left: 18px;">
+            <li v-for="blocker in parallelStatus.cutover_blockers" :key="blocker">{{ statusLabel(blocker) }}</li>
+          </ul>
         </template>
       </div>
 

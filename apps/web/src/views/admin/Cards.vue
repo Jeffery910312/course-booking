@@ -1,10 +1,13 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
+import { formatUnits } from '@booking/shared'
 import { get, write } from '../../api/client'
 import type { Card, CardTransfer, LedgerEntry, Row } from '../../api/types'
 import Command from '../../components/Command.vue'
 import DataTable from '../../components/DataTable.vue'
+import Empty from '../../components/Empty.vue'
 import Feedback from '../../components/Feedback.vue'
+import Modal from '../../components/Modal.vue'
 import ResourceEditor from '../../components/ResourceEditor.vue'
 import Coupons from './Coupons.vue'
 import { useCommand } from '../../lib/commands'
@@ -19,9 +22,19 @@ const students = ref<Row[]>([])
 const transfers = ref<CardTransfer[]>([])
 const search = ref('')
 const recent = ref<LedgerEntry>()
+const ledgerCard = ref<Card>()
+const ledgerEntries = ref<LedgerEntry[]>([])
+const ledgerAction = useAction()
+const copiedLedgerId = ref('')
 const { busy, error, notice, run } = useAction()
 const { command, confirm, post } = useCommand()
 const canMove = (card: Card) => card.status === 'ACTIVE' && BigInt(card.balance_points) > 0n
+const canRefund = (card: Card) => ['ACTIVE', 'PENDING_ACTIVATION'].includes(card.status) && BigInt(card.balance_points) > 0n
+const isDedicated = (card: Card) => {
+  const cat = card.plan_snapshot?.category ?? ''
+  return (cat.startsWith('__COHORT__:') || cat.startsWith('__SPECIAL__:')) &&
+    card.status === 'ACTIVE' && BigInt(card.balance_points) > 0n && BigInt(card.reserved_points) === 0n
+}
 const studentName = (id: string) => String(students.value.find(row => row.id === id)?.name ?? shortId(id))
 const cardLabel = (id: string) => {
   const card = cards.value.find(item => item.id === id)
@@ -151,7 +164,7 @@ function transfer(card: Card) {
 function exportTransfers() {
   downloadCsv(
     'card-transfers-' + today() + '.csv',
-    ['時間', '類型', '原持卡學員', '原卡 UUID', '受讓學員', '新卡 UUID', '點數', '移轉價值', '原因'],
+    ['時間', '類型', '原持卡學員', '原卡 UUID', '受讓學員', '新卡 UUID', '點數', '移轉價值（元）', '原因'],
     transfers.value.map(item => [
       dateTime(item.created_at),
       statusLabel(item.kind),
@@ -159,8 +172,8 @@ function exportTransfers() {
       item.from_card_id,
       studentName(item.to_student_id),
       item.to_card_id,
-      points(item.points),
-      money(item.amount_minor),
+      formatUnits(BigInt(item.points)),
+      formatUnits(BigInt(item.amount_minor)),
       item.reason,
     ]),
   )
@@ -169,6 +182,53 @@ function reverse(id = '') {
   confirm({ title: '沖正人工調整', description: '僅可沖正有效課卡最後一筆人工調整。可填入調整完成後顯示的流水 UUID。', fields: [textField('ledger_id', '人工調整流水 UUID'), reason], initial: { ledger_id: id }, destructive: true, button: '確認沖正' }, async body => {
     await write('/admin/ledger/' + encodeURIComponent(String(body.ledger_id)) + '/reverse', { reason: body.reason })
     recent.value = undefined; await refresh(); notice.value = '已建立沖正流水。'
+  })
+}
+function openLedger(card: Card) {
+  ledgerCard.value = card
+  ledgerEntries.value = []
+  copiedLedgerId.value = ''
+  return ledgerAction.run(async () => {
+    ledgerEntries.value = await get<LedgerEntry[]>('/admin/cards/' + card.id + '/ledger')
+  })
+}
+async function copyLedgerId(id: string) {
+  if (!navigator.clipboard) return
+  try { await navigator.clipboard.writeText(id); copiedLedgerId.value = id } catch { copiedLedgerId.value = '' }
+}
+function reverseFromLedger(id: string) {
+  ledgerCard.value = undefined
+  reverse(id)
+}
+function refundCard(card: Card) {
+  confirm({
+    title: '申請課卡退款',
+    description: '目前可用 ' + points(card.balance_points) + '（價值 ' + money(card.available_value_minor) + '）。留白點數將退還全部可用點數；核准後請至「訂單與對帳 → 退款管理」登記打款。',
+    fields: [{ ...decimal('points', '退款點數（點，留白全退）', true), hint: '僅退可用點數，不影響已預約保留點數。' }, reason],
+    destructive: true,
+    button: '核准退款申請',
+  }, async body => {
+    const payload: Record<string, unknown> = { reason: body.reason }
+    if (body.points) {
+      if (BigInt(String(body.points)) <= 0n || BigInt(String(body.points)) > BigInt(card.balance_points)) {
+        throw new Error('退款點數須大於 0 且不超過可用點數。')
+      }
+      payload.points = body.points
+    }
+    const res = await write<{ points: string; amount_minor: string }>('/admin/cards/' + card.id + '/refund', payload)
+    await refresh()
+    notice.value = '已建立退款申請（' + points(res.points) + '，' + money(res.amount_minor) + '），請至退款管理登記打款。'
+  })
+}
+function convertToGeneral(card: Card) {
+  post<{ points: string; amount_minor: string }>('/admin/cards/' + card.id + '/convert-to-general', {
+    title: '專屬卡轉為通用點數卡',
+    description: '將此專屬課卡剩餘的 ' + points(card.balance_points) + '（價值 ' + money(card.available_value_minor) + '）無損轉為通用點數卡。',
+    fields: [{ ...integer('valid_days', '新通用卡有效天數（1–730）', 1, 730), initial: '180' }, reason],
+    button: '確認轉換',
+  }, async res => {
+    await refresh()
+    notice.value = '已將專屬卡轉為通用點數卡（' + points(res.points) + '，' + money(res.amount_minor) + '）。'
   })
 }
 </script>
@@ -187,8 +247,41 @@ function reverse(id = '') {
     <Feedback :busy="busy" :error="error" :notice="notice" />
     <div v-if="recent" class="message success"><div>人工調整流水 <code class="wrap">{{ recent.id }}</code></div><button class="secondary small" @click="reverse(recent.id)">沖正此筆</button></div>
     <DataTable :rows="visible" :columns="{ student: '學生', plan: '課卡', status: '狀態', balance_points: '可用', reserved_points: '待核銷', available_value_minor: '可用價值', reserved_value_minor: '待核銷價值', valid_from: '生效', expires_at: '到期' }">
-      <template #actions="{ row }"><button class="secondary small" @click="extend((row as Card).id)">展延</button><button class="secondary small" @click="adjust((row as Card).id)">補扣點</button><button v-if="canMove(row as Card)" class="secondary small" @click="rollover(row as Card)">結轉</button><button v-if="canMove(row as Card)" class="secondary small" @click="transfer(row as Card)">轉讓</button></template>
+      <template #actions="{ row }">
+        <button class="secondary small" @click="openLedger(row as Card)">流水</button>
+        <button v-if="!['PENDING_ACTIVATION', 'UNACTIVATED'].includes((row as Card).status)" class="secondary small" @click="extend((row as Card).id)">展延</button>
+        <button v-if="(row as Card).status === 'ACTIVE'" class="secondary small" @click="adjust((row as Card).id)">補扣點</button>
+        <button v-if="canMove(row as Card)" class="secondary small" @click="rollover(row as Card)">結轉</button>
+        <button v-if="canMove(row as Card)" class="secondary small" @click="transfer(row as Card)">轉讓</button>
+        <button v-if="isDedicated(row as Card)" class="primary small" @click="convertToGeneral(row as Card)">轉通用卡</button>
+        <button v-if="canRefund(row as Card)" class="danger small" @click="refundCard(row as Card)">退款</button>
+      </template>
     </DataTable>
   </section>
+  <Modal v-if="ledgerCard" :title="'課卡不可變流水 — ' + (ledgerCard.plan_snapshot?.name ?? shortId(ledgerCard.id))" @close="ledgerCard = undefined">
+    <p class="quiet">課卡 UUID：<code class="wrap">{{ ledgerCard.id }}</code></p>
+    <Feedback :busy="ledgerAction.busy.value" :error="ledgerAction.error.value" />
+    <Empty v-if="!ledgerEntries.length && !ledgerAction.busy.value" text="此課卡尚無流水紀錄" />
+    <div v-else class="table-scroll">
+      <table>
+        <thead><tr><th>序號與事件</th><th class="num">可用點</th><th class="num">可用價值</th><th>流水 UUID</th><th>操作</th></tr></thead>
+        <tbody>
+          <tr v-for="entry in ledgerEntries" :key="entry.id">
+            <td>#{{ entry.sequence_no }} · {{ statusLabel(entry.event_type) }}<br /><small class="quiet">{{ dateTime(entry.created_at) }}</small></td>
+            <td class="num">{{ points(entry.available_points_delta) }}</td>
+            <td class="num">{{ money(entry.available_value_delta_minor) }}</td>
+            <td><code class="wrap">{{ shortId(entry.id) }}</code></td>
+            <td>
+              <div class="actions nowrap">
+                <button type="button" class="secondary small" @click="copyLedgerId(entry.id)">{{ copiedLedgerId === entry.id ? '已複製' : '複製 UUID' }}</button>
+                <button v-if="['MANUAL_ADJUST', 'ADJUSTMENT'].includes(entry.event_type) && ledgerCard.status === 'ACTIVE'" type="button" class="danger small" @click="reverseFromLedger(entry.id)">帶入沖正</button>
+              </div>
+            </td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+    <div class="actions end"><button type="button" class="secondary" @click="ledgerCard = undefined">關閉</button></div>
+  </Modal>
   <Command v-if="command" v-bind="command" @close="command = undefined" />
 </template>

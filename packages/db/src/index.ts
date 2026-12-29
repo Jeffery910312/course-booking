@@ -8,7 +8,10 @@ export const pool = new pg.Pool({
   connectionString: process.env.DATABASE_URL,
   options: "-c timezone=UTC -c idle_in_transaction_session_timeout=15000",
   max: 24,
+  keepAlive: true,
+  connectionTimeoutMillis: 10000,
 });
+pool.on("error", err => console.error("pg pool error", err));
 export const db = drizzle(pool, { schema });
 export { schema };
 export async function migrate() {
@@ -19,7 +22,7 @@ export async function migrate() {
     await c.query(
       "create table if not exists booking_schema_versions(name text primary key,digest text not null)",
     );
-    for (const name of ["001", "002", "003", "004", "005", "006", "007", "008", "009", "010", "011", "012", "013"]) {
+    for (const name of ["001", "002", "003", "004", "005", "006", "007", "008", "009", "010", "011", "012", "013", "014"]) {
       const sql = readFileSync(
         new URL("../migrations/" + name + ".sql", import.meta.url),
         "utf8",

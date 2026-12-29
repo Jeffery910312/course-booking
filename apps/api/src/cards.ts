@@ -35,9 +35,12 @@ export function validity(
   }
   return { valid_from, expires_at: new Date(local.getTime() - 28800001) };
 }
+export function dedicated(card: any) {
+  return /^__(COHORT|SPECIAL)__:/.test(card.plan_snapshot?.category ?? "");
+}
 export async function expire(c: Ctx, only?: string) {
   const rows = await c.s.rows(
-    "select * from student_cards where ($1::uuid is null or id=$1) and status in ('ACTIVE','PENDING_ACTIVATION') and coalesce(expires_at,activate_by)<clock_timestamp() order by id for update",
+    "select * from student_cards where ($1::uuid is null or id=$1) and status in ('ACTIVE','PENDING_ACTIVATION') and coalesce(expires_at,activate_by)<clock_timestamp() and not (coalesce(plan_snapshot->>'category' ~ '^__(COHORT|SPECIAL)__:',false) and (balance_points>0 or reserved_points>0)) order by id for update",
     only ?? null,
   );
   for (const x of rows) {
@@ -111,6 +114,12 @@ export function cards(route: Route) {
         u.student_id,
       ),
   );
+  route("GET", "/admin/cards/:id/ledger", "ADMIN", empty, ({ s, ref }) =>
+    s.rows(
+      "select * from card_ledger where card_id=$1 order by sequence_no",
+      ref,
+    ),
+  );
   route("GET", "/admin/cards", "ADMIN", empty, async ({ s }) =>
     s.rows("select * from student_cards"),
   );
@@ -128,6 +137,7 @@ export function cards(route: Route) {
       ensure(b.from_card_id.toLowerCase() !== b.to_card_id.toLowerCase());
       const [from, to] = await lockActiveCards(c, b.from_card_id, b.to_card_id);
       ensure(from.student_id === to.student_id, "DIFFERENT_STUDENT");
+      ensure(!dedicated(from) && !dedicated(to), "DEDICATED_CARD");
       ensure(BigInt(from.reserved_points) === 0n, "RESERVED_POINTS");
       const points = BigInt(from.balance_points);
       ensure(points > 0n, "EMPTY_CARD");
@@ -161,6 +171,7 @@ export function cards(route: Route) {
       );
       const [from] = await lockActiveCards(c, b.from_card_id);
       ensure(student.id !== from.student_id, "SAME_STUDENT");
+      ensure(!dedicated(from), "DEDICATED_CARD");
       const points = BigInt(b.points),
         balance = BigInt(from.balance_points);
       if (points > balance) fail("INSUFFICIENT_POINTS");

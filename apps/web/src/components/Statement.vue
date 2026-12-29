@@ -1,19 +1,19 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
 import { formatUnits } from '@booking/shared'
-import type { Statement } from '../api/types'
+import type { PayrollItem, Statement } from '../api/types'
 import { downloadCsv } from '../lib/export'
 import { money, points, shortId, statusLabel } from '../lib/format'
 import Badge from './Badge.vue'
 import Empty from './Empty.vue'
 const props = defineProps<{ statement: Statement; teacherName?: string; teacherAccount?: string }>()
 const items: Record<string, string> = { SESSION: '授課費', BASE: '月底薪', BASE_SALARY: '月底薪', ADJUSTMENT: '人工加減項' }
-function itemSnapshot(item: Record<string, unknown>) {
+function itemSnapshot(item: PayrollItem) {
   const raw = item.detail
   if (!raw) return null
   try {
-    const parsed = typeof raw === 'string' ? JSON.parse(raw) : raw
-    const snap = parsed?.rule_snapshot ?? parsed
+    const parsed = (typeof raw === 'string' ? JSON.parse(raw) : raw) as Record<string, unknown>
+    const snap = (parsed?.rule_snapshot ?? parsed) as Record<string, unknown>
     return snap && typeof snap === 'object' ? { snap, people: parsed?.people, points: parsed?.points } : null
   } catch {
     return null
@@ -52,14 +52,14 @@ function printStatement() { window.print() }
         <tr v-for="(item, index) in statement.items" :key="item.id ?? index">
           <td>
             {{ items[item.item_type] ?? item.item_type }}
-            <template v-if="itemSnapshot(item as Record<string, unknown>)?.snap?.guarantee_applied">
+            <template v-if="itemSnapshot(item)?.snap?.guarantee_applied">
               <span class="badge good">已套用保底</span>
             </template>
           </td>
           <td>
             {{ item.source_id ?? '—' }}
-            <small v-if="itemSnapshot(item as Record<string, unknown>)?.snap?.guarantee_applied" class="quiet">
-              <br />出席 {{ itemSnapshot(item as Record<string, unknown>)?.people ?? '—' }} 人 · 計薪 {{ itemSnapshot(item as Record<string, unknown>)?.points ? points(String(itemSnapshot(item as Record<string, unknown>)?.points)) : '—' }} · 原始計算 {{ money(String(itemSnapshot(item as Record<string, unknown>)?.snap?.computed_minor ?? '0')) }}
+            <small v-if="itemSnapshot(item)?.snap?.guarantee_applied" class="quiet">
+              <br />出席 {{ itemSnapshot(item)?.people ?? '—' }} 人 · 計薪 {{ itemSnapshot(item)?.points ? points(String(itemSnapshot(item)?.points)) : '—' }} · 原始計算 {{ money(String(itemSnapshot(item)?.snap?.computed_minor ?? '0')) }}
             </small>
           </td>
           <td>{{ money(item.amount_minor) }}</td>

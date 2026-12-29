@@ -80,8 +80,8 @@ export function resetDemo() {
   const room = insert('rooms', { name: '大教室 A', capacity: 12, active: true })
   const smallRoom = insert('rooms', { name: '小教室 B', capacity: 8, active: true })
   const privateRoom = insert('rooms', { name: '一對一私教房', capacity: 1, active: true })
-  const plan = insert('card-plans', { name: '通用 20 點', price_minor: decimal('8000'), grant_points: decimal('20'), activation_mode: 'ON_PURCHASE', valid_days: 180, active: true })
-  insert('card-plans', { name: '首堂啟用 10 點', price_minor: decimal('3600'), grant_points: decimal('10'), activation_mode: 'ON_FIRST_SESSION', valid_months: 3, activation_days: 30, active: true })
+  const plan = insert('card-plans', { name: '通用 20 點', price_minor: decimal('8000'), grant_points: decimal('20'), plan_kind: 'GENERAL', activation_mode: 'ON_PURCHASE', valid_days: 180, active: true })
+  insert('card-plans', { name: '首堂啟用 10 點', price_minor: decimal('3600'), grant_points: decimal('10'), plan_kind: 'GENERAL', activation_mode: 'ON_FIRST_SESSION', valid_months: 3, activation_days: 30, active: true })
   const old = newCard(s.id, { ...plan, name: '即將到期課卡', grant_points: '300', price_minor: '100001' })
   old.expires_at = offset(6)
   ledger(old, 'ADJUSTMENT', -200n, 0n, -allocate(100001n, 200n, 300n), 0n, '示範舊卡已使用點數')
@@ -90,7 +90,7 @@ export function resetDemo() {
     place: Row | null, assigned = t.id, actual = assigned, duration = 60) => {
     const course = insert('courses', { name, type, category: type === 'ONE_ON_ONE' ? '私人' : '團體', duration_minutes: duration, capacity, points_cost: cost, active: true })
     return insert('sessions', { course_id: course.id, scheduled_teacher_id: assigned, actual_teacher_id: actual, room_id: place?.id ?? null,
-      starts_at: start, ends_at: new Date(date(start) + duration * 60_000).toISOString(), capacity, cancel_hours: 12, status: 'OPEN' })
+      starts_at: start, ends_at: new Date(date(start) + duration * 60_000).toISOString(), capacity, cancel_hours: 12, status: 'PUBLISHED' })
   }
   const today = taipeiDay()
   const startAt = (day: number, hour: number) => slotAt(day, hour * 60).startsAt
@@ -194,7 +194,7 @@ export function resetDemo() {
     insert('sessions', {
       course_id: coreCourse.id, scheduled_teacher_id: t.id, actual_teacher_id: t.id, room_id: room.id,
       starts_at: startIso, ends_at: new Date(date(startIso) + 60 * 60000).toISOString(),
-      capacity: 10, points_cost_override: '150', cancel_hours: 24, status: 'OPEN',
+      capacity: 10, points_cost_override: '150', cancel_hours: 24, status: 'PUBLISHED',
       session_kind: 'COHORT', cohort_id: demoCohort.id, pricing_mode: 'HYBRID', allow_drop_in: false,
       direct_price_minor: '280000', early_bird_price_minor: '240000', early_bird_until: demoCohort.early_bird_until,
       direct_plan_id: cohortDirectPlan.id, early_bird_plan_id: cohortEbPlan.id,
@@ -204,7 +204,7 @@ export function resetDemo() {
   const sp1 = insert('sessions', {
     course_id: coreCourse.id, scheduled_teacher_id: t.id, actual_teacher_id: t.id, room_id: room.id,
     starts_at: sp1Start, ends_at: new Date(date(sp1Start) + 90 * 60000).toISOString(),
-    capacity: 12, points_cost_override: '300', cancel_hours: 24, status: 'OPEN',
+    capacity: 12, points_cost_override: '300', cancel_hours: 24, status: 'PUBLISHED',
     session_kind: 'SPECIAL', pricing_mode: 'CASH_ONLY', allow_drop_in: true,
     special_title: '客座大師肌筋膜放鬆工作坊', special_description: '特邀客座物理治療師帶領深度筋膜釋放與呼吸整合，專屬直購場次。',
     guest_teacher_name: '林大師', direct_price_minor: '180000', early_bird_price_minor: '150000', early_bird_until: offset(4),
@@ -215,7 +215,7 @@ export function resetDemo() {
   const sp2 = insert('sessions', {
     course_id: coreCourse.id, scheduled_teacher_id: t2.id, actual_teacher_id: t2.id, room_id: smallRoom.id,
     starts_at: sp2Start, ends_at: new Date(date(sp2Start) + 90 * 60000).toISOString(),
-    capacity: 8, points_cost_override: '250', cancel_hours: 24, status: 'OPEN',
+    capacity: 8, points_cost_override: '250', cancel_hours: 24, status: 'PUBLISHED',
     session_kind: 'SPECIAL', pricing_mode: 'HYBRID', allow_drop_in: true,
     special_title: '假日核心進階特訓專場', special_description: '90 分鐘高強度核心與平衡挑戰，可使用點數預約或直接購票。',
     guest_teacher_name: null, direct_price_minor: '120000', early_bird_price_minor: null, early_bird_until: null,
@@ -344,7 +344,7 @@ const deadline = (session: Row) => new Date(date(session.starts_at) - (session.c
 function planBooking(sid: string, session: Row, cards = table('cards'), verify = true) {
   const info = sessionInfo(session)
   if (verify) {
-    if (session.status !== 'OPEN' || date(session.starts_at) <= Date.now()) missing()
+    if (!isSessionOpen(session.status) || date(session.starts_at) <= Date.now()) missing()
     if (table('bookings').some(item => item.student_id === sid && item.session_id === session.id && consuming.includes(item.status))) conflict('已預約這堂課。')
     if (info.booked_count >= info.capacity) throw new DemoError(409, 'FULL')
   }
@@ -454,7 +454,8 @@ const st = 'STUDENT'
 const te = 'TEACHER'
 const belongs = (record: Row, key: string, id: string) => record[key] === id ? record : forbidden()
 const only = (entity: string, key: string, id: unknown) => table(entity).filter(item => item[key] === id)
-const sessionOpen = (session: Row) => session.status === 'OPEN' && date(session.starts_at) > Date.now()
+const isSessionOpen = (status: unknown) => status === 'PUBLISHED' || status === 'OPEN'
+const sessionOpen = (session: Row) => isSessionOpen(session.status) && date(session.starts_at) > Date.now()
 const ok = { ok: true }
 const auth = () => ({ user: principal(row('accounts', loginId)), csrfToken: csrf })
 
@@ -468,6 +469,15 @@ post('/auth/login', 'PUBLIC', ({ body }) => {
   return auth()
 })
 post('/auth/logout', 'USER', () => { loginId = undefined; csrf = undefined; return ok })
+post('/auth/logout-all', 'USER', () => { loginId = undefined; csrf = undefined; return { ok: true, revoked_sessions: 1 } })
+post('/me/password', 'USER', ({ actor, body }) => {
+  const account = row('accounts', actor!.id)
+  if (account.password !== body.current_password) throw new DemoError(401, 'UNAUTHORIZED', '目前密碼不正確。')
+  const next = text(body.new_password)
+  assert(next.length >= 12 && next.length <= 256, '新密碼須為 12 至 256 字元。')
+  account.password = next
+  return { ok: true, revoked_sessions: 0 }
+})
 post('/auth/claim/request', 'PUBLIC', ({ body }) => {
   const account = table('accounts').find(item => item.email === text(body.email).toLowerCase() && item.status === 'PENDING_CLAIM')
   if (account && !table('claims').some(item => item.user_id === account.id)) insert('claims', { user_id: account.id, email: account.email })
@@ -479,13 +489,34 @@ post('/auth/claim/verify', 'PUBLIC', ({ body }) => {
   const value = text(body.password)
   assert(value.length >= 12 && value.length <= 256, '密碼須為 12 至 256 字元。')
   const account = row('accounts', code.user_id)
-  if (account.status !== 'PENDING_CLAIM') return missing()
+  if (!['PENDING_CLAIM', 'ACTIVE'].includes(account.status)) return missing()
   Object.assign(account, { password: value, status: 'ACTIVE' })
   code.used = true
   if (account.student_id) row('students', account.student_id).status = 'ACTIVE'
   if (account.teacher_id) row('teachers', account.teacher_id).status = 'ACTIVE'
   tables.claims = table('claims').filter(item => item.user_id !== account.id)
   return ok
+})
+post('/admin/users/:id/reset-password', admin, ({ args, body }) => {
+  assert(text(body.reason).trim(), '請填寫原因。')
+  const account = row('accounts', args[0])
+  if (account.status !== 'ACTIVE') return missing()
+  for (const previous of only('codes', 'user_id', account.id)) previous.used = true
+  const code = uuid().replaceAll('-', '')
+  insert('codes', { user_id: account.id, code, expires_at: offset(15 / 1440), used: false })
+  return { code }
+})
+post('/admin/users/:id/status', admin, ({ args, body, actor }) => {
+  assert(text(body.reason).trim(), '請填寫原因。')
+  const next = text(body.status)
+  assert(next === 'ACTIVE' || next === 'SUSPENDED', '狀態須為 ACTIVE 或 SUSPENDED。')
+  if (args[0] === actor!.id && next === 'SUSPENDED') conflict('不可停權目前登入中的自己帳號。')
+  const account = row('accounts', args[0])
+  if (!['ACTIVE', 'SUSPENDED'].includes(account.status)) return missing()
+  account.status = next
+  if (account.student_id) row('students', account.student_id).status = next
+  if (account.teacher_id) row('teachers', account.teacher_id).status = next
+  return { id: account.id, email: account.email, status: account.status }
 })
 read('/admin/claims', admin, () => table('claims'))
 read('/auth/line/config', 'PUBLIC', () => ({
@@ -564,7 +595,7 @@ post('/admin/notifications/dispatch', admin, ({ body }) => {
   for (const b of table('bookings')) {
     if (b.status !== 'CONFIRMED') continue
     const sess = table('sessions').find(x => x.id === b.session_id)
-    if (!sess || sess.status !== 'OPEN') continue
+    if (!sess || !isSessionOpen(sess.status)) continue
     const stu = table('students').find(x => x.id === b.student_id)
     if (!stu) continue
     const diff = date(sess.starts_at) - now
@@ -679,12 +710,16 @@ read('/sessions/:id', 'USER', ({ args }) => {
   const session = row('sessions', args[0]); return sessionOpen(session) ? sessionInfo(session) : missing()
 })
 for (const entity of ['courses', 'card-plans']) {
-  read('/' + entity, 'USER', () => table(entity).filter(item => item.active && (entity !== 'card-plans' || !item.plan_kind || item.plan_kind === 'REGULAR')))
+  read('/' + entity, 'USER', () => table(entity).filter(item => item.active && (entity !== 'card-plans' || !item.plan_kind || item.plan_kind === 'GENERAL')))
   read('/' + entity + '/:id', 'USER', ({ args }) => { const item = row(entity, args[0]); return item.active ? item : missing() })
 }
 read('/me/cards', st, ctx => only('cards', 'student_id', student(ctx)))
 read('/me/cards/:id/ledger', st, ctx => only('ledger', 'card_id', belongs(row('cards', ctx.args[0]), 'student_id', student(ctx)).id))
-read('/me/bookings', st, ctx => only('bookings', 'student_id', student(ctx)).map(({ allocations: _details, ...booking }) => booking))
+read('/me/bookings', st, ctx => only('bookings', 'student_id', student(ctx)).map(({ allocations: _details, ...booking }) => {
+  const sess = table('sessions').find(s => s.id === booking.session_id)
+  const info = sess ? sessionInfo(sess) : null
+  return { ...booking, course_name: info?.name ?? null, special_title: sess?.special_title ?? null, room_name: info?.room_name ?? null }
+}))
 post('/bookings/preview', st, ctx => planBooking(student(ctx), row('sessions', ctx.body.session_id)))
 post('/bookings', st, ctx => confirmBooking(student(ctx), row('sessions', ctx.body.session_id)))
 post('/bookings/:id/cancel', st, ctx => {
@@ -693,7 +728,7 @@ post('/bookings/:id/cancel', st, ctx => {
   const refund = date(booking.free_cancel_until) >= Date.now()
   booking.status = refund ? 'CANCELLED' : 'LATE_CANCEL'
   settleBooking(booking, refund)
-  if (refund) promote(row('sessions', booking.session_id))
+  promote(row('sessions', booking.session_id))
   const stu = table('students').find(item => item.id === booking.student_id)
   if (stu) enqueueDemoNotification(stu.user_id, 'BOOKING_CANCELLED', 'booking_cancelled:' + booking.id, '預約取消通知', refund ? '已取消預約，點數已退回原課卡。' : '已逾期取消預約，點數已核銷。', { booking_id: booking.id })
   return booking
@@ -715,7 +750,7 @@ on('DELETE', '/waitlist/:id', st, ctx => {
   return item
 })
 
-read('/me/orders', st, ctx => only('orders', 'student_id', student(ctx)))
+read('/me/orders', st, ctx => only('orders', 'student_id', student(ctx)).map(o => ({ ...o, plan_name: o.plan_snapshot?.name ?? null })))
 const ZERO = '0'
 function orderAmounts(plan: Row, coupon: OrderPreviewDTO['coupon']) {
   const quote = coupon ? calculateCouponDiscount(minor(plan.price_minor), coupon) : undefined
@@ -784,10 +819,26 @@ function fulfill(order: Row, reference: string, entry?: Row) {
   if (stu) enqueueDemoNotification(stu.user_id, 'ORDER_FULFILLED', 'order_fulfilled:' + order.id, '課卡開通通知', '您的訂單已核帳完成並開通課卡。', { order_id: order.id, card_id: card.id })
   return { order_id: order.id, card_id: card.id, payment_id: payment.id }
 }
-read('/admin/orders', admin, () => table('orders'))
+read('/admin/orders', admin, () => table('orders').map(o => ({ ...o, plan_name: o.plan_snapshot?.name ?? null })))
+function cancelDemoOrder(order: Row, isAdmin: boolean) {
+  if (isAdmin ? !['PENDING_PAYMENT', 'PENDING_REVIEW'].includes(order.status) : order.status !== 'PENDING_PAYMENT') {
+    conflict('此訂單目前狀態無法取消。')
+  }
+  order.status = 'CANCELLED'
+  if (order.coupon_id) {
+    const c = table('coupons').find(x => x.id === order.coupon_id)
+    if (c && c.redeemed_count > 0) c.redeemed_count--
+  }
+  return order
+}
+post('/orders/:id/cancel', st, ctx => cancelDemoOrder(belongs(row('orders', ctx.args[0]), 'student_id', student(ctx)), false))
+post('/admin/orders/:id/cancel', admin, ({ args, body }) => {
+  assert(text(body.reason).trim(), '請填寫取消原因。')
+  return cancelDemoOrder(row('orders', args[0]), true)
+})
 post('/admin/orders/:id/confirm-payment', admin, ({ args, body }) => {
   const order = row('orders', args[0])
-  if (order.bank_account_id || order.status !== 'PENDING_PAYMENT') conflict('僅可對待付現金訂單開卡。')
+  if (order.status !== 'PENDING_PAYMENT') conflict('僅可對待付款訂單核帳開卡。')
   return fulfill(order, text(body.reference))
 })
 
@@ -895,7 +946,7 @@ function checkSession(body: Data, current?: Row) {
   if (room && room.capacity < capacity) conflict(room.name + '的上限為 ' + room.capacity + ' 席。')
   if (current && (sessionInfo(current).booked_count > 0 || only('waitlist', 'session_id', current.id).some(item => item.status === 'WAITING')) &&
       (start !== date(current.starts_at) || end !== date(current.ends_at))) conflict('已有預約或候補，無法更改時段。')
-  if (room && table('sessions').some(item => item.id !== current?.id && item.status === 'OPEN' && item.room_id === room.id &&
+  if (room && table('sessions').some(item => item.id !== current?.id && isSessionOpen(item.status) && item.room_id === room.id &&
     date(item.starts_at) < end && date(item.ends_at) > start)) conflict(room.name + '在該時段已有排課。')
   checkTeacher(text(actual), start, end, current?.id)
   return actual
@@ -903,7 +954,7 @@ function checkSession(body: Data, current?: Row) {
 function checkTeacher(id: string, start: number, end: number, ignore?: string) {
   row('teachers', id)
   if (only('time-offs','teacher_id',id).some(item => item.active && date(item.starts_at) < end && date(item.ends_at) > start)) conflict('老師在該時段請假。')
-  if (only('sessions','actual_teacher_id',id).some(item => item.id !== ignore && item.status === 'OPEN' &&
+  if (only('sessions','actual_teacher_id',id).some(item => item.id !== ignore && isSessionOpen(item.status) &&
     date(item.starts_at) < end && date(item.ends_at) > start)) conflict('老師在該時段已有場次。')
   const slots = only('availability','teacher_id',id).filter(item => item.active)
   if (slots.length) {
@@ -917,7 +968,11 @@ function checkTeacher(id: string, start: number, end: number, ignore?: string) {
 const catalog = ['courses', 'rooms', 'availability', 'time-offs', 'price-rules', 'sessions', 'card-plans', 'pay-rules']
 for (const entity of catalog) {
   const path = '/admin/' + entity
-  read(path, admin, () => entity === 'sessions' ? table(entity).map(sessionInfo) : table(entity))
+  read(path, admin, () => entity === 'sessions'
+    ? table(entity).map(sessionInfo)
+    : entity === 'card-plans'
+      ? table(entity).filter(item => !item.plan_kind || item.plan_kind === 'GENERAL')
+      : table(entity))
   for (const method of ['POST', 'PATCH']) {
     on(method, path + (method === 'PATCH' ? '/:id' : ''), admin, ({ args, body }) => {
       const current = method === 'PATCH' ? row(entity, args[0]) : undefined
@@ -934,12 +989,12 @@ for (const entity of catalog) {
       if (entity === 'availability') assert(Number(body.end_minute) > Number(body.start_minute), '結束時間須晚於開始。')
       if (entity === 'time-offs') {
         assert(date(body.ends_at) > date(body.starts_at), '請假結束須晚於開始。')
-        if (only('sessions', 'actual_teacher_id', body.teacher_id).some(item => item.status === 'OPEN' && date(item.starts_at) < date(body.ends_at) && date(item.ends_at) > date(body.starts_at))) conflict('請先改派該時段的場次。')
+        if (only('sessions', 'actual_teacher_id', body.teacher_id).some(item => isSessionOpen(item.status) && date(item.starts_at) < date(body.ends_at) && date(item.ends_at) > date(body.starts_at))) conflict('請先改派該時段的場次。')
       }
       if (entity === 'sessions') {
         next.actual_teacher_id = checkSession(body, current)
         next.cancel_hours = body.cancel_hours ?? 12
-        next.status = current?.status ?? 'OPEN'
+        next.status = current?.status ?? 'PUBLISHED'
         Object.assign(next, cancellationSettings(body, row('courses', body.course_id)))
         const checkAt = autoCancelAt(next)
         if (checkAt && date(checkAt) > date(next.starts_at)) conflict('自動停課檢核時間須在開課時間或之前。')
@@ -981,7 +1036,7 @@ post('/admin/sessions/:id/substitute', admin, ({ args, body }) => {
 })
 function cancelSession(session: Row, automatic = false) {
   const bookings = only('bookings', 'session_id', session.id)
-  if (session.status !== 'OPEN' || bookings.some(item => ['ATTENDED','NO_SHOW','COMPLETED'].includes(item.status))) {
+  if (!isSessionOpen(session.status) || bookings.some(item => ['ATTENDED','NO_SHOW','COMPLETED'].includes(item.status))) {
     if (automatic) return null
     return conflict('已有點名或已停課。')
   }
@@ -996,7 +1051,7 @@ function cancelSession(session: Row, automatic = false) {
 post('/admin/sessions/:id/cancel', admin, ({ args }) => cancelSession(row('sessions', args[0])))
 post('/admin/sessions/auto-cancel', admin, () => {
   const due = table('sessions').filter(session => {
-    if (session.status !== 'OPEN' || !session.min_attendees) return false
+    if (!isSessionOpen(session.status) || !session.min_attendees) return false
     const checkAt = autoCancelAt(session)
     return checkAt != null && date(checkAt) <= Date.now() && sessionInfo(session).booked_count < session.min_attendees
   })
@@ -1075,7 +1130,7 @@ read('/admin/session-series', admin, () => table('session-series').map(item => {
     teacher_name: text(t?.name),
     room_name: r ? text(r.name) : null,
     total_sessions: linked.length,
-    active_sessions: linked.filter(s => s.status === 'OPEN' && date(s.starts_at) > Date.now()).length,
+    active_sessions: linked.filter(s => isSessionOpen(s.status) && date(s.starts_at) > Date.now()).length,
   }
 }))
 post('/admin/session-series/preview', admin, ({ body }) => {
@@ -1115,7 +1170,7 @@ post('/admin/session-series', admin, ({ body }) => {
       capacity: Number(body.capacity),
       points_cost_override: body.points_cost_override ?? null,
       cancel_hours: body.cancel_hours ?? 12,
-      status: 'OPEN',
+      status: 'PUBLISHED',
       ...resolved,
     })
     created_ids.push(s.id)
@@ -1132,7 +1187,7 @@ post('/admin/session-series/:id/cancel-future', admin, ({ args, body }) => {
   const item = row('session-series', args[0])
   item.active = false
   const future = only('sessions', 'series_id', item.id)
-    .filter(s => s.status === 'OPEN' && date(s.starts_at) > Date.now())
+    .filter(s => isSessionOpen(s.status) && date(s.starts_at) > Date.now())
     .sort((a, b) => date(a.starts_at) - date(b.starts_at))
   const cancelled_ids: string[] = []
   for (const s of future) {
@@ -1142,6 +1197,73 @@ post('/admin/session-series/:id/cancel-future', admin, ({ args, body }) => {
 })
 
 read('/admin/cards', admin, () => table('cards'))
+read('/admin/cards/:id/ledger', admin, ({ args }) => {
+  row('cards', args[0])
+  return only('ledger', 'card_id', args[0]).slice().sort((a, b) => Number(a.sequence_no) - Number(b.sequence_no))
+})
+read('/admin/refunds', admin, () => table('refund-requests').map(r => {
+  const stu = table('students').find(s => s.id === r.student_id)
+  return { ...r, student_name: text(stu?.name), email: text(stu?.email) }
+}))
+post('/admin/cards/:id/refund', admin, ({ args, body, actor }) => {
+  assert(text(body.reason).trim(), '請填寫退款原因。')
+  const card = row('cards', args[0])
+  if (!['ACTIVE', 'PENDING_ACTIVATION', 'UNACTIVATED'].includes(card.status)) conflict('課卡狀態不允許退款。')
+  const balance = minor(card.balance_points)
+  const pts = body.points ? minor(body.points) : balance
+  if (pts <= 0n || pts > balance) conflict('退款點數超過可用餘額。')
+  const val = allocate(minor(card.available_value_minor), pts, balance)
+  if (val <= 0n) conflict('可退金額須大於 0。')
+  const entry = ledger(card, 'REFUND_DEBIT', -pts, 0n, -val, 0n, body.reason)
+  const req = insert('refund-requests', {
+    id: entry.id, order_id: null, payment_id: null, card_id: card.id, student_id: card.student_id,
+    points: pts.toString(), amount_minor: val.toString(), status: 'APPROVED',
+    reason: text(body.reason).trim(), requested_by: actor!.id, payment_method: null, reference: null, paid_at: null,
+  })
+  journal('REFUND_APPROVE', req.id, 'AVAILABLE', 'REFUND_PAYABLE', val)
+  return req
+})
+post('/admin/refunds/:id/pay', admin, ({ args, body }) => {
+  assert(text(body.reason).trim() && text(body.reference).trim(), '請填寫參考號與原因。')
+  const method = text(body.method)
+  assert(method === 'CASH' || method === 'BANK', '退款方式須為 CASH 或 BANK。')
+  const req = row('refund-requests', args[0])
+  if (req.status !== 'APPROVED') conflict('此退款申請已結清。')
+  req.status = 'PAID'
+  req.payment_method = method
+  req.reference = text(body.reference).trim()
+  req.paid_at = clock()
+  journal('REFUND_PAID', req.id, 'REFUND_PAYABLE', method, minor(req.amount_minor))
+  return req
+})
+post('/admin/cards/:id/convert-to-general', admin, ({ args, body, actor }) => {
+  assert(text(body.reason).trim(), '請填寫轉換原因。')
+  const validDays = Number(body.valid_days)
+  assert(Number.isInteger(validDays) && validDays >= 1 && validDays <= 730, '有效天數須為 1 至 730。')
+  const src = row('cards', args[0])
+  const cat = text(src.plan_snapshot?.category)
+  if (!(cat.startsWith('__COHORT__:') || cat.startsWith('__SPECIAL__:')) || src.status !== 'ACTIVE' || minor(src.balance_points) <= 0n || minor(src.reserved_points) !== 0n) {
+    conflict('此課卡不符合專屬卡轉通用條件。')
+  }
+  const transferId = uuid()
+  const pts = minor(src.balance_points)
+  const val = minor(src.available_value_minor)
+  const dst = insert('cards', {
+    student_id: src.student_id, origin_transfer_id: transferId,
+    plan_snapshot: { name: '專屬卡轉通用', plan_kind: 'GENERAL', category: null, activation_mode: 'ON_PURCHASE', valid_days: validDays, converted_from: src.id },
+    status: 'ACTIVE', balance_points: '0', reserved_points: '0', available_value_minor: '0', reserved_value_minor: '0',
+    original_points: pts.toString(), paid_amount_minor: val.toString(), valid_from: clock(), activate_by: null, expires_at: offset(validDays),
+  })
+  ledger(src, 'ROLLOVER_OUT', -pts, 0n, -val, 0n, body.reason, undefined, transferId)
+  ledger(dst, 'ROLLOVER_IN', pts, 0n, val, 0n, body.reason, undefined, transferId)
+  src.status = 'ROLLED_OVER'
+  insert('card-transfers', {
+    id: transferId, transfer_group_id: transferId, kind: 'ROLLOVER',
+    from_card_id: src.id, to_card_id: dst.id, from_student_id: src.student_id, to_student_id: src.student_id,
+    points: pts.toString(), amount_minor: val.toString(), actor_id: actor!.id, reason: text(body.reason).trim(),
+  })
+  return { transfer_id: transferId, from_card_id: src.id, to_card_id: dst.id, card_id: dst.id, points: pts.toString(), amount_minor: val.toString() }
+})
 read('/admin/cards/transfers', admin, () => table('card-transfers'))
 function transferReason(value: unknown) {
   const trimmed = text(value).trim()
@@ -1262,12 +1384,14 @@ function sessionBookings(id: string) {
 read('/teachers/me/schedule', te, ctx => table('sessions').filter(item => [item.scheduled_teacher_id, item.actual_teacher_id].includes(teacher(ctx))).map(sessionInfo))
 read('/teachers/me/sessions/:id/students', te, ctx => {
   const session = belongs(row('sessions', ctx.args[0]), 'actual_teacher_id', teacher(ctx))
-  return sessionBookings(session.id).map(item => ({ booking_id: item.id, name: row('students', item.student_id).name, status: item.status }))
+  return sessionBookings(session.id).map(item => ({ booking_id: item.id, name: row('students', item.student_id).name, status: item.status === 'CONFIRMED' ? null : item.status }))
 })
-post('/teachers/me/sessions/:id/attendance', te, ctx => {
-  const session = belongs(row('sessions', ctx.args[0]), 'actual_teacher_id', teacher(ctx))
-  if (session.status !== 'OPEN' || date(session.starts_at) > Date.now()) conflict('開課後且完課前才能點名。')
-  const records = ctx.body.records as { booking_id: string; status: string }[]
+read('/admin/sessions/:id/students', admin, ({ args }) => {
+  const session = row('sessions', args[0])
+  return sessionBookings(session.id).map(item => ({ booking_id: item.id, name: row('students', item.student_id).name, status: item.status === 'CONFIRMED' ? null : item.status }))
+})
+function recordDemoAttendance(session: Row, records: { booking_id: string; status: string }[]) {
+  if (!isSessionOpen(session.status) || date(session.starts_at) > Date.now()) conflict('開課後且完課前才能點名。')
   assert(Array.isArray(records) && records.length, '請選擇點名清單。')
   for (const item of records) {
     const booking = belongs(row('bookings', item.booking_id), 'session_id', session.id)
@@ -1276,7 +1400,13 @@ post('/teachers/me/sessions/:id/attendance', te, ctx => {
     booking.status = item.status
   }
   return { count: records.length }
-})
+}
+post('/teachers/me/sessions/:id/attendance', te, ctx =>
+  recordDemoAttendance(belongs(row('sessions', ctx.args[0]), 'actual_teacher_id', teacher(ctx)), ctx.body.records as { booking_id: string; status: string }[]),
+)
+post('/admin/sessions/:id/attendance', admin, ctx =>
+  recordDemoAttendance(row('sessions', ctx.args[0]), ctx.body.records as { booking_id: string; status: string }[]),
+)
 function computeDemoSessionPay(rule: Row | Data | undefined, params: { people: number; minutes: number; points: bigint; revenue: bigint }) {
   if (!rule) return { computed_minor: 0n, min_guarantee_minor: 0n, guarantee_mode: 'IF_ATTENDED', guarantee_applied: false, final_amount_minor: 0n }
   const { people, minutes, points, revenue } = params
@@ -1342,10 +1472,9 @@ post('/admin/pay-rules/simulate', admin, ({ body }) => {
     final_amount_minor: calc.final_amount_minor.toString(),
   }
 })
-post('/teachers/me/sessions/:id/complete', te, ctx => {
-  const session = belongs(row('sessions', ctx.args[0]), 'actual_teacher_id', teacher(ctx))
+function completeDemoSession(session: Row) {
   const bookings = sessionBookings(session.id)
-  if (session.status !== 'OPEN' || date(session.ends_at) > Date.now() || bookings.some(item => item.status === 'CONFIRMED')) conflict('請於下課並完成點名後再確認。')
+  if (!isSessionOpen(session.status) || date(session.ends_at) > Date.now() || bookings.some(item => item.status === 'CONFIRMED')) conflict('請於下課並完成點名後再確認。')
   const course = row('courses', session.course_id)
   const candidates = only('pay-rules', 'teacher_id', session.actual_teacher_id).filter(item => item.active && item.rule_type !== 'BASE_SALARY')
   const rule = candidates.find(item => item.course_id === course.id) ?? candidates.find(item => !item.course_id && item.category === course.category) ??
@@ -1368,7 +1497,9 @@ post('/teachers/me/sessions/:id/complete', te, ctx => {
       guarantee_mode: calc.guarantee_mode,
       guarantee_applied: calc.guarantee_applied,
     } })
-})
+}
+post('/teachers/me/sessions/:id/complete', te, ctx => completeDemoSession(belongs(row('sessions', ctx.args[0]), 'actual_teacher_id', teacher(ctx))))
+post('/admin/sessions/:id/complete', admin, ctx => completeDemoSession(row('sessions', ctx.args[0])))
 read('/teachers/me/payroll/estimate', te, ctx => only('estimates', 'teacher_id', teacher(ctx)).filter(item => period(item.starts_at) === period()))
 read('/teachers/me/payroll/statements', te, ctx => only('payroll-statements', 'teacher_id', teacher(ctx)).filter(item => ['CONFIRMED','PAID'].includes(item.status)))
 read('/teachers/me/payroll/statements/:id', te, ctx => {
@@ -1422,7 +1553,7 @@ post('/admin/payroll-runs/:id/calculate', admin, ({ args }) => {
 post('/admin/payroll-runs/:id/confirm', admin, ({ args }) => {
   const run = editableRun(args[0])
   const statements = only('payroll-statements', 'run_id', run.id)
-  if (run.status !== 'CALCULATED' || run.period_end > day() || table('sessions').some(item => item.status === 'OPEN' && insideRun(item.starts_at, run)) ||
+  if (run.status !== 'CALCULATED' || run.period_end > day() || table('sessions').some(item => isSessionOpen(item.status) && insideRun(item.starts_at, run)) ||
     statements.some(item => JSON.stringify(item.items) !== JSON.stringify(payrollItems(run, item.teacher_id)))) conflict('須結束整月並完成所有課程及試算後才可核定。')
   run.status = 'CONFIRMED'
   for (const item of statements) {
@@ -1466,6 +1597,32 @@ post('/admin/accounting-periods', admin, ({ body }) => {
   if (table('accounting-periods').some(item => item.period_start === start)) conflict('這個會計期間已存在。')
   return insert('accounting-periods', { period_start: start, period_end: nextMonth(start), status: 'OPEN' })
 })
+read('/admin/accounting-periods/:id/precheck', admin, ({ args }) => {
+  const p = row('accounting-periods', args[0])
+  const inPeriod = (iso: string) => { const d = day(iso); return d >= p.period_start && d < p.period_end }
+  const elapsed = p.period_end <= day()
+  const uncompleted_sessions = table('sessions').filter(s => inPeriod(s.starts_at) && date(s.starts_at) <= Date.now() && isSessionOpen(s.status)).length
+  const unsettled_bookings = table('bookings').filter(b => b.status === 'CONFIRMED' && inPeriod(b.starts_at) && date(b.ends_at) <= Date.now()).length
+  const missing_pay_snapshots = table('sessions').filter(s => inPeriod(s.starts_at) && s.status === 'COMPLETED' && !table('estimates').some(e => e.session_id === s.id)).length
+  const hasRun = table('payroll-runs').some(r => r.period_start === p.period_start && r.period_end === p.period_end && ['CONFIRMED', 'PAID'].includes(r.status))
+  const unconfirmed_payroll_runs = hasRun ? 0 : 1
+  const pending_refunds = table('refund-requests').filter(r => r.status === 'APPROVED' && day(r.created_at) < p.period_end).length
+  const latestRec = table('reconciliation-runs')[0]
+  const result = latestRec?.result === 'PASS' ? 'PASS' : 'FAIL'
+  const blockers: string[] = []
+  if (uncompleted_sessions > 0) blockers.push('uncompleted_sessions')
+  if (unsettled_bookings > 0) blockers.push('unsettled_bookings')
+  if (missing_pay_snapshots > 0) blockers.push('missing_pay_snapshots')
+  if (unconfirmed_payroll_runs > 0) blockers.push('unconfirmed_payroll_runs')
+  if (pending_refunds > 0) blockers.push('pending_refunds')
+  if (result === 'FAIL') blockers.push('reconciliation_failed')
+  if (!elapsed) blockers.push('period_pending')
+  if (p.status !== 'OPEN') blockers.push('period_closed')
+  return {
+    status: p.status, elapsed, uncompleted_sessions, unsettled_bookings, missing_pay_snapshots,
+    unconfirmed_payroll_runs, pending_refunds, summary: latestRec?.summary ?? {}, result, blockers, can_close: blockers.length === 0,
+  }
+})
 post('/admin/accounting-periods/:id/close', admin, ({ args }) => {
   const item = row('accounting-periods', args[0])
   if (item.status !== 'OPEN' || item.period_end > day() || table('reconciliation-runs')[0]?.result !== 'PASS') conflict('月份尚未結束、已關帳或缺少通過的健檢。')
@@ -1479,6 +1636,7 @@ const CHART_OF_ACCOUNTS: { account: string; name: string; category: 'ASSET' | 'L
   { account: 'AVAILABLE', name: '預收課程款（可用）', category: 'LIABILITY', normal_side: 'CREDIT' },
   { account: 'RESERVED', name: '預收課程款（預約保留）', category: 'LIABILITY', normal_side: 'CREDIT' },
   { account: 'EXPIRY_HOLD', name: '逾期預收暫估負債', category: 'LIABILITY', normal_side: 'CREDIT' },
+  { account: 'REFUND_PAYABLE', name: '應付退款', category: 'LIABILITY', normal_side: 'CREDIT' },
   { account: 'PAYABLE', name: '應付薪資', category: 'LIABILITY', normal_side: 'CREDIT' },
   { account: 'OPENING', name: '期初開帳結轉', category: 'EQUITY', normal_side: 'CREDIT' },
   { account: 'REVENUE', name: '課程認列收入', category: 'REVENUE', normal_side: 'CREDIT' },
@@ -1592,6 +1750,9 @@ read('/admin/erp/income-statement', admin, ({ query }) => {
     const pDate = jLine ? text(jLine.posting_date) : day(p.paid_at)
     if (inRange(pDate)) payrollPaid += minor(p.amount_minor)
   }
+  const refundsPaid = table('journals')
+    .filter(j => j.kind === 'REFUND_PAID' && j.account === 'REFUND_PAYABLE' && inRange(text(j.posting_date)))
+    .reduce((acc, j) => acc + minor(j.debit_minor), 0n)
   return {
     from, to,
     recognized_revenue_minor: recognized.toString(),
@@ -1611,6 +1772,7 @@ read('/admin/erp/income-statement', admin, ({ query }) => {
       cash_in_minor: cashIn.toString(),
       bank_in_minor: bankIn.toString(),
       payroll_paid_out_minor: payrollPaid.toString(),
+      refunds_paid_out_minor: refundsPaid.toString(),
     },
   }
 })
@@ -1618,7 +1780,7 @@ read('/admin/erp/income-statement', admin, ({ query }) => {
 read('/admin/erp/deferred-rollforward', admin, ({ query }) => {
   const { from, to, taipeiToday } = erpRange(query)
   let openAvail = 0n, openRes = 0n, closeAvail = 0n, closeRes = 0n
-  let addSales = 0n, addOpen = 0n, dedRev = 0n, dedExp = 0n, otherAdj = 0n
+  let addSales = 0n, addOpen = 0n, dedRev = 0n, dedExp = 0n, dedRefund = 0n, otherAdj = 0n
   for (const line of table('journals')) {
     if (line.account !== 'AVAILABLE' && line.account !== 'RESERVED') continue
     const pd = text(line.posting_date)
@@ -1633,6 +1795,7 @@ read('/admin/erp/deferred-rollforward', admin, ({ query }) => {
       else if (['IMPORT', 'IMPORT_RESERVED', 'ROLLBACK', 'OPENING', 'MIGRATION'].includes(k)) addOpen += crMinusDr
       else if (['ATTENDED', 'NO_SHOW', 'LATE_CANCEL'].includes(k)) dedRev += -crMinusDr
       else if (['EXPIRY', 'RESTORE'].includes(k)) dedExp += -crMinusDr
+      else if (k === 'REFUND_APPROVE') dedRefund += -crMinusDr
       else otherAdj += crMinusDr
     }
     if (line.account === 'AVAILABLE') closeAvail += crMinusDr
@@ -1656,6 +1819,7 @@ read('/admin/erp/deferred-rollforward', admin, ({ query }) => {
     additions_opening_migration_minor: addOpen.toString(),
     deductions_revenue_minor: dedRev.toString(),
     deductions_expiry_hold_minor: dedExp.toString(),
+    deductions_refund_minor: dedRefund.toString(),
     other_adjustments_minor: otherAdj.toString(),
     internal_transfers_volume_minor: internalVol.toString(),
     closing_available_minor: closeAvail.toString(),
@@ -1980,14 +2144,28 @@ function consecutiveCleanDays(checks: Row[]) {
 read('/admin/parallel/status', admin, () => {
   const checks = [...table('parallel-checks')].sort((a, b) => date(b.created_at) - date(a.created_at))
   const latestRec = table('reconciliation-runs')[0] ?? null
+  const taipeiToday = day()
   const cleanDays = consecutiveCleanDays(checks)
+  const blockers: string[] = []
+  const reconFresh = Boolean(latestRec && latestRec.result === 'PASS' && Date.now() - date(latestRec.created_at) <= 24 * 3600000)
+  if (!latestRec) blockers.push('RECONCILIATION_MISSING')
+  else if (latestRec.result !== 'PASS') blockers.push('RECONCILIATION_FAILED')
+  else if (!reconFresh) blockers.push('RECONCILIATION_STALE')
+  if (!checks.length) blockers.push('NO_PARALLEL_CHECKS')
+  else if (checks[0].status !== 'CLEAN' || text(checks[0].points_diff) !== '0') blockers.push('LATEST_CHECK_HAS_DRIFT')
+  else {
+    const ageDays = Math.round((Date.parse(taipeiToday + 'T00:00:00Z') - Date.parse(text(checks[0].check_date) + 'T00:00:00Z')) / DAY)
+    if (ageDays < 0 || ageDays > 1) blockers.push('PARALLEL_CHECK_STALE')
+    else if (cleanDays < 3) blockers.push('CONSECUTIVE_CLEAN_DAYS_BELOW_3')
+  }
   return {
-    taipei_today: day(),
+    taipei_today: taipeiToday,
     live_summary: parallelLiveSummary(),
     latest_reconciliation: latestRec ? { id: latestRec.id, result: latestRec.result, created_at: latestRec.created_at } : null,
     latest_check: checks[0] ? parallelSummaryView(checks[0]) : null,
     consecutive_clean_days: cleanDays,
-    cutover_ready: cleanDays >= 3 && latestRec?.result === 'PASS',
+    cutover_ready: blockers.length === 0,
+    cutover_blockers: blockers,
     recent_checks: checks.slice(0, 10).map(parallelSummaryView),
   }
 })
@@ -2171,7 +2349,7 @@ function demoSplitPoints(total: bigint, n: number): bigint[] {
 function demoListCohorts(publicOnly: boolean) {
   return table('cohorts').flatMap(co => {
     const rawSessions = only('sessions', 'cohort_id', co.id).sort((a, b) => date(a.starts_at) - date(b.starts_at))
-    const future = rawSessions.filter(s => s.status === 'OPEN' && date(s.starts_at) > Date.now()).map(sessionInfo)
+    const future = rawSessions.filter(s => isSessionOpen(s.status) && date(s.starts_at) > Date.now()).map(sessionInfo)
     if (publicOnly && (co.status !== 'OPEN' || future.length === 0)) return []
     const enrolled = only('cohort-enrollments', 'cohort_id', co.id).filter(e => e.status === 'ENROLLED').length
     const minLeft = future.length ? Math.min(...future.map(s => Math.max(0, s.capacity - s.booked_count))) : Number(co.capacity)
@@ -2194,7 +2372,7 @@ function demoListCohorts(publicOnly: boolean) {
 }
 function demoListSpecials(publicOnly: boolean) {
   return table('sessions')
-    .filter(s => s.session_kind === 'SPECIAL' && (!publicOnly || (s.status === 'OPEN' && date(s.starts_at) > Date.now())))
+    .filter(s => s.session_kind === 'SPECIAL' && (!publicOnly || (isSessionOpen(s.status) && date(s.starts_at) > Date.now())))
     .sort((a, b) => publicOnly ? date(a.starts_at) - date(b.starts_at) : date(b.starts_at) - date(a.starts_at))
     .map(s => {
       const info = sessionInfo(s)
@@ -2214,7 +2392,7 @@ function demoEnrollCohort(cohortId: string, studentId: string, previewOnly: bool
   if (cohort.status !== 'OPEN') conflict('期班目前未開放報名。')
   if (!dedicatedCardId && cohort.pricing_mode === 'CASH_ONLY') conflict('此期班僅支援學費直購。')
   if (only('cohort-enrollments', 'cohort_id', cohortId).some(e => e.student_id === studentId && e.status === 'ENROLLED')) conflict('已報名此期班。')
-  const sessions = only('sessions', 'cohort_id', cohortId).filter(s => s.status === 'OPEN' && date(s.starts_at) > Date.now()).sort((a, b) => date(a.starts_at) - date(b.starts_at))
+  const sessions = only('sessions', 'cohort_id', cohortId).filter(s => isSessionOpen(s.status) && date(s.starts_at) > Date.now()).sort((a, b) => date(a.starts_at) - date(b.starts_at))
   if (!sessions.length) conflict('此期班沒有未來可預約堂次。')
   const cards = dedicatedCardId ? [row('cards', dedicatedCardId)] : table('cards')
   if (previewOnly) {
@@ -2242,7 +2420,27 @@ function demoEnrollCohort(cohortId: string, studentId: string, previewOnly: bool
   return { enrollment, bookings }
 }
 read('/cohorts', 'USER', () => demoListCohorts(true))
+read('/me/cohorts', st, ctx => only('cohort-enrollments', 'student_id', student(ctx)).map(e => {
+  const co = table('cohorts').find(c => c.id === e.cohort_id)
+  return { ...e, name: text(co?.name), cohort_status: text(co?.status), start_date: text(co?.start_date), end_date: text(co?.end_date) }
+}))
 read('/admin/cohorts', admin, () => demoListCohorts(false))
+on('PATCH', '/admin/cohorts/:id', admin, ({ args, body }) => {
+  const co = row('cohorts', args[0])
+  if (co.status === 'CANCELLED') conflict('已取消的期班不可編輯。')
+  for (const key of ['name', 'description', 'enrollment_deadline', 'allow_drop_in', 'status']) {
+    if (Object.hasOwn(body, key) && body[key] !== undefined) co[key] = body[key]
+  }
+  return co
+})
+on('PATCH', '/admin/special-classes/:id', admin, ({ args, body }) => {
+  const sp = row('sessions', args[0])
+  if (sp.session_kind !== 'SPECIAL' || !isSessionOpen(sp.status)) conflict('此特別課目前不可編輯。')
+  for (const key of ['special_title', 'special_description', 'guest_teacher_name', 'cancel_hours']) {
+    if (Object.hasOwn(body, key) && body[key] !== undefined) sp[key] = body[key]
+  }
+  return sp
+})
 read('/admin/cohorts/:id/enrollments', admin, ({ args }) => {
   row('cohorts', args[0])
   return only('cohort-enrollments', 'cohort_id', args[0]).map(e => {
@@ -2281,7 +2479,7 @@ post('/admin/cohorts', admin, ({ body }) => {
   const created_ids = valid.map((item, i) => insert('sessions', {
     course_id: body.course_id, scheduled_teacher_id: body.scheduled_teacher_id, actual_teacher_id: body.scheduled_teacher_id,
     room_id: roomId, starts_at: item.starts_at, ends_at: item.ends_at, capacity: Number(body.capacity),
-    points_cost_override: ptsPerSession[i].toString(), cancel_hours: Number(body.cancel_hours ?? 24), status: 'OPEN',
+    points_cost_override: ptsPerSession[i].toString(), cancel_hours: Number(body.cancel_hours ?? 24), status: 'PUBLISHED',
     session_kind: 'COHORT', cohort_id: cohort.id, pricing_mode: cohort.pricing_mode, allow_drop_in: cohort.allow_drop_in,
     direct_price_minor: cohort.direct_price_minor, early_bird_price_minor: cohort.early_bird_price_minor, early_bird_until: cohort.early_bird_until,
     direct_plan_id: cohort.direct_plan_id ?? null, early_bird_plan_id: cohort.early_bird_plan_id ?? null,
@@ -2304,7 +2502,7 @@ post('/admin/cohorts/:id/withdraw', admin, ({ args, body }) => {
   row('cohorts', args[0])
   assert(text(body.reason).trim(), '請填寫退班原因。')
   const enr = only('cohort-enrollments', 'cohort_id', args[0]).find(e => e.student_id === body.student_id && e.status === 'ENROLLED') ?? missing()
-  const cohortSessionIds = new Set(only('sessions', 'cohort_id', args[0]).filter(s => s.status === 'OPEN' && date(s.starts_at) > Date.now()).map(s => s.id))
+  const cohortSessionIds = new Set(only('sessions', 'cohort_id', args[0]).filter(s => isSessionOpen(s.status) && date(s.starts_at) > Date.now()).map(s => s.id))
   let cancelled = 0, refundedPts = 0n, refundedVal = 0n
   for (const bk of only('bookings', 'student_id', enr.student_id)) {
     if (bk.status !== 'CONFIRMED' || !cohortSessionIds.has(bk.session_id)) continue
@@ -2321,7 +2519,7 @@ post('/admin/cohorts/:id/cancel', admin, ({ args, body }) => {
   cohort.status = 'CANCELLED'
   const cancelledIds: string[] = []
   for (const s of only('sessions', 'cohort_id', cohort.id)) {
-    if (s.status === 'OPEN' && date(s.starts_at) > Date.now() && cancelSession(s, true)) cancelledIds.push(s.id)
+    if (isSessionOpen(s.status) && date(s.starts_at) > Date.now() && cancelSession(s, true)) cancelledIds.push(s.id)
   }
   for (const e of only('cohort-enrollments', 'cohort_id', cohort.id)) if (e.status === 'ENROLLED') e.status = 'CANCELLED'
   return { cohort_id: cohort.id, cancelled_sessions: cancelledIds.length, cancelled_session_ids: cancelledIds }
@@ -2335,7 +2533,7 @@ post('/admin/special-classes', admin, ({ body }) => {
   const sess = insert('sessions', {
     course_id: body.course_id, scheduled_teacher_id: body.scheduled_teacher_id, actual_teacher_id: actual,
     room_id: body.room_id || null, starts_at: body.starts_at, ends_at: body.ends_at, capacity: Number(body.capacity),
-    points_cost_override: body.points_cost_override ?? null, cancel_hours: Number(body.cancel_hours ?? 24), status: 'OPEN',
+    points_cost_override: body.points_cost_override ?? null, cancel_hours: Number(body.cancel_hours ?? 24), status: 'PUBLISHED',
     session_kind: 'SPECIAL', pricing_mode: body.pricing_mode ?? 'HYBRID', allow_drop_in: true,
     special_title: text(body.special_title).trim(), special_description: text(body.special_description).trim(),
     guest_teacher_name: body.guest_teacher_name || null,
@@ -2354,7 +2552,7 @@ post('/admin/special-classes', admin, ({ body }) => {
 })
 post('/special-classes/:id/order', st, ctx => {
   const sess = row('sessions', ctx.args[0])
-  if (sess.session_kind !== 'SPECIAL' || sess.status !== 'OPEN' || sess.pricing_mode === 'POINTS_ONLY') conflict('此特別課不支援直購。')
+  if (sess.session_kind !== 'SPECIAL' || !isSessionOpen(sess.status) || sess.pricing_mode === 'POINTS_ONLY') conflict('此特別課不支援直購。')
   const { is_early_bird } = demoResolvePricing(sess)
   const planId = (is_early_bird && sess.early_bird_plan_id) ? sess.early_bird_plan_id : sess.direct_plan_id
   const { plan, coupon, amounts } = quoteOrder({ ...ctx, body: { plan_id: planId, coupon_code: ctx.body.coupon_code } })
@@ -2399,7 +2597,7 @@ export function demoRequest(path: string, method: string, headers: Headers, payl
       seq: table('audit').length + 1, actor_id: account.id, action: method + ' ' + pathname, reason: body.reason ?? pathname,
       ip: 'browser-memory', epoch: '1', detail: { preview: true },
     })
-    if (keyed) replay.set(replayKey, { request: signature, response: pathname.endsWith('/issue') ? { issued: true, code: null } : structuredClone(result) })
+    if (keyed) replay.set(replayKey, { request: signature, response: pathname.endsWith('/issue') || pathname.endsWith('/reset-password') ? { issued: true, code: null } : structuredClone(result) })
     return Response.json(result)
   } catch (error) {
     if (snapshot) { tables = snapshot; signingSequence = sequence }

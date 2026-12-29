@@ -197,7 +197,7 @@ it("rollover requires a settled source and preserves the last cent, history and 
     paid_amount_minor: "20000",
   });
   const next = await call(headers, "/bookings", {
-    session_id: (await slot(95)).id,
+    session_id: (await slot(195)).id,
   });
   expect(next.allocations).toMatchObject([
     { card_id: to, amount_minor: "5333" },

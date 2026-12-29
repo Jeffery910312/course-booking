@@ -23,12 +23,23 @@ const lineParam = computed(() => {
   if (fromRoute) return fromRoute
   return new URLSearchParams(window.location.search).get('line') ?? ''
 })
+const lineReason = computed(() => {
+  const fromRoute = typeof route.query.reason === 'string' ? route.query.reason : ''
+  if (fromRoute) return fromRoute
+  return new URLSearchParams(window.location.search).get('reason') ?? ''
+})
+const lineReasonLabels: Record<string, string> = {
+  access_denied: '您已取消 LINE 授權。',
+  session_mismatch: '登入狀態已變更，請重新操作。',
+  invalid_state: '驗證狀態已逾時或無效，請重新操作。',
+  already_linked: '此 LINE 帳號已綁定至其他系統帳號。',
+}
 const lineBanner = computed<{ tone: 'success' | 'warning' | 'error'; text: string } | null>(() => {
   switch (lineParam.value) {
     case 'login_ok': return { tone: 'success', text: '已完成 LINE 登入驗證。' }
     case 'linked': return { tone: 'success', text: '已完成 LINE 帳號綁定。' }
     case 'unlinked': return { tone: 'warning', text: '此 LINE 帳號尚未綁定本系統，請先以 Email 登入後於「我的帳戶」頁面綁定 LINE。' }
-    case 'error': return { tone: 'error', text: 'LINE 登入或綁定驗證未完成，請再試一次。' }
+    case 'error': return { tone: 'error', text: 'LINE 登入或綁定未完成：' + (lineReasonLabels[lineReason.value] ?? (lineReason.value || '請再試一次。')) }
     default: return null
   }
 })
@@ -56,6 +67,9 @@ function startLineLogin() {
       return
     }
     const { authorize_url } = await get<{ authorize_url: string }>('/auth/line/start?mode=login')
+    if (new URL(authorize_url).origin !== 'https://access.line.me') {
+      throw new Error('LINE 授權網址來源異常，已中止導向。')
+    }
     window.location.assign(authorize_url)
   })
 }
@@ -100,25 +114,25 @@ function submit() {
         使用 LINE 帳號登入
       </button>
       <Feedback :busy="busy" :error="error" :notice="notice" />
-      <div v-if="$route.path === '/login'" class="demo">
+      <div v-if="demoMode && $route.path === '/login'" class="demo">
         <span class="quiet">開發示範帳號快填</span>
         <div class="actions"><button type="button" class="small secondary" @click="demo('student')">學生</button><button type="button" class="small secondary" @click="demo('teacher')">老師</button><button type="button" class="small secondary" @click="demo('admin')">管理員</button></div>
         <div v-if="demoMode"><button type="button" class="small secondary" @click="demo('teacher2')">第二位老師</button></div>
       </div>
-      <RouterLink to="/claim">Omcean 舊學員帳號認領 <ArrowRight :size="15" /></RouterLink>
+      <RouterLink to="/claim">認領帳號／重設密碼 <ArrowRight :size="15" /></RouterLink>
     </template>
     <template v-else>
-      <h1>認領舊學員帳號</h1>
-      <div class="tabs"><button type="button" :class="{ active: mode === 'request' }" :disabled="busy" @click="mode = 'request'; error = ''; notice = ''">申請認領</button><button type="button" :class="{ active: mode === 'verify' }" :disabled="busy" @click="mode = 'verify'; error = ''; notice = ''">輸入認領碼</button></div>
+      <h1>認領帳號／重設密碼</h1>
+      <div class="tabs"><button type="button" :class="{ active: mode === 'request' }" :disabled="busy" @click="mode = 'request'; error = ''; notice = ''">申請舊帳號認領</button><button type="button" :class="{ active: mode === 'verify' }" :disabled="busy" @click="mode = 'verify'; error = ''; notice = ''">輸入認領碼／重設碼</button></div>
       <form class="stack" @submit.prevent="submit">
-        <label v-if="mode === 'request'">Omcean 帳號電子郵件<input v-model="email" type="email" autocomplete="email" required /></label>
+        <label v-if="mode === 'request'">帳號電子郵件<input v-model="email" type="email" autocomplete="email" required /></label>
         <template v-else>
-          <p class="quiet">認領碼由櫃檯核發，效期 15 分鐘。</p>
-          <label>一次性認領碼<input v-model="code" autocomplete="one-time-code" required /></label>
-          <label>設定密碼（至少 12 個字元）<input v-model="password" type="password" minlength="12" maxlength="256" autocomplete="new-password" required /></label>
-          <label>確認密碼<input v-model="confirmPassword" type="password" minlength="12" maxlength="256" autocomplete="new-password" required /></label>
+          <p class="quiet">請輸入由櫃檯／管理員核發的一次性認領碼或重設密碼碼（效期 15 分鐘）。</p>
+          <label>一次性認領碼／重設碼<input v-model="code" autocomplete="one-time-code" required /></label>
+          <label>設定新密碼（至少 12 個字元）<input v-model="password" type="password" minlength="12" maxlength="256" autocomplete="new-password" required /></label>
+          <label>確認新密碼<input v-model="confirmPassword" type="password" minlength="12" maxlength="256" autocomplete="new-password" required /></label>
         </template>
-        <button class="primary" type="submit" :disabled="busy">{{ mode === 'request' ? '送出申請' : '認領並設定密碼' }}</button>
+        <button class="primary" type="submit" :disabled="busy">{{ mode === 'request' ? '送出申請' : '完成設定新密碼' }}</button>
       </form>
       <Feedback :busy="busy" :error="error" :notice="notice" />
       <RouterLink to="/login">返回登入</RouterLink>

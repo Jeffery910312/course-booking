@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
+import { formatUnits } from '@booking/shared'
 import { get } from '../../api/client'
 import type {
   ErpAging,
@@ -30,6 +31,7 @@ const accountOptions = [
   { code: 'AVAILABLE', name: '預收課程款（可用）' },
   { code: 'RESERVED', name: '預收課程款（預約保留）' },
   { code: 'EXPIRY_HOLD', name: '逾期預收暫估負債' },
+  { code: 'REFUND_PAYABLE', name: '應付退款' },
   { code: 'PAYABLE', name: '應付薪資' },
   { code: 'OPENING', name: '期初開帳結轉' },
   { code: 'REVENUE', name: '課程認列收入' },
@@ -39,8 +41,8 @@ const accountOptions = [
 
 const kindOptions = [
   'SALE', 'BOOK', 'CANCELLED', 'ATTENDED', 'NO_SHOW', 'LATE_CANCEL',
-  'EXPIRY', 'RESTORE', 'ADJUST', 'ADJUST_REVERSAL', 'IMPORT', 'IMPORT_RESERVED',
-  'ROLLBACK', 'OPENING', 'SALARY', 'SALARY_PAID',
+  'EXPIRY', 'RESTORE', 'REFUND_APPROVE', 'REFUND_PAID', 'ADJUST', 'ADJUST_REVERSAL', 'IMPORT', 'IMPORT_RESERVED',
+  'ROLLBACK', 'OPENING', 'MIGRATION', 'SALARY', 'SALARY_PAID',
 ]
 
 const nowDate = today()
@@ -129,24 +131,25 @@ function printReport() {
 }
 
 function exportCsv() {
+  const num = (v: string) => formatUnits(BigInt(v))
   const stamp = `${from.value || 'start'}_${to.value || today()}`
   if (tab.value === 'trial-balance' && trialBalance.value) {
     const r = trialBalance.value
     downloadCsv(
       `erp-trial-balance-${stamp}.csv`,
-      ['科目代碼', '科目名稱', '類別', '期初借方', '期初貸方', '本期借方', '本期貸方', '期末借方', '期末貸方'],
+      ['科目代碼', '科目名稱', '類別', '期初借方（元）', '期初貸方（元）', '本期借方（元）', '本期貸方（元）', '期末借方（元）', '期末貸方（元）'],
       [
         ...r.accounts.map(a => [
           a.account, a.name, statusLabel(a.category),
-          money(a.opening_debit_minor), money(a.opening_credit_minor),
-          money(a.period_debit_minor), money(a.period_credit_minor),
-          money(a.closing_debit_minor), money(a.closing_credit_minor),
+          num(a.opening_debit_minor), num(a.opening_credit_minor),
+          num(a.period_debit_minor), num(a.period_credit_minor),
+          num(a.closing_debit_minor), num(a.closing_credit_minor),
         ]),
         [
           'TOTAL', '合計', r.balanced ? '借貸平衡' : '借貸異常',
-          money(r.totals.opening_debit_minor), money(r.totals.opening_credit_minor),
-          money(r.totals.period_debit_minor), money(r.totals.period_credit_minor),
-          money(r.totals.closing_debit_minor), money(r.totals.closing_credit_minor),
+          num(r.totals.opening_debit_minor), num(r.totals.opening_credit_minor),
+          num(r.totals.period_debit_minor), num(r.totals.period_credit_minor),
+          num(r.totals.closing_debit_minor), num(r.totals.closing_credit_minor),
         ],
       ],
     )
@@ -156,24 +159,25 @@ function exportCsv() {
     const r = incomeStatement.value
     downloadCsv(
       `erp-income-statement-${stamp}.csv`,
-      ['區塊', '項目', '金額／比率'],
+      ['區塊', '項目', '金額（元）／比率'],
       [
-        ['營業收入', '出席認列收入', money(r.attended_revenue_minor)],
-        ['營業收入', '未到認列收入', money(r.no_show_revenue_minor)],
-        ['營業收入', '逾期取消認列收入', money(r.late_cancel_revenue_minor)],
-        ['營業收入', '其他認列收入', money(r.other_revenue_minor)],
-        ['營業收入', '認列課程收入小計', money(r.recognized_revenue_minor)],
-        ['師資成本', '場次課酬快照', money(r.teacher_session_cost_minor)],
-        ['師資成本', '底薪與薪資調整', money(r.teacher_base_and_adj_minor)],
-        ['師資成本', '師資成本合計', money(r.total_payroll_cost_minor)],
-        ['毛利彙總', '營業毛利', money(r.gross_profit_minor)],
+        ['營業收入', '出席認列收入', num(r.attended_revenue_minor)],
+        ['營業收入', '未到認列收入', num(r.no_show_revenue_minor)],
+        ['營業收入', '逾期取消認列收入', num(r.late_cancel_revenue_minor)],
+        ['營業收入', '其他認列收入', num(r.other_revenue_minor)],
+        ['營業收入', '認列課程收入小計', num(r.recognized_revenue_minor)],
+        ['師資成本', '場次課酬快照', num(r.teacher_session_cost_minor)],
+        ['師資成本', '底薪與薪資調整', num(r.teacher_base_and_adj_minor)],
+        ['師資成本', '師資成本合計', num(r.total_payroll_cost_minor)],
+        ['毛利彙總', '營業毛利', num(r.gross_profit_minor)],
         ['毛利彙總', '毛利率', bpsPercent(r.gross_margin_bps)],
-        ['現金流備查', '售卡原價總額', money(r.cash_flow_memo.gross_sales_subtotal_minor)],
-        ['現金流備查', '折價券折讓', money(r.cash_flow_memo.coupon_discount_minor)],
-        ['現金流備查', '實收現金', money(r.cash_flow_memo.cash_in_minor)],
-        ['現金流備查', '實收銀行轉帳', money(r.cash_flow_memo.bank_in_minor)],
-        ['現金流備查', '實收合計', money(r.cash_flow_memo.net_cash_in_minor)],
-        ['現金流備查', '實發薪資流出', money(r.cash_flow_memo.payroll_paid_out_minor)],
+        ['現金流備查', '售卡原價總額', num(r.cash_flow_memo.gross_sales_subtotal_minor)],
+        ['現金流備查', '折價券折讓', num(r.cash_flow_memo.coupon_discount_minor)],
+        ['現金流備查', '實收現金', num(r.cash_flow_memo.cash_in_minor)],
+        ['現金流備查', '實收銀行轉帳', num(r.cash_flow_memo.bank_in_minor)],
+        ['現金流備查', '實收合計', num(r.cash_flow_memo.net_cash_in_minor)],
+        ['現金流備查', '實發薪資流出', num(r.cash_flow_memo.payroll_paid_out_minor)],
+        ['現金流備查', '實際退款流出', num(r.cash_flow_memo.refunds_paid_out_minor ?? '0')],
       ],
     )
     return
@@ -182,22 +186,23 @@ function exportCsv() {
     const r = rollforward.value
     downloadCsv(
       `erp-deferred-rollforward-${stamp}.csv`,
-      ['調節項目', '金額'],
+      ['調節項目', '金額（元）'],
       [
-        ['期初預收（可用）', money(r.opening_available_minor)],
-        ['期初預收（預約保留）', money(r.opening_reserved_minor)],
-        ['期初預收合計', money(r.opening_total_minor)],
-        ['＋ 本期售卡新增', money(r.additions_sales_minor)],
-        ['＋ 期初開帳／系統轉移', money(r.additions_opening_migration_minor)],
-        ['－ 認列轉課程收入', money(r.deductions_revenue_minor)],
-        ['－ 逾期暫估移出（淨額）', money(r.deductions_expiry_hold_minor)],
-        ['± 其他調整', money(r.other_adjustments_minor)],
-        ['期末預收（可用）', money(r.closing_available_minor)],
-        ['期末預收（預約保留）', money(r.closing_reserved_minor)],
-        ['期末預收合計', money(r.closing_total_minor)],
-        ['內部結轉／轉讓備查（淨影響 0）', money(r.internal_transfers_volume_minor)],
-        ['即時課卡總值', r.live_cards_total_minor != null ? money(r.live_cards_total_minor) : '—'],
-        ['帳實差異', r.variance_minor != null ? money(r.variance_minor) : '—'],
+        ['期初預收（可用）', num(r.opening_available_minor)],
+        ['期初預收（預約保留）', num(r.opening_reserved_minor)],
+        ['期初預收合計', num(r.opening_total_minor)],
+        ['＋ 本期售卡新增', num(r.additions_sales_minor)],
+        ['＋ 期初開帳／系統轉移', num(r.additions_opening_migration_minor)],
+        ['－ 認列轉課程收入', num(r.deductions_revenue_minor)],
+        ['－ 逾期暫估移出（淨額）', num(r.deductions_expiry_hold_minor)],
+        ['－ 核准退款移出', num(r.deductions_refund_minor ?? '0')],
+        ['± 其他調整', num(r.other_adjustments_minor)],
+        ['期末預收（可用）', num(r.closing_available_minor)],
+        ['期末預收（預約保留）', num(r.closing_reserved_minor)],
+        ['期末預收合計', num(r.closing_total_minor)],
+        ['內部結轉／轉讓備查（淨影響 0）', num(r.internal_transfers_volume_minor)],
+        ['即時課卡總值', r.live_cards_total_minor != null ? num(r.live_cards_total_minor) : ''],
+        ['帳實差異', r.variance_minor != null ? num(r.variance_minor) : ''],
       ],
     )
     return
@@ -206,15 +211,15 @@ function exportCsv() {
     const r = aging.value
     downloadCsv(
       `erp-aging-${r.as_of_date}.csv`,
-      ['帳齡分組', '卡數', '可用點數', '保留點數', '可用金額', '保留金額', '合計金額', '占比'],
+      ['帳齡分組', '卡數', '可用點數', '保留點數', '可用金額（元）', '保留金額（元）', '合計金額（元）', '占比'],
       [
         ...r.buckets.map(b => [
-          b.label, String(b.card_count), points(b.available_points), points(b.reserved_points),
-          money(b.available_value_minor), money(b.reserved_value_minor), money(b.total_value_minor), bpsPercent(b.share_bps),
+          b.label, String(b.card_count), num(b.available_points), num(b.reserved_points),
+          num(b.available_value_minor), num(b.reserved_value_minor), num(b.total_value_minor), bpsPercent(b.share_bps),
         ]),
         [
-          '合計', String(r.totals.card_count), points(r.totals.available_points), points(r.totals.reserved_points),
-          money(r.totals.available_value_minor), money(r.totals.reserved_value_minor), money(r.totals.total_value_minor), bpsPercent(r.totals.share_bps),
+          '合計', String(r.totals.card_count), num(r.totals.available_points), num(r.totals.reserved_points),
+          num(r.totals.available_value_minor), num(r.totals.reserved_value_minor), num(r.totals.total_value_minor), bpsPercent(r.totals.share_bps),
         ],
       ],
     )
@@ -224,11 +229,11 @@ function exportCsv() {
     const r = ledger.value
     downloadCsv(
       `erp-ledger-${stamp}.csv`,
-      ['過帳日', '建立時間', '傳票類型', '科目代碼', '科目名稱', '借方', '貸方', '累計餘額', '來源 ID'],
+      ['過帳日', '建立時間', '傳票類型', '科目代碼', '科目名稱', '借方（元）', '貸方（元）', '累計餘額（元）', '來源 ID'],
       r.entries.map(e => [
         e.posting_date, dateTime(e.created_at), statusLabel(e.kind), e.account, e.account_name,
-        money(e.debit_minor), money(e.credit_minor),
-        e.running_balance_minor != null ? money(e.running_balance_minor) : '',
+        num(e.debit_minor), num(e.credit_minor),
+        e.running_balance_minor != null ? num(e.running_balance_minor) : '',
         e.source_id,
       ]),
     )
@@ -392,6 +397,7 @@ onMounted(load)
         <div><small class="quiet">實收銀行轉帳</small><strong>{{ money(incomeStatement.cash_flow_memo.bank_in_minor) }}</strong></div>
         <div><small class="quiet">實收總額</small><strong>{{ money(incomeStatement.cash_flow_memo.net_cash_in_minor) }}</strong></div>
         <div><small class="quiet">實發薪資流出</small><strong>{{ money(incomeStatement.cash_flow_memo.payroll_paid_out_minor) }}</strong></div>
+        <div><small class="quiet">實際退款流出</small><strong>{{ money(incomeStatement.cash_flow_memo.refunds_paid_out_minor ?? '0') }}</strong></div>
       </div>
     </div>
   </section>
@@ -416,6 +422,7 @@ onMounted(load)
             <tr><td>＋ 期初開帳／系統轉移</td><td class="num">{{ money(rollforward.additions_opening_migration_minor) }}</td></tr>
             <tr><td>－ 認列轉課程收入</td><td class="num">{{ money(rollforward.deductions_revenue_minor) }}</td></tr>
             <tr><td>－ 逾期暫估移出（淨額）</td><td class="num">{{ money(rollforward.deductions_expiry_hold_minor) }}</td></tr>
+            <tr><td>－ 核准退款移出（REFUND_APPROVE）</td><td class="num">{{ money(rollforward.deductions_refund_minor ?? '0') }}</td></tr>
             <tr><td>± 其他調整</td><td class="num">{{ money(rollforward.other_adjustments_minor) }}</td></tr>
             <tr><td>　期末預收（可用 AVAILABLE）</td><td class="num">{{ money(rollforward.closing_available_minor) }}</td></tr>
             <tr><td>　期末預收（預約保留 RESERVED）</td><td class="num">{{ money(rollforward.closing_reserved_minor) }}</td></tr>

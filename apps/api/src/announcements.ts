@@ -86,49 +86,54 @@ export function announcements(route: Route) {
 
       const announcement = await s.insert("announcements", fields);
       let queued_notifications = 0;
+      let broadcast_deferred = false;
 
       if (b.broadcast_line && b.active !== false) {
-        const recipients =
-          b.audience === "ALL"
-            ? await s.rows(
-                `select distinct e.user_id
-                 from external_identities e
-                 join users u on u.id = e.user_id
-                 where e.provider = 'LINE' and u.status = 'ACTIVE'`,
-              )
-            : await s.rows(
-                `select distinct e.user_id
-                 from external_identities e
-                 join users u on u.id = e.user_id
-                 join user_roles ur on ur.user_id = u.id
-                 join roles r on r.id = ur.role_id
-                 where e.provider = 'LINE'
-                   and u.status = 'ACTIVE'
-                   and r.code = $1`,
-                b.audience === "STUDENTS" ? "STUDENT" : "TEACHER",
-              );
+        if (new Date(announcement.starts_at).getTime() > Date.now()) {
+          broadcast_deferred = true;
+        } else {
+          const recipients =
+            b.audience === "ALL"
+              ? await s.rows(
+                  `select distinct e.user_id
+                   from external_identities e
+                   join users u on u.id = e.user_id
+                   where e.provider = 'LINE' and u.status = 'ACTIVE'`,
+                )
+              : await s.rows(
+                  `select distinct e.user_id
+                   from external_identities e
+                   join users u on u.id = e.user_id
+                   join user_roles ur on ur.user_id = u.id
+                   join roles r on r.id = ur.role_id
+                   where e.provider = 'LINE'
+                     and u.status = 'ACTIVE'
+                     and r.code = $1`,
+                  b.audience === "STUDENTS" ? "STUDENT" : "TEACHER",
+                );
 
-        for (const r of recipients) {
-          if (
-            await enqueueNotification(s, {
-              user_id: r.user_id,
-              event_type: "ANNOUNCEMENT",
-              dedupe_key: `announcement:${announcement.id}:${r.user_id}`,
-              title: announcement.title,
-              body: announcement.body,
-              meta: {
-                announcement_id: announcement.id,
-                level: announcement.level,
-                audience: announcement.audience,
-              },
-            })
-          ) {
-            queued_notifications++;
+          for (const r of recipients) {
+            if (
+              await enqueueNotification(s, {
+                user_id: r.user_id,
+                event_type: "ANNOUNCEMENT",
+                dedupe_key: `announcement:${announcement.id}:${r.user_id}`,
+                title: announcement.title,
+                body: announcement.body,
+                meta: {
+                  announcement_id: announcement.id,
+                  level: announcement.level,
+                  audience: announcement.audience,
+                },
+              })
+            ) {
+              queued_notifications++;
+            }
           }
         }
       }
 
-      return { announcement, queued_notifications };
+      return { announcement, queued_notifications, broadcast_deferred };
     },
   );
 

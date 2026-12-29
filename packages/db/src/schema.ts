@@ -1,5 +1,6 @@
 import { sql } from "drizzle-orm";
 import {
+  unique,
   customType,
   pgTable,
   uuid,
@@ -273,6 +274,11 @@ export const coupons=pgTable("coupons",{
  created_at:timestamp("created_at",{withTimezone:true,precision:3}).defaultNow().notNull(),
 })
 export const orders = pgTable("orders", {
+ session_ids_snapshot: uuid("session_ids_snapshot").array(),
+ expected_points_snapshot:bigint("expected_points_snapshot",{mode:"bigint"}),
+ hold_expires_at:timestamp("hold_expires_at",{withTimezone:true,precision:3}),
+ cancelled_at:timestamp("cancelled_at",{withTimezone:true,precision:3}),
+ cancel_reason:text("cancel_reason"),
  subtotal_minor:bigint("subtotal_minor",{mode:"bigint"}).notNull(),
  discount_minor:bigint("discount_minor",{mode:"bigint"}).notNull().default(0n),
  coupon_id:uuid("coupon_id").references(()=>coupons.id),
@@ -429,6 +435,7 @@ export const card_transfers = pgTable("card_transfers", {
   kind: text("kind").notNull(),
 });
 export const bookings = pgTable("bookings", {
+ cohort_enrollment_id:uuid("cohort_enrollment_id").references(()=>cohort_enrollments.id),
   id: uuid("id").defaultRandom().primaryKey(),
   created_at: timestamp("created_at", { withTimezone: true })
     .notNull()
@@ -822,4 +829,38 @@ export const parallel_sync_checks = pgTable("parallel_sync_checks", {
   status: text("status").notNull(),
   report: jsonb("report").notNull(),
   note: text("note").notNull().default(""),
+});
+export const order_seat_holds=pgTable("order_seat_holds",{
+ id: uuid("id").defaultRandom().primaryKey(),
+ created_at: timestamp("created_at",{withTimezone:true,precision:3}).notNull().defaultNow(),
+ student_id:uuid("student_id").notNull().references(()=>students.id),
+ order_id:uuid("order_id").notNull().references(()=>orders.id),
+ session_id:uuid("session_id").notNull().references(()=>class_sessions.id),
+ status:text("status").notNull().default("ACTIVE"),
+ expires_at:timestamp("expires_at",{withTimezone:true,precision:3}).notNull()
+},t=>[unique().on(t.order_id,t.session_id)]);
+export const refund_requests=pgTable("refund_requests",{
+ id: uuid("id").defaultRandom().primaryKey(),
+ created_at: timestamp("created_at",{withTimezone:true,precision:3}).notNull().defaultNow(),
+ student_id:uuid("student_id").notNull().references(()=>students.id),
+ order_id:uuid("order_id").references(()=>orders.id),
+ payment_id:uuid("payment_id").notNull().references(()=>payments.id),
+ card_id:uuid("card_id").notNull().references(()=>student_cards.id),
+ points:bigint("points",{mode:"bigint"}).notNull(),
+ amount_minor:bigint("amount_minor",{mode:"bigint"}).notNull(),
+ status:text("status").notNull().default("APPROVED"),
+ reason:text("reason").notNull(),
+ requested_by:uuid("requested_by").notNull().references(()=>users.id),
+ paid_at:timestamp("paid_at",{withTimezone:true,precision:3}),
+ payment_method:text("payment_method"),
+ refund_id:uuid("refund_id").unique().references(()=>refunds.id)
+});
+export const coupon_releases=pgTable("coupon_releases",{
+ id: uuid("id").defaultRandom().primaryKey(),
+ created_at: timestamp("created_at",{withTimezone:true,precision:3}).notNull().defaultNow(),
+ student_id:uuid("student_id").notNull().references(()=>students.id),
+ redemption_id:uuid("redemption_id").notNull().unique().references(()=>coupon_redemptions.id),
+ order_id:uuid("order_id").notNull().unique().references(()=>orders.id),
+ coupon_id:uuid("coupon_id").notNull().references(()=>coupons.id),
+ reason:text("reason").notNull(),
 });

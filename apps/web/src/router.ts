@@ -6,7 +6,7 @@ export const router = createRouter({
   history: import.meta.env.VITE_DEMO_MODE === 'true' ? createWebHashHistory() : createWebHistory(),
   scrollBehavior: () => ({ top: 0 }),
   routes: [
-    { path: '/', redirect: '/login' },
+    { path: '/', redirect: to => ({ path: '/login', query: to.query }) },
     { path: '/login', component: () => import('./views/Auth.vue') },
     { path: '/claim', component: () => import('./views/Auth.vue') },
     { path: '/student/:page(\\w+)?', component: () => import('./views/Student.vue'), meta: { role: 'STUDENT' } },
@@ -21,5 +21,11 @@ router.beforeEach(async to => {
   const role = to.meta.role as Role | undefined
   if (role && !user.value) return '/login'
   if (role && !user.value?.roles.includes(role)) return defaultPath()
-  if (to.path === '/login' && user.value?.roles.length) return defaultPath()
+  if (to.path === '/login' && user.value?.roles.length) {
+    const line = typeof to.query.line === 'string' ? to.query.line : new URLSearchParams(window.location.search).get('line')
+    if (line === 'linked' || line === 'error') {
+      return { path: defaultPath() + '/account', query: to.query }
+    }
+    return defaultPath()
+  }
 })

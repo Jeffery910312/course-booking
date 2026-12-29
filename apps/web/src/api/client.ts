@@ -51,17 +51,21 @@ type WriteMethod = Exclude<Method, 'GET'>
 type Prompt = (message?: string) => Promise<string | null>
 export const maintenance = ref(false)
 let csrfToken: string | undefined
+let sessionUserId: string | undefined
 let prompt: Prompt | undefined
 let sessionLost: (() => void) | undefined
+let sessionChanged: ((session: SessionDTO) => void) | undefined
 interface Operation { key: string; pending?: Promise<unknown>; uncertain?: boolean }
 const operations = new Map<string, Operation>()
 
-export function configureClient(options: { reauth: Prompt; onUnauthorized: () => void }) {
+export function configureClient(options: { reauth: Prompt; onUnauthorized: () => void; onSessionChanged?: (session: SessionDTO) => void }) {
   prompt = options.reauth
   sessionLost = options.onUnauthorized
+  sessionChanged = options.onSessionChanged
 }
-export function setSession(token?: string) {
+export function setSession(token?: string, userId?: string) {
   csrfToken = token
+  sessionUserId = userId
   operations.clear()
 }
 
@@ -151,7 +155,13 @@ async function execute<T>(path: string, method: WriteMethod, body: string, key?:
         continue
       }
       if (error instanceof RequestError && error.code === 'CSRF' && !csrfRefreshed) {
-        csrfToken = (await get<SessionDTO>('/me')).csrfToken
+        const fresh = await get<SessionDTO>('/me')
+        if (sessionUserId && fresh.user.id !== sessionUserId) {
+          sessionChanged?.(fresh)
+          throw new RequestError('CONFLICT', 409, '登入帳號已變更，請重新確認操作。')
+        }
+        csrfToken = fresh.csrfToken
+        sessionUserId = fresh.user.id
         csrfRefreshed = true
         continue
       }

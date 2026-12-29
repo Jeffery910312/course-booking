@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
 import { get, previewCsv, write } from '../../api/client'
-import type { Match, Order } from '../../api/types'
+import type { Match, Order, RefundRequest } from '../../api/types'
 import Badge from '../../components/Badge.vue'
 import Command from '../../components/Command.vue'
 import CsvInput from '../../components/CsvInput.vue'
@@ -10,13 +10,14 @@ import Empty from '../../components/Empty.vue'
 import Feedback from '../../components/Feedback.vue'
 import { useCommand } from '../../lib/commands'
 import { bankPresets, blankCsv, prepareCsv } from '../../lib/csv'
-import { dateTime, money, shortId } from '../../lib/format'
-import { reason, select, textField } from '../../lib/forms'
+import { dateTime, money, points, shortId, statusLabel } from '../../lib/format'
+import { option, reason, select, textField } from '../../lib/forms'
 import { useAction } from '../../lib/state'
 
 const tab = ref('orders')
 const orders = ref<Order[]>([])
 const matches = ref<Match[]>([])
+const refunds = ref<RefundRequest[]>([])
 const selection = ref<string[]>([])
 const draft = ref(blankCsv())
 const presetId = ref('')
@@ -53,6 +54,7 @@ async function refresh() {
         matches.value = value
         selection.value = selection.value.filter(id => green.value.some(match => match.id === id))
       }),
+      get<RefundRequest[]>('/admin/refunds').then(value => { refunds.value = value }).catch(() => {}),
     ]
     const failed = (await Promise.allSettled(jobs)).find(result => result.status === 'rejected')
     if (failed?.status === 'rejected') throw failed.reason
@@ -72,6 +74,27 @@ function cash(order: Order) {
     title: '現金收據核帳開卡', description: '訂單 #' + shortId(order.id) + ' · ' + money(order.total_minor) + '。請核對現金收入與收據。',
     fields: [textField('reference', '唯一現金收據號'), reason], button: '核帳並開卡',
   }, async () => { await refresh(); notice.value = '現金訂單已核帳並開卡。' })
+}
+function cancelOrder(order: Order) {
+  post('/admin/orders/' + order.id + '/cancel', {
+    title: '作廢／取消未完成訂單',
+    description: '將取消訂單 #' + shortId(order.id) + '（' + (order.plan_name ?? '') + '），並自動釋放折價券與保留名額。',
+    fields: [reason],
+    destructive: true,
+    button: '確認取消訂單',
+  }, async () => { await refresh(); notice.value = '已取消訂單並釋放相關資源。' })
+}
+function payRefund(req: RefundRequest) {
+  post('/admin/refunds/' + req.id + '/pay', {
+    title: '登記實體退款已完成',
+    description: '退款對象：' + (req.student_name ?? req.student_id) + ' · 退款金額 ' + money(req.amount_minor) + '（' + points(req.points) + '）。',
+    fields: [
+      select('method', '退款方式', [option('BANK', '銀行轉帳（BANK）'), option('CASH', '現金（CASH）')]),
+      textField('reference', '匯款流水號／現金收據號'),
+      reason,
+    ],
+    button: '確認登記已退款',
+  }, async () => { await refresh(); notice.value = '已登記退款完成。' })
 }
 function settle() {
   const ids = [...selection.value]
@@ -97,17 +120,39 @@ function manual(match: Match) {
 }
 </script>
 <template>
-  <div class="tabs"><button :class="{ active: tab === 'orders' }" @click="tab = 'orders'">訂單紀錄</button><button :class="{ active: tab === 'import' }" @click="tab = 'import'">匯入網銀 CSV</button><button :class="{ active: tab === 'matches' }" @click="tab = 'matches'">對帳看板</button></div>
+  <div class="tabs"><button :class="{ active: tab === 'orders' }" @click="tab = 'orders'">訂單紀錄</button><button :class="{ active: tab === 'import' }" @click="tab = 'import'">匯入網銀 CSV</button><button :class="{ active: tab === 'matches' }" @click="tab = 'matches'">對帳看板</button><button :class="{ active: tab === 'refunds' }" @click="tab = 'refunds'; refresh()">退款管理（{{ refunds.filter(r => r.status === 'APPROVED').length }}）</button></div>
   <Feedback :busy="load.busy.value" :error="load.error.value" />
   <Feedback :busy="busy" :error="error" :notice="notice" />
   <section v-if="tab === 'orders'" class="panel stack">
     <div class="section-head"><h2>全站訂單</h2><button class="secondary small" :disabled="load.busy.value" @click="refresh">重新整理</button></div>
-    <DataTable :rows="orders" :columns="{ id: '訂單', student_id: '學生', status: '狀態', subtotal_minor: '原價', discount_minor: '折抵', coupon_code: '優惠碼', total_minor: '實付', last5: '末五碼', transfer_at: '轉帳時間', created_at: '建立時間' }">
+    <DataTable :rows="orders" :columns="{ plan_name: '方案名稱', student_id: '學生', status: '狀態', subtotal_minor: '原價', discount_minor: '折抵', coupon_code: '優惠碼', total_minor: '實付', last5: '末五碼', transfer_at: '轉帳時間', created_at: '建立時間' }">
       <template #actions="{ row }">
-        <button v-if="(row as Order).status === 'PENDING_PAYMENT' && !(row as Order).bank_account_id" class="primary small" @click="cash(row as Order)">收據核帳開卡</button>
+        <button v-if="(row as Order).status === 'PENDING_PAYMENT'" class="primary small" @click="cash(row as Order)">收據核帳開卡</button>
+        <button v-if="['PENDING_PAYMENT', 'PENDING_REVIEW'].includes((row as Order).status)" class="danger small" @click="cancelOrder(row as Order)">取消訂單</button>
         <span v-else-if="(row as Order).bank_account_id" class="quiet">銀行轉帳</span><span v-else class="quiet">現金</span>
       </template>
     </DataTable>
+  </section>
+  <section v-else-if="tab === 'refunds'" class="panel stack">
+    <div class="section-head"><h2>實體退款管理</h2><button class="secondary small" :disabled="load.busy.value" @click="refresh">重新整理</button></div>
+    <Empty v-if="!refunds.length && !load.busy.value" text="目前沒有退款申請紀錄" />
+    <div v-else class="table-scroll">
+      <table>
+        <thead><tr><th>申請時間</th><th>學員</th><th class="num">退還點數</th><th class="num">退款金額</th><th>狀態</th><th>打款方式／參考號</th><th>原因</th><th>操作</th></tr></thead>
+        <tbody>
+          <tr v-for="r in refunds" :key="r.id">
+            <td>{{ dateTime(r.created_at) }}</td>
+            <td><strong>{{ r.student_name ?? shortId(r.student_id) }}</strong><br /><small class="quiet">{{ r.email ?? '' }}</small></td>
+            <td class="num">{{ points(r.points) }}</td>
+            <td class="num">{{ money(r.amount_minor) }}</td>
+            <td><Badge :value="r.status" /></td>
+            <td>{{ r.payment_method ? statusLabel(r.payment_method) : '—' }}<br v-if="r.reference" /><small v-if="r.reference" class="quiet">{{ r.reference }}</small></td>
+            <td>{{ r.reason }}</td>
+            <td><button v-if="r.status === 'APPROVED'" type="button" class="primary small" @click="payRefund(r)">登記已退款</button></td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
   </section>
   <section v-else-if="tab === 'import'" class="panel stack">
     <div class="section-head"><h2>匯入網銀收入明細</h2><button v-if="demo" type="button" class="secondary small" :disabled="busy" @click="fillSample">填入示範 CSV</button></div>

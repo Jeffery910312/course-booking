@@ -12,10 +12,18 @@ import {
   tx,
   fail,
   owned,
+  node,
   epoch,
+  clientIp,
   type Route,
   type Sql,
 } from "./core.ts";
+
+function formatTaipeiDateTime(ts: Date | string): string {
+  const ms = ts instanceof Date ? ts.getTime() : Date.parse(String(ts));
+  const d = new Date(ms + 8 * 3600000);
+  return `${d.toISOString().slice(0, 10)} ${d.toISOString().slice(11, 16)}`;
+}
 
 export type FetchLike = typeof globalThis.fetch;
 let lineFetch: FetchLike = (...args) => globalThis.fetch(...args);
@@ -125,6 +133,7 @@ async function verifyLineIdToken(
     method: "POST",
     headers: { "Content-Type": "application/x-www-form-urlencoded" },
     body: form.toString(),
+    signal: AbortSignal.timeout(10000),
   });
   if (!res.ok) return null;
   const data = (await res.json()) as {
@@ -134,7 +143,7 @@ async function verifyLineIdToken(
     nonce?: string;
   };
   if (!data?.sub || typeof data.sub !== "string") return null;
-  if (nonce && data.nonce !== undefined && !safeEq(String(data.nonce), nonce)) {
+  if (nonce && (typeof data.nonce !== "string" || !safeEq(data.nonce, nonce))) {
     return null;
   }
   return {
@@ -161,6 +170,7 @@ async function exchangeLineCode(
     method: "POST",
     headers: { "Content-Type": "application/x-www-form-urlencoded" },
     body: form.toString(),
+    signal: AbortSignal.timeout(10000),
   });
   if (!res.ok) return null;
   const data = (await res.json()) as { id_token?: string };
@@ -223,7 +233,7 @@ export async function scanScheduledNotifications(s: Sql) {
         event_type: "CLASS_REMINDER_24H",
         dedupe_key: `class_reminder_24h:${r.booking_id}`,
         title: "明日上課提醒",
-        body: `提醒您明日有課程「${r.course_name}」，上課時間：${new Date(r.starts_at).toISOString()}`,
+        body: `提醒您明日有課程「${r.course_name}」，上課時間：${formatTaipeiDateTime(r.starts_at)}`,
         meta: { booking_id: r.booking_id, starts_at: r.starts_at },
       })
     ) {
@@ -249,7 +259,7 @@ export async function scanScheduledNotifications(s: Sql) {
         event_type: "CLASS_REMINDER_2H",
         dedupe_key: `class_reminder_2h:${r.booking_id}`,
         title: "即將上課提醒（2 小時內）",
-        body: `您的課程「${r.course_name}」即將開始，上課時間：${new Date(r.starts_at).toISOString()}`,
+        body: `您的課程「${r.course_name}」即將開始，上課時間：${formatTaipeiDateTime(r.starts_at)}`,
         meta: { booking_id: r.booking_id, starts_at: r.starts_at },
       })
     ) {
@@ -340,110 +350,157 @@ export async function dispatchPendingNotifications(
     };
   }
 
-  const { rows } = await dbPool.query(
-    `select n.id, n.user_id, n.event_type, n.payload, n.attempts,
-            e.provider_subject
-     from notification_outbox n
-     left join external_identities e
-       on e.user_id = n.user_id and e.provider = 'LINE'
-     where n.status = 'PENDING'
-     order by n.created_at asc, n.id asc
-     limit $1`,
-    [limit],
-  );
+  const lockClient = await dbPool.connect();
+  let lockHeld = false;
+  try {
+    const locked = await lockClient.query(
+      "select pg_try_advisory_lock(88421) as ok",
+    );
+    if (!locked.rows[0]?.ok) {
+      return {
+        configured: true,
+        busy: true,
+        processed: 0,
+        sent: 0,
+        skipped_unlinked: 0,
+        failed: 0,
+        retried: 0,
+      };
+    }
+    lockHeld = true;
 
-  let processed = 0;
-  let sent = 0;
-  let skipped_unlinked = 0;
-  let failed = 0;
-  let retried = 0;
-
-  for (const row of rows) {
-    processed++;
-    if (!row.provider_subject) {
-      await tx(async (s) => {
-        await s.rows(
-          `update notification_outbox
-           set status = 'SKIPPED_UNLINKED', last_error = null
-           where id = $1 and status = 'PENDING'`,
-          row.id,
-        );
-      }, true);
-      skipped_unlinked++;
-      continue;
+    const lease = await lockClient.query(
+      `select 1 from write_leases
+       where scope='business' and holder_node_id=$1 and epoch=$2
+         and state='ACTIVE' and lease_until>clock_timestamp()`,
+      [node(), epoch()],
+    );
+    if (lease.rows.length === 0) {
+      return {
+        configured: true,
+        fenced: true,
+        processed: 0,
+        sent: 0,
+        skipped_unlinked: 0,
+        failed: 0,
+        retried: 0,
+      };
     }
 
-    const title = String(row.payload?.title ?? "");
-    const body = String(row.payload?.body ?? "");
-    const text = title && body ? `【${title}】\n${body}` : title || body;
+    const { rows } = await lockClient.query(
+      `select n.id, n.user_id, n.event_type, n.payload, n.attempts,
+              e.provider_subject
+       from notification_outbox n
+       left join external_identities e
+         on e.user_id = n.user_id and e.provider = 'LINE'
+       where n.status = 'PENDING'
+       order by n.created_at asc, n.id asc
+       limit $1`,
+      [limit],
+    );
 
-    let ok = false;
-    let errMsg: string | null = null;
-    try {
-      const res = await lineFetch(
-        "https://api.line.me/v2/bot/message/push",
-        {
-          method: "POST",
-          headers: {
-            Authorization: `Bearer ${cfg.messagingToken}`,
-            "Content-Type": "application/json",
-            "X-Line-Retry-Key": String(row.id),
-          },
-          body: JSON.stringify({
-            to: String(row.provider_subject),
-            messages: [{ type: "text", text }],
-          }),
-        },
-      );
-      if (res.ok) {
-        ok = true;
-      } else {
-        const errBody = await res.text().catch(() => "");
-        errMsg = `HTTP ${res.status}: ${errBody}`.slice(0, 500);
+    let processed = 0;
+    let sent = 0;
+    let skipped_unlinked = 0;
+    let failed = 0;
+    let retried = 0;
+
+    for (const row of rows) {
+      processed++;
+      if (!row.provider_subject) {
+        await tx(async (s) => {
+          await s.rows(
+            `update notification_outbox
+             set status = 'SKIPPED_UNLINKED', last_error = null
+             where id = $1 and status = 'PENDING'`,
+            row.id,
+          );
+        }, true);
+        skipped_unlinked++;
+        continue;
       }
-    } catch (err: any) {
-      errMsg = String(err?.message || err || "NETWORK_ERROR").slice(0, 500);
+
+      const title = String(row.payload?.title ?? "");
+      const body = String(row.payload?.body ?? "");
+      const text = title && body ? `【${title}】\n${body}` : title || body;
+
+      let ok = false;
+      let errMsg: string | null = null;
+      try {
+        const res = await lineFetch(
+          "https://api.line.me/v2/bot/message/push",
+          {
+            method: "POST",
+            headers: {
+              Authorization: `Bearer ${cfg.messagingToken}`,
+              "Content-Type": "application/json",
+              "X-Line-Retry-Key": String(row.id),
+            },
+            body: JSON.stringify({
+              to: String(row.provider_subject),
+              messages: [{ type: "text", text }],
+            }),
+            signal: AbortSignal.timeout(10000),
+          },
+        );
+        // LINE HTTP 409 means the same X-Line-Retry-Key was already accepted.
+        if (res.ok || res.status === 409) {
+          ok = true;
+        } else {
+          const errBody = await res.text().catch(() => "");
+          errMsg = `HTTP ${res.status}: ${errBody}`.slice(0, 500);
+        }
+      } catch (err: any) {
+        errMsg = String(err?.message || err || "NETWORK_ERROR").slice(0, 500);
+      }
+
+      if (ok) {
+        await tx(async (s) => {
+          await s.rows(
+            `update notification_outbox
+             set status = 'SENT',
+                 attempts = attempts + 1,
+                 sent_at = now(),
+                 last_error = null
+             where id = $1 and status = 'PENDING'`,
+            row.id,
+          );
+        }, true);
+        sent++;
+      } else {
+        const updated = await tx(async (s) => {
+          return s.maybe(
+            `update notification_outbox
+             set attempts = attempts + 1,
+                 last_error = $2,
+                 status = case when attempts + 1 >= 3 then 'FAILED' else 'PENDING' end
+             where id = $1 and status = 'PENDING'
+             returning status`,
+            row.id,
+            errMsg,
+          );
+        }, true);
+        if (updated?.status === "FAILED") failed++;
+        else retried++;
+      }
     }
 
-    if (ok) {
-      await tx(async (s) => {
-        await s.rows(
-          `update notification_outbox
-           set status = 'SENT',
-               attempts = attempts + 1,
-               sent_at = now(),
-               last_error = null
-           where id = $1 and status = 'PENDING'`,
-          row.id,
-        );
-      }, true);
-      sent++;
-    } else {
-      const updated = await tx(async (s) => {
-        return s.maybe(
-          `update notification_outbox
-           set attempts = attempts + 1,
-               last_error = $2,
-               status = case when attempts + 1 >= 3 then 'FAILED' else 'PENDING' end
-           where id = $1 and status = 'PENDING'
-           returning status`,
-          row.id,
-          errMsg,
-        );
-      }, true);
-      if (updated?.status === "FAILED") failed++;
-      else retried++;
+    return {
+      configured: true,
+      processed,
+      sent,
+      skipped_unlinked,
+      failed,
+      retried,
+    };
+  } finally {
+    if (lockHeld) {
+      await lockClient
+        .query("select pg_advisory_unlock(88421)")
+        .catch(() => {});
     }
+    lockClient.release();
   }
-
-  return {
-    configured: true,
-    processed,
-    sent,
-    skipped_unlinked,
-    failed,
-    retried,
-  };
 }
 
 const startQuerySchema = z.strictObject({
@@ -460,7 +517,7 @@ const callbackQuerySchema = z.object({
 });
 
 const liffBodySchema = z.strictObject({
-  id_token: str,
+  id_token: z.string().trim().min(10).max(8192),
   mode: z.enum(["login", "link"]).default("login"),
 });
 
@@ -581,27 +638,66 @@ export function line(route: Route, app: FastifyInstance) {
     handler: async (r, reply) => {
       reply.header("cache-control", "no-store");
       const rawCookie = r.cookies.line_oauth;
-      reply.clearCookie("line_oauth", { path: "/" });
+      reply.clearCookie("line_oauth", {
+        path: "/",
+        httpOnly: true,
+        sameSite: "lax",
+        secure,
+      });
 
       const q = callbackQuerySchema.parse(r.query ?? {});
+      const wantsJson = q.format === "json";
+      const wantsHtml =
+        !wantsJson && Boolean(r.headers.accept?.includes("text/html"));
       const cfg = lineConfig();
       if (!cfg.login_enabled) {
+        if (wantsHtml) return reply.redirect("/?line=error&reason=not_configured");
         return reply
           .code(503)
           .send({ error: "LINE_NOT_CONFIGURED", message: "LINE Login is not configured" });
       }
 
+      if (q.error) {
+        if (!wantsJson) {
+          return reply.redirect(
+            `/?line=error&reason=${encodeURIComponent(q.error)}`,
+          );
+        }
+        return reply
+          .code(400)
+          .send({ error: "INVALID", message: q.error_description || q.error });
+      }
+
       const oauth = verifyOAuthCookie(rawCookie, cfg.channelSecret);
       if (!oauth || !q.state || !safeEq(q.state, oauth.state)) {
+        if (wantsHtml) return reply.redirect("/?line=error&reason=invalid_state");
         return reply
           .code(400)
           .send({ error: "INVALID_STATE", message: "Invalid or expired OAuth state" });
       }
 
-      if (q.error || !q.code) {
+      if (!q.code) {
+        if (wantsHtml) return reply.redirect("/?line=error&reason=missing_code");
         return reply
           .code(400)
-          .send({ error: "INVALID", message: q.error_description || q.error || "Missing authorization code" });
+          .send({ error: "INVALID", message: "Missing authorization code" });
+      }
+
+      // For mode=link, verify current browser session matches oauth.user_id before contacting LINE
+      if (oauth.mode === "link") {
+        const currentSess = await tx(
+          (s) => loadSessionUser(s, r.cookies.sid),
+          false,
+        );
+        if (!oauth.user_id || !currentSess || currentSess.u.id !== oauth.user_id) {
+          if (wantsJson) {
+            return reply.code(403).send({
+              error: "FORBIDDEN",
+              message: "SESSION_MISMATCH",
+            });
+          }
+          return reply.redirect("/?line=error&reason=session_mismatch");
+        }
       }
 
       // External HTTP calls strictly outside any DB transaction
@@ -613,6 +709,7 @@ export function line(route: Route, app: FastifyInstance) {
         cfg.channelSecret,
       );
       if (!idToken) {
+        if (wantsHtml) return reply.redirect("/?line=error&reason=token_exchange_failed");
         return reply
           .code(401)
           .send({ error: "UNAUTHORIZED", message: "LINE token exchange failed" });
@@ -624,52 +721,62 @@ export function line(route: Route, app: FastifyInstance) {
         oauth.nonce,
       );
       if (!verified) {
+        if (wantsHtml) return reply.redirect("/?line=error&reason=verify_failed");
         return reply
           .code(401)
           .send({ error: "UNAUTHORIZED", message: "LINE id_token verification failed" });
       }
 
       if (oauth.mode === "link") {
-        if (!oauth.user_id) fail("UNAUTHORIZED", 401);
-        const linked = await tx(async (s) => {
-          const user = await s.maybe(
-            "select id from users where id=$1 and status='ACTIVE'",
-            oauth.user_id,
-          );
-          if (!user) fail("UNAUTHORIZED", 401);
-          const bySub = await s.maybe(
-            "select user_id from external_identities where provider='LINE' and provider_subject=$1",
-            verified.sub,
-          );
-          if (bySub && bySub.user_id !== oauth.user_id) {
-            fail("CONFLICT", 409, "LINE_ALREADY_LINKED");
+        let linked: any;
+        try {
+          linked = await tx(async (s) => {
+            const currentSess = await loadSessionUser(s, r.cookies.sid);
+            if (!oauth.user_id || !currentSess || currentSess.u.id !== oauth.user_id) {
+              fail("FORBIDDEN", 403, "SESSION_MISMATCH");
+            }
+            const bySub = await s.maybe(
+              "select user_id from external_identities where provider='LINE' and provider_subject=$1",
+              verified.sub,
+            );
+            if (bySub && bySub.user_id !== oauth.user_id) {
+              fail("CONFLICT", 409, "LINE_ALREADY_LINKED");
+            }
+            const row = await s.one(
+              `insert into external_identities(user_id, provider, provider_subject, display_name, picture_url)
+               values($1, 'LINE', $2, $3, $4)
+               on conflict (user_id, provider) do update
+                 set provider_subject = excluded.provider_subject,
+                     display_name = excluded.display_name,
+                     picture_url = excluded.picture_url,
+                     linked_at = now()
+               returning *`,
+              oauth.user_id,
+              verified.sub,
+              verified.display_name,
+              verified.picture_url,
+            );
+            await s.insert("audit_logs", {
+              actor_id: oauth.user_id,
+              action: "GET /auth/line/callback",
+              ip: clientIp(r),
+              epoch: epoch(),
+              reason: "LINE_LINK",
+              detail: { provider: "LINE", mode: "link" },
+            });
+            return row;
+          }, true);
+        } catch (err: any) {
+          if (!wantsJson && err?.status === 403) {
+            return reply.redirect("/?line=error&reason=session_mismatch");
           }
-          const row = await s.one(
-            `insert into external_identities(user_id, provider, provider_subject, display_name, picture_url)
-             values($1, 'LINE', $2, $3, $4)
-             on conflict (user_id, provider) do update
-               set provider_subject = excluded.provider_subject,
-                   display_name = excluded.display_name,
-                   picture_url = excluded.picture_url,
-                   linked_at = now()
-             returning *`,
-            oauth.user_id,
-            verified.sub,
-            verified.display_name,
-            verified.picture_url,
-          );
-          await s.insert("audit_logs", {
-            actor_id: oauth.user_id,
-            action: "GET /auth/line/callback",
-            ip: r.ip,
-            epoch: epoch(),
-            reason: "LINE_LINK",
-            detail: { provider: "LINE", mode: "link" },
-          });
-          return row;
-        }, true);
+          if (!wantsJson && (err?.status === 409 || err?.code === "23505")) {
+            return reply.redirect("/?line=error&reason=already_linked");
+          }
+          throw err;
+        }
 
-        if (q.format === "json") {
+        if (wantsJson) {
           return JSON.parse(
             json({
               linked: true,
@@ -702,7 +809,7 @@ export function line(route: Route, app: FastifyInstance) {
         await s.insert("audit_logs", {
           actor_id: user.id,
           action: "GET /auth/line/callback",
-          ip: r.ip,
+          ip: clientIp(r),
           epoch: epoch(),
           reason: "LINE_LOGIN",
           detail: { provider: "LINE", mode: "login" },
@@ -711,9 +818,6 @@ export function line(route: Route, app: FastifyInstance) {
       }, true);
 
       if (!loginResult) {
-        const wantsHtml =
-          q.format !== "json" &&
-          Boolean(r.headers.accept?.includes("text/html"));
         if (wantsHtml) {
           return reply.redirect("/?line=unlinked");
         }
@@ -748,13 +852,13 @@ export function line(route: Route, app: FastifyInstance) {
     config: publicRateLimit,
     handler: async (r, reply) => {
       reply.header("cache-control", "no-store");
-      const b = liffBodySchema.parse(r.body ?? {});
       const cfg = lineConfig();
       if (!cfg.channelId) {
         return reply
           .code(503)
           .send({ error: "LINE_NOT_CONFIGURED", message: "LINE Login is not configured" });
       }
+      const b = liffBodySchema.parse(r.body ?? {});
 
       if (b.mode === "link") {
         const sess = await tx(
@@ -802,7 +906,7 @@ export function line(route: Route, app: FastifyInstance) {
           await s.insert("audit_logs", {
             actor_id: sess.u.id,
             action: "POST /auth/line/liff",
-            ip: r.ip,
+            ip: clientIp(r),
             epoch: epoch(),
             reason: "LINE_LIFF_LINK",
             detail: { provider: "LINE", mode: "link" },
@@ -840,7 +944,7 @@ export function line(route: Route, app: FastifyInstance) {
         await s.insert("audit_logs", {
           actor_id: user.id,
           action: "POST /auth/line/liff",
-          ip: r.ip,
+          ip: clientIp(r),
           epoch: epoch(),
           reason: "LINE_LIFF_LOGIN",
           detail: { provider: "LINE", mode: "login" },
@@ -1009,7 +1113,7 @@ export function line(route: Route, app: FastifyInstance) {
         await s.insert("audit_logs", {
           actor_id: pre.actorId,
           action: "POST /admin/notifications/dispatch",
-          ip: r.ip,
+          ip: clientIp(r),
           epoch: epoch(),
           reason: "/admin/notifications/dispatch",
           detail: { request_hash, summary: out },

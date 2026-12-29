@@ -47,7 +47,7 @@ function goToAttendance(item: TeacherSession) {
   void router.push({ path: '/teacher/attendance', query: { session: item.id } })
 }
 const attendanceSessions = computed(() => schedule.value.filter(item => isActual(item) && item.status !== 'CANCELLED'))
-const pending = computed(() => users.value.filter(item => item.status === 'CONFIRMED'))
+const pending = computed(() => users.value.filter(item => !item.status || item.status === 'CONFIRMED'))
 const records = computed(() => pending.value.flatMap(item => {
   const status = choices.value[item.booking_id]
   return status === 'ATTENDED' || status === 'NO_SHOW' ? [{ booking_id: item.booking_id, status }] : []
@@ -192,11 +192,11 @@ function showStatement(summary: PayStatement) {
           <Empty v-if="!users.length" text="此場次沒有學生名單" />
           <article v-for="item in users" :key="item.booking_id" class="session-row">
             <ClipboardCheck :size="20" /><div><strong>{{ item.name }}</strong></div>
-            <label v-if="item.status === 'CONFIRMED' && selected.status !== 'COMPLETED'" class="inline-select">
+            <label v-if="(!item.status || item.status === 'CONFIRMED') && selected.status !== 'COMPLETED'" class="inline-select">
               <span class="sr-only">{{ item.name }} 點名狀態</span>
               <select v-model="choices[item.booking_id]" :disabled="busy"><option value="">未選擇</option><option value="ATTENDED">出席</option><option value="NO_SHOW">未到</option></select>
             </label>
-            <Badge v-else :value="item.status" />
+            <Badge v-else :value="item.status || 'CONFIRMED'" />
           </article>
           <div v-if="selected.status !== 'COMPLETED'" class="actions">
             <button class="primary" :disabled="busy || !records.length || Date.now() < Date.parse(selected.starts_at)" @click="saveAttendance">送出點名（{{ records.length }}）</button>
