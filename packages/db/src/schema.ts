@@ -1,0 +1,608 @@
+import {
+  customType,
+  pgTable,
+  uuid,
+  text,
+  jsonb,
+  date,
+  timestamp,
+  integer,
+  bigint,
+  boolean,
+  bigserial,
+} from "drizzle-orm/pg-core";
+export const claim_requests = pgTable("claim_requests", {
+  id: uuid("id").defaultRandom().primaryKey(),
+  created_at: timestamp("created_at", { withTimezone: true }).defaultNow(),
+  user_id: uuid("user_id").notNull(),
+});
+export const job_runs = pgTable("job_runs", {
+  id: uuid("id").defaultRandom().primaryKey(),
+  created_at: timestamp("created_at", { withTimezone: true }).defaultNow(),
+  job_key: text("job_key").notNull(),
+});
+export const organizations = pgTable("organizations", {
+  id: uuid("id").defaultRandom().primaryKey(),
+  created_at: timestamp("created_at", { withTimezone: true })
+    .notNull()
+    .defaultNow(),
+  name: text("name").notNull(),
+});
+export const branches = pgTable("branches", {
+  id: uuid("id").defaultRandom().primaryKey(),
+  created_at: timestamp("created_at", { withTimezone: true })
+    .notNull()
+    .defaultNow(),
+  organization_id: uuid("organization_id").notNull(),
+  name: text("name").notNull(),
+});
+export const users = pgTable("users", {
+  id: uuid("id").defaultRandom().primaryKey(),
+  created_at: timestamp("created_at", { withTimezone: true })
+    .notNull()
+    .defaultNow(),
+  email: text("email").notNull(),
+  phone: text("phone"),
+  password_hash: text("password_hash"),
+  status: text("status").notNull(),
+  batch_id: uuid("batch_id"),
+});
+export const roles = pgTable("roles", {
+  id: uuid("id").defaultRandom().primaryKey(),
+  created_at: timestamp("created_at", { withTimezone: true })
+    .notNull()
+    .defaultNow(),
+  code: text("code").notNull(),
+});
+export const user_roles = pgTable("user_roles", {
+  id: uuid("id").defaultRandom().primaryKey(),
+  created_at: timestamp("created_at", { withTimezone: true })
+    .notNull()
+    .defaultNow(),
+  user_id: uuid("user_id").notNull(),
+  role_id: uuid("role_id").notNull(),
+});
+export const auth_sessions = pgTable("auth_sessions", {
+  id: uuid("id").defaultRandom().primaryKey(),
+  created_at: timestamp("created_at", { withTimezone: true })
+    .notNull()
+    .defaultNow(),
+  user_id: uuid("user_id").notNull(),
+  token_hash: text("token_hash").notNull(),
+  csrf: text("csrf").notNull(),
+  expires_at: timestamp("expires_at", { withTimezone: true }).notNull(),
+});
+export const account_claims = pgTable("account_claims", {
+  id: uuid("id").defaultRandom().primaryKey(),
+  created_at: timestamp("created_at", { withTimezone: true })
+    .notNull()
+    .defaultNow(),
+  user_id: uuid("user_id").notNull(),
+  token_hash: text("token_hash").notNull(),
+  expires_at: timestamp("expires_at", { withTimezone: true }).notNull(),
+  used_at: timestamp("used_at", { withTimezone: true }),
+});
+export const students = pgTable("students", {
+  id: uuid("id").defaultRandom().primaryKey(),
+  created_at: timestamp("created_at", { withTimezone: true })
+    .notNull()
+    .defaultNow(),
+  user_id: uuid("user_id").notNull(),
+  name: text("name").notNull(),
+  member_no: text("member_no"),
+});
+export const student_dependents = pgTable("student_dependents", {
+  id: uuid("id").defaultRandom().primaryKey(),
+  created_at: timestamp("created_at", { withTimezone: true })
+    .notNull()
+    .defaultNow(),
+  student_id: uuid("student_id").notNull(),
+  name: text("name").notNull(),
+});
+export const teachers = pgTable("teachers", {
+  id: uuid("id").defaultRandom().primaryKey(),
+  created_at: timestamp("created_at", { withTimezone: true })
+    .notNull()
+    .defaultNow(),
+  user_id: uuid("user_id").notNull(),
+  name: text("name").notNull(),
+  specialties: text("specialties").notNull(),
+  active: boolean("active").notNull(),
+});
+export const courses = pgTable("courses", {
+  id: uuid("id").defaultRandom().primaryKey(),
+  created_at: timestamp("created_at", { withTimezone: true })
+    .notNull()
+    .defaultNow(),
+  name: text("name").notNull(),
+  category: text("category").notNull(),
+  type: text("type").notNull(),
+  duration_minutes: integer("duration_minutes").notNull(),
+  points_cost: bigint("points_cost", { mode: "bigint" }).notNull(),
+  capacity: integer("capacity").notNull(),
+  active: boolean("active").notNull(),
+});
+export const teacher_courses = pgTable("teacher_courses", {
+  id: uuid("id").defaultRandom().primaryKey(),
+  created_at: timestamp("created_at", { withTimezone: true })
+    .notNull()
+    .defaultNow(),
+  teacher_id: uuid("teacher_id").notNull(),
+  course_id: uuid("course_id").notNull(),
+});
+export const teacher_availability = pgTable("teacher_availability", {
+  id: uuid("id").defaultRandom().primaryKey(),
+  created_at: timestamp("created_at", { withTimezone: true })
+    .notNull()
+    .defaultNow(),
+  teacher_id: uuid("teacher_id").notNull(),
+  weekday: integer("weekday").notNull(),
+  start_minute: integer("start_minute").notNull(),
+  end_minute: integer("end_minute").notNull(),
+  active: boolean("active").notNull(),
+});
+export const teacher_time_offs = pgTable("teacher_time_offs", {
+  id: uuid("id").defaultRandom().primaryKey(),
+  created_at: timestamp("created_at", { withTimezone: true })
+    .notNull()
+    .defaultNow(),
+  teacher_id: uuid("teacher_id").notNull(),
+  starts_at: timestamp("starts_at", { withTimezone: true }).notNull(),
+  ends_at: timestamp("ends_at", { withTimezone: true }).notNull(),
+  reason: text("reason").notNull(),
+  active: boolean("active").notNull(),
+});
+export const course_price_rules = pgTable("course_price_rules", {
+  id: uuid("id").defaultRandom().primaryKey(),
+  created_at: timestamp("created_at", { withTimezone: true })
+    .notNull()
+    .defaultNow(),
+  course_id: uuid("course_id").notNull(),
+  teacher_id: uuid("teacher_id").notNull(),
+  points_cost: bigint("points_cost", { mode: "bigint" }).notNull(),
+});
+export const rooms = pgTable("rooms", {
+  id: uuid("id").defaultRandom().primaryKey(),
+  created_at: timestamp("created_at", { withTimezone: true })
+    .notNull()
+    .defaultNow(),
+  name: text("name").notNull(),
+  branch_id: uuid("branch_id"),
+  capacity: integer("capacity").notNull(),
+  active: boolean("active").notNull(),
+});
+export const class_sessions = pgTable("class_sessions", {
+  id: uuid("id").defaultRandom().primaryKey(),
+  created_at: timestamp("created_at", { withTimezone: true })
+    .notNull()
+    .defaultNow(),
+  course_id: uuid("course_id").notNull(),
+  room_id: uuid("room_id"),
+  scheduled_teacher_id: uuid("scheduled_teacher_id").notNull(),
+  actual_teacher_id: uuid("actual_teacher_id").notNull(),
+  starts_at: timestamp("starts_at", { withTimezone: true }).notNull(),
+  ends_at: timestamp("ends_at", { withTimezone: true }).notNull(),
+  capacity: integer("capacity").notNull(),
+  booked_count: integer("booked_count").notNull(),
+  points_cost_override: bigint("points_cost_override", { mode: "bigint" }),
+  cancel_hours: integer("cancel_hours").notNull(),
+  status: text("status").notNull(),
+});
+export const card_plans = pgTable("card_plans", {
+  id: uuid("id").defaultRandom().primaryKey(),
+  created_at: timestamp("created_at", { withTimezone: true })
+    .notNull()
+    .defaultNow(),
+  name: text("name").notNull(),
+  price_minor: bigint("price_minor", { mode: "bigint" }).notNull(),
+  grant_points: bigint("grant_points", { mode: "bigint" }).notNull(),
+  category: text("category"),
+  activation_mode: text("activation_mode").notNull(),
+  valid_days: integer("valid_days"),
+  valid_months: integer("valid_months"),
+  activation_days: integer("activation_days").notNull(),
+  fixed_from: timestamp("fixed_from", { withTimezone: true }),
+  fixed_until: timestamp("fixed_until", { withTimezone: true }),
+  active: boolean("active").notNull(),
+});
+export const orders = pgTable("orders", {
+  id: uuid("id").defaultRandom().primaryKey(),
+  created_at: timestamp("created_at", { withTimezone: true })
+    .notNull()
+    .defaultNow(),
+  student_id: uuid("student_id").notNull(),
+  total_minor: bigint("total_minor", { mode: "bigint" }).notNull(),
+  status: text("status").notNull(),
+  bank_account_id: text("bank_account_id"),
+  last5: text("last5"),
+  transfer_at: timestamp("transfer_at", { withTimezone: true }),
+});
+export const order_items = pgTable("order_items", {
+  id: uuid("id").defaultRandom().primaryKey(),
+  created_at: timestamp("created_at", { withTimezone: true })
+    .notNull()
+    .defaultNow(),
+  order_id: uuid("order_id").notNull(),
+  plan_id: uuid("plan_id").notNull(),
+  plan_snapshot: jsonb("plan_snapshot").notNull(),
+});
+export const payments = pgTable("payments", {
+  id: uuid("id").defaultRandom().primaryKey(),
+  created_at: timestamp("created_at", { withTimezone: true })
+    .notNull()
+    .defaultNow(),
+  order_id: uuid("order_id").notNull(),
+  amount_minor: bigint("amount_minor", { mode: "bigint" }).notNull(),
+  method: text("method").notNull(),
+  reference: text("reference").notNull(),
+  actor_id: uuid("actor_id").notNull(),
+});
+export const bank_statement_entries = pgTable("bank_statement_entries", {
+  id: uuid("id").defaultRandom().primaryKey(),
+  created_at: timestamp("created_at", { withTimezone: true })
+    .notNull()
+    .defaultNow(),
+  bank_account_id: text("bank_account_id").notNull(),
+  tx_date: date("tx_date").notNull(),
+  tx_fingerprint: text("tx_fingerprint").notNull(),
+  amount_minor: bigint("amount_minor", { mode: "bigint" }).notNull(),
+  last5: text("last5"),
+  reference: text("reference").notNull(),
+  status: text("status").notNull(),
+  matched_payment_id: uuid("matched_payment_id"),
+});
+export const refunds = pgTable("refunds", {
+  id: uuid("id").defaultRandom().primaryKey(),
+  created_at: timestamp("created_at", { withTimezone: true })
+    .notNull()
+    .defaultNow(),
+  payment_id: uuid("payment_id").notNull(),
+  amount_minor: bigint("amount_minor", { mode: "bigint" }).notNull(),
+  reference: text("reference").notNull(),
+  reason: text("reason").notNull(),
+});
+export const migration_batches = pgTable("migration_batches", {
+  rollback_at: timestamp("rollback_at", { withTimezone: true }),
+  id: uuid("id").defaultRandom().primaryKey(),
+  created_at: timestamp("created_at", { withTimezone: true })
+    .notNull()
+    .defaultNow(),
+  source: text("source").notNull(),
+  status: text("status").notNull(),
+  payload: jsonb("payload").notNull(),
+  report: jsonb("report"),
+  commit_seq: bigint("commit_seq", { mode: "bigint" }),
+});
+export const external_mappings = pgTable("external_mappings", {
+  id: uuid("id").defaultRandom().primaryKey(),
+  created_at: timestamp("created_at", { withTimezone: true })
+    .notNull()
+    .defaultNow(),
+  source: text("source").notNull(),
+  entity_type: text("entity_type").notNull(),
+  legacy_id: text("legacy_id").notNull(),
+  internal_id: uuid("internal_id").notNull(),
+  batch_id: uuid("batch_id").notNull(),
+  digest: text("digest").notNull(),
+});
+export const student_cards = pgTable("student_cards", {
+  id: uuid("id").defaultRandom().primaryKey(),
+  created_at: timestamp("created_at", { withTimezone: true })
+    .notNull()
+    .defaultNow(),
+  student_id: uuid("student_id").notNull(),
+  order_item_id: uuid("order_item_id"),
+  batch_id: uuid("batch_id"),
+  original_points: bigint("original_points", { mode: "bigint" }).notNull(),
+  paid_amount_minor: bigint("paid_amount_minor", { mode: "bigint" }).notNull(),
+  balance_points: bigint("balance_points", { mode: "bigint" }).notNull(),
+  reserved_points: bigint("reserved_points", { mode: "bigint" }).notNull(),
+  available_value_minor: bigint("available_value_minor", {
+    mode: "bigint",
+  }).notNull(),
+  reserved_value_minor: bigint("reserved_value_minor", {
+    mode: "bigint",
+  }).notNull(),
+  purchased_at: timestamp("purchased_at", { withTimezone: true }).notNull(),
+  valid_from: timestamp("valid_from", { withTimezone: true }),
+  expires_at: timestamp("expires_at", { withTimezone: true }),
+  activate_by: timestamp("activate_by", { withTimezone: true }),
+  plan_snapshot: jsonb("plan_snapshot").notNull(),
+  status: text("status").notNull(),
+});
+export const card_value_lots = pgTable("card_value_lots", {
+  id: uuid("id").defaultRandom().primaryKey(),
+  created_at: timestamp("created_at", { withTimezone: true })
+    .notNull()
+    .defaultNow(),
+  card_id: uuid("card_id").notNull(),
+  unit_price_num: bigint("unit_price_num", { mode: "bigint" }).notNull(),
+  unit_price_den: bigint("unit_price_den", { mode: "bigint" }).notNull(),
+});
+export const card_extensions = pgTable("card_extensions", {
+  id: uuid("id").defaultRandom().primaryKey(),
+  created_at: timestamp("created_at", { withTimezone: true })
+    .notNull()
+    .defaultNow(),
+  card_id: uuid("card_id").notNull(),
+  old_expiry: timestamp("old_expiry", { withTimezone: true }),
+  new_expiry: timestamp("new_expiry", { withTimezone: true }).notNull(),
+  reason: text("reason").notNull(),
+});
+export const card_transfers = pgTable("card_transfers", {
+  id: uuid("id").defaultRandom().primaryKey(),
+  created_at: timestamp("created_at", { withTimezone: true })
+    .notNull()
+    .defaultNow(),
+  from_card_id: uuid("from_card_id").notNull(),
+  to_card_id: uuid("to_card_id").notNull(),
+  points: bigint("points", { mode: "bigint" }).notNull(),
+  amount_minor: bigint("amount_minor", { mode: "bigint" }).notNull(),
+  kind: text("kind").notNull(),
+});
+export const bookings = pgTable("bookings", {
+  id: uuid("id").defaultRandom().primaryKey(),
+  created_at: timestamp("created_at", { withTimezone: true })
+    .notNull()
+    .defaultNow(),
+  session_id: uuid("session_id").notNull(),
+  student_id: uuid("student_id").notNull(),
+  starts_at: timestamp("starts_at", { withTimezone: true }).notNull(),
+  ends_at: timestamp("ends_at", { withTimezone: true }).notNull(),
+  points_charged: bigint("points_charged", { mode: "bigint" }).notNull(),
+  value_charged_minor: bigint("value_charged_minor", {
+    mode: "bigint",
+  }).notNull(),
+  free_cancel_until: timestamp("free_cancel_until", {
+    withTimezone: true,
+  }).notNull(),
+  status: text("status").notNull(),
+  batch_id: uuid("batch_id"),
+});
+export const booking_card_allocations = pgTable("booking_card_allocations", {
+  id: uuid("id").defaultRandom().primaryKey(),
+  created_at: timestamp("created_at", { withTimezone: true })
+    .notNull()
+    .defaultNow(),
+  booking_id: uuid("booking_id").notNull(),
+  card_id: uuid("card_id").notNull(),
+  points: bigint("points", { mode: "bigint" }).notNull(),
+  amount_minor: bigint("amount_minor", { mode: "bigint" }).notNull(),
+  origin: text("origin").notNull(),
+});
+export const waitlist_entries = pgTable("waitlist_entries", {
+  id: uuid("id").defaultRandom().primaryKey(),
+  created_at: timestamp("created_at", { withTimezone: true })
+    .notNull()
+    .defaultNow(),
+  session_id: uuid("session_id").notNull(),
+  student_id: uuid("student_id").notNull(),
+  status: text("status").notNull(),
+  queue_no: bigserial("queue_no", { mode: "bigint" }).notNull(),
+});
+export const attendance_records = pgTable("attendance_records", {
+  id: uuid("id").defaultRandom().primaryKey(),
+  created_at: timestamp("created_at", { withTimezone: true })
+    .notNull()
+    .defaultNow(),
+  booking_id: uuid("booking_id").notNull(),
+  status: text("status").notNull(),
+  checked_by: uuid("checked_by").notNull(),
+});
+export const card_ledger = pgTable("card_ledger", {
+  id: uuid("id").defaultRandom().primaryKey(),
+  created_at: timestamp("created_at", { withTimezone: true })
+    .notNull()
+    .defaultNow(),
+  card_id: uuid("card_id").notNull(),
+  sequence_no: bigint("sequence_no", { mode: "bigint" }).notNull(),
+  previous_hash: text("previous_hash").notNull(),
+  entry_hash: text("entry_hash").notNull(),
+  event_type: text("event_type").notNull(),
+  available_points_delta: bigint("available_points_delta", {
+    mode: "bigint",
+  }).notNull(),
+  reserved_points_delta: bigint("reserved_points_delta", {
+    mode: "bigint",
+  }).notNull(),
+  available_value_delta_minor: bigint("available_value_delta_minor", {
+    mode: "bigint",
+  }).notNull(),
+  reserved_value_delta_minor: bigint("reserved_value_delta_minor", {
+    mode: "bigint",
+  }).notNull(),
+  allocation_id: uuid("allocation_id"),
+  reversal_of_id: uuid("reversal_of_id"),
+  actor_id: uuid("actor_id").notNull(),
+  reason: text("reason").notNull(),
+});
+export const financial_accounts = pgTable("financial_accounts", {
+  id: uuid("id").defaultRandom().primaryKey(),
+  created_at: timestamp("created_at", { withTimezone: true })
+    .notNull()
+    .defaultNow(),
+  code: text("code").notNull(),
+});
+export const accounting_periods = pgTable("accounting_periods", {
+  id: uuid("id").defaultRandom().primaryKey(),
+  created_at: timestamp("created_at", { withTimezone: true })
+    .notNull()
+    .defaultNow(),
+  period_start: date("period_start").notNull(),
+  period_end: date("period_end").notNull(),
+  status: text("status").notNull(),
+  closed_by: uuid("closed_by"),
+});
+const xid8 = customType<{ data: string }>({ dataType: () => "xid8" });
+export const journal_entries = pgTable("journal_entries", {
+  posting_tx: xid8("posting_tx"),
+  id: uuid("id").defaultRandom().primaryKey(),
+  created_at: timestamp("created_at", { withTimezone: true })
+    .notNull()
+    .defaultNow(),
+  kind: text("kind").notNull(),
+  source_id: uuid("source_id").notNull(),
+  posting_date: date("posting_date").notNull(),
+});
+export const journal_lines = pgTable("journal_lines", {
+  id: uuid("id").defaultRandom().primaryKey(),
+  created_at: timestamp("created_at", { withTimezone: true })
+    .notNull()
+    .defaultNow(),
+  entry_id: uuid("entry_id").notNull(),
+  account: text("account").notNull(),
+  debit_minor: bigint("debit_minor", { mode: "bigint" }).notNull(),
+  credit_minor: bigint("credit_minor", { mode: "bigint" }).notNull(),
+});
+export const teacher_pay_rules = pgTable("teacher_pay_rules", {
+  id: uuid("id").defaultRandom().primaryKey(),
+  created_at: timestamp("created_at", { withTimezone: true })
+    .notNull()
+    .defaultNow(),
+  teacher_id: uuid("teacher_id").notNull(),
+  course_id: uuid("course_id"),
+  category: text("category"),
+  rule_type: text("rule_type").notNull(),
+  rate_minor: bigint("rate_minor", { mode: "bigint" }).notNull(),
+  extra_minor: bigint("extra_minor", { mode: "bigint" }).notNull(),
+  threshold: integer("threshold").notNull(),
+  share_bps: integer("share_bps").notNull(),
+  pay_no_show: boolean("pay_no_show").notNull(),
+  active: boolean("active").notNull(),
+});
+export const teacher_pay_tiers = pgTable("teacher_pay_tiers", {
+  id: uuid("id").defaultRandom().primaryKey(),
+  created_at: timestamp("created_at", { withTimezone: true })
+    .notNull()
+    .defaultNow(),
+  rule_id: uuid("rule_id").notNull(),
+  min_people: integer("min_people").notNull(),
+  amount_minor: bigint("amount_minor", { mode: "bigint" }).notNull(),
+});
+export const teacher_salary_contracts = pgTable("teacher_salary_contracts", {
+  id: uuid("id").defaultRandom().primaryKey(),
+  created_at: timestamp("created_at", { withTimezone: true })
+    .notNull()
+    .defaultNow(),
+  rule_id: uuid("rule_id").notNull(),
+  teacher_id: uuid("teacher_id").notNull(),
+  base_minor: bigint("base_minor", { mode: "bigint" }).notNull(),
+});
+export const session_pay_snapshots = pgTable("session_pay_snapshots", {
+  id: uuid("id").defaultRandom().primaryKey(),
+  created_at: timestamp("created_at", { withTimezone: true })
+    .notNull()
+    .defaultNow(),
+  session_id: uuid("session_id").notNull(),
+  teacher_id: uuid("teacher_id").notNull(),
+  minutes: integer("minutes").notNull(),
+  people: integer("people").notNull(),
+  points: bigint("points", { mode: "bigint" }).notNull(),
+  revenue_minor: bigint("revenue_minor", { mode: "bigint" }).notNull(),
+  rule_snapshot: jsonb("rule_snapshot").notNull(),
+  amount_minor: bigint("amount_minor", { mode: "bigint" }).notNull(),
+});
+export const payroll_runs = pgTable("payroll_runs", {
+  id: uuid("id").defaultRandom().primaryKey(),
+  created_at: timestamp("created_at", { withTimezone: true })
+    .notNull()
+    .defaultNow(),
+  period_start: date("period_start").notNull(),
+  period_end: date("period_end").notNull(),
+  status: text("status").notNull(),
+  revision: integer("revision").notNull(),
+});
+export const payroll_statements = pgTable("payroll_statements", {
+  id: uuid("id").defaultRandom().primaryKey(),
+  created_at: timestamp("created_at", { withTimezone: true })
+    .notNull()
+    .defaultNow(),
+  run_id: uuid("run_id").notNull(),
+  teacher_id: uuid("teacher_id").notNull(),
+  revision: integer("revision").notNull(),
+  net_minor: bigint("net_minor", { mode: "bigint" }).notNull(),
+});
+export const payroll_adjustments = pgTable("payroll_adjustments", {
+  id: uuid("id").defaultRandom().primaryKey(),
+  created_at: timestamp("created_at", { withTimezone: true })
+    .notNull()
+    .defaultNow(),
+  run_id: uuid("run_id").notNull(),
+  teacher_id: uuid("teacher_id").notNull(),
+  amount_minor: bigint("amount_minor", { mode: "bigint" }).notNull(),
+  reason: text("reason").notNull(),
+});
+export const payroll_items = pgTable("payroll_items", {
+  id: uuid("id").defaultRandom().primaryKey(),
+  created_at: timestamp("created_at", { withTimezone: true })
+    .notNull()
+    .defaultNow(),
+  statement_id: uuid("statement_id").notNull(),
+  item_type: text("item_type").notNull(),
+  source_id: uuid("source_id").notNull(),
+  amount_minor: bigint("amount_minor", { mode: "bigint" }).notNull(),
+  detail: jsonb("detail").notNull(),
+});
+export const payroll_payments = pgTable("payroll_payments", {
+  id: uuid("id").defaultRandom().primaryKey(),
+  created_at: timestamp("created_at", { withTimezone: true })
+    .notNull()
+    .defaultNow(),
+  statement_id: uuid("statement_id").notNull(),
+  amount_minor: bigint("amount_minor", { mode: "bigint" }).notNull(),
+  reference: text("reference").notNull(),
+  paid_at: timestamp("paid_at", { withTimezone: true }).notNull(),
+  note: text("note").notNull(),
+});
+export const reconciliation_runs = pgTable("reconciliation_runs", {
+  id: uuid("id").defaultRandom().primaryKey(),
+  created_at: timestamp("created_at", { withTimezone: true })
+    .notNull()
+    .defaultNow(),
+  result: text("result").notNull(),
+  summary: jsonb("summary").notNull(),
+});
+export const reconciliation_issues = pgTable("reconciliation_issues", {
+  id: uuid("id").defaultRandom().primaryKey(),
+  created_at: timestamp("created_at", { withTimezone: true })
+    .notNull()
+    .defaultNow(),
+  run_id: uuid("run_id").notNull(),
+  rule_code: text("rule_code").notNull(),
+  entity_id: text("entity_id").notNull(),
+  details: jsonb("details").notNull(),
+});
+export const audit_logs = pgTable("audit_logs", {
+  id: uuid("id").defaultRandom().primaryKey(),
+  created_at: timestamp("created_at", { withTimezone: true })
+    .notNull()
+    .defaultNow(),
+  seq: bigserial("seq", { mode: "bigint" }).notNull(),
+  actor_id: uuid("actor_id"),
+  action: text("action").notNull(),
+  ip: text("ip").notNull(),
+  reason: text("reason").notNull(),
+  detail: jsonb("detail").notNull(),
+  epoch: bigint("epoch", { mode: "bigint" }).notNull(),
+});
+export const idempotency_keys = pgTable("idempotency_keys", {
+  id: uuid("id").defaultRandom().primaryKey(),
+  created_at: timestamp("created_at", { withTimezone: true })
+    .notNull()
+    .defaultNow(),
+  actor_id: uuid("actor_id").notNull(),
+  key: text("key").notNull(),
+  request_hash: text("request_hash").notNull(),
+  response: jsonb("response").notNull(),
+});
+export const write_leases = pgTable("write_leases", {
+  id: uuid("id").defaultRandom().primaryKey(),
+  created_at: timestamp("created_at", { withTimezone: true })
+    .notNull()
+    .defaultNow(),
+  scope: text("scope").notNull(),
+  holder_node_id: text("holder_node_id").notNull(),
+  epoch: bigint("epoch", { mode: "bigint" }).notNull(),
+  lease_until: timestamp("lease_until", { withTimezone: true }).notNull(),
+  state: text("state").notNull(),
+});

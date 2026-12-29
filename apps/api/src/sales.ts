@@ -1,0 +1,274 @@
+import { parse } from "csv-parse/sync";
+import { twqr } from "@booking/shared";
+import {
+  z,
+  empty,
+  str,
+  id,
+  time,
+  date,
+  pos,
+  digest,
+  ensure,
+  fail,
+  ledger,
+  journal,
+  type Route,
+  type Ctx,
+  type Sql,
+} from "./core.ts";
+import { validity } from "./cards.ts";
+export const csv = z.strictObject({
+  csv: z.string().min(1),
+  mapping: z.record(z.string(), str).default({}),
+});
+export function read(input: z.infer<typeof csv>) {
+  const rows: Record<string, string>[] = parse(input.csv, {
+    bom: true,
+    columns: (h: string[]) => {
+      ensure(new Set(h).size === h.length && !h.includes("__proto__"));
+      return h;
+    },
+    skip_empty_lines: true,
+    trim: true,
+    max_record_size: 65536,
+  });
+  ensure(rows.length > 0 && rows.length <= 5000);
+  return rows.map((r) =>
+    Object.fromEntries(
+      Object.keys(input.mapping).length
+        ? Object.entries(input.mapping).map(([k, h]) => [k, r[h]])
+        : Object.entries(r),
+    ),
+  );
+}
+function bank() {
+  const { BANK_CODE: b, BANK_ACCOUNT: a } = process.env;
+  return b && a
+    ? { code: b, account: a, key: b + "-" + a.padStart(16, "0") }
+    : null;
+}
+async function settle(
+  c: Ctx,
+  order: string,
+  reference: string,
+  entry?: string,
+) {
+  const { s } = c;
+  const o = await s.one(
+    "select o.*,i.plan_snapshot p,i.id item_id from orders o join order_items i on i.order_id=o.id where o.id=$1 for update of o",
+    order,
+  );
+  ensure(o.status !== "FULFILLED", "ALREADY_PAID");
+  ensure(
+    o.status === (entry ? "PENDING_REVIEW" : "PENDING_PAYMENT"),
+    "PAYMENT_METHOD_CHANGED",
+  );
+  const p = o.p;
+  const payment = await s.insert("payments", {
+    order_id: o.id,
+    amount_minor: o.total_minor,
+    method: entry ? "BANK" : "CASH",
+    reference,
+    actor_id: c.u.id,
+  });
+  if (entry)
+    await s.one(
+      "update bank_statement_entries set status='MATCHED',matched_payment_id=$2 where id=$1 and status='UNMATCHED' and amount_minor=$3 and bank_account_id=$4 returning id",
+      entry,
+      payment.id,
+      o.total_minor,
+      o.bank_account_id,
+    );
+  const first = p.activation_mode === "ON_FIRST_SESSION",
+    now = new Date();
+  const v = first
+    ? {
+        activate_by: validity({ valid_days: p.activation_days }, now)
+          .expires_at,
+      }
+    : validity(p, now);
+  if ("expires_at" in v) ensure(new Date(v.expires_at) >= now, "EXPIRED_PLAN");
+  const card = await s.insert("student_cards", {
+    student_id: o.student_id,
+    order_item_id: o.item_id,
+    original_points: p.grant_points,
+    paid_amount_minor: o.total_minor,
+    plan_snapshot: p,
+    status: first ? "PENDING_ACTIVATION" : "ACTIVE",
+    ...v,
+  });
+  await s.insert("card_value_lots", {
+    card_id: card.id,
+    unit_price_num: o.total_minor,
+    unit_price_den: p.grant_points,
+  });
+  await ledger(
+    c,
+    card.id,
+    "PURCHASE_CREDIT",
+    BigInt(p.grant_points),
+    BigInt(o.total_minor),
+  );
+  await journal(
+    s,
+    "SALE",
+    payment.id,
+    payment.method,
+    "AVAILABLE",
+    BigInt(o.total_minor),
+  );
+  await s.rows("update orders set status='FULFILLED' where id=$1", order);
+  return { order_id: order, card_id: card.id, payment_id: payment.id };
+}
+async function matches(s: Sql) {
+  return s.rows(`with candidates as (
+ select e.*,array(select id from orders o where o.bank_account_id=e.bank_account_id and o.status='PENDING_REVIEW' and o.total_minor=e.amount_minor) all_ids,
+ array(select id from orders o where o.bank_account_id=e.bank_account_id and o.status='PENDING_REVIEW' and o.total_minor=e.amount_minor and o.last5=e.last5 and abs((o.transfer_at at time zone 'Asia/Taipei')::date-e.tx_date)<=1) exact_ids,
+ count(*) over(partition by bank_account_id,amount_minor,last5) n
+ from bank_statement_entries e where status='UNMATCHED')
+ select *,case when cardinality(all_ids)=0 then 'RED_UNMATCHED'
+ when cardinality(exact_ids)=1 and n=1 then 'GREEN_EXACT' else 'YELLOW_AMBIGUOUS' end classification,
+ case when cardinality(exact_ids)=1 and n=1 then exact_ids else all_ids end candidate_ids from candidates order by created_at`);
+}
+async function lockBank(s: Sql) {
+  await s.rows("select pg_advisory_xact_lock(82008)");
+}
+const last = z.string().regex(/^\d{5}$/);
+export function sales(route: Route) {
+  route(
+    "POST",
+    "/orders",
+    "STUDENT",
+    z.strictObject({ plan_id: id }),
+    async ({ s, u }, b) => {
+      const p = await s.one(
+          "select * from card_plans where id=$1 and active",
+          b.plan_id,
+        ),
+        a = bank();
+      const o = await s.insert("orders", {
+        student_id: u.student_id,
+        total_minor: p.price_minor,
+        bank_account_id: a?.key,
+      });
+      await s.insert("order_items", {
+        order_id: o.id,
+        plan_id: p.id,
+        plan_snapshot: p,
+      });
+      return {
+        ...o,
+        twqr: a ? twqr(a.code, a.account, BigInt(o.total_minor)) : null,
+      };
+    },
+  );
+  route("GET", "/me/orders", "STUDENT", empty, async ({ s, u }) =>
+    s.rows(
+      "select * from orders where student_id=$1 order by created_at desc",
+      u.student_id,
+    ),
+  );
+  route("GET", "/admin/orders", "ADMIN", empty, async ({ s }) =>
+    s.rows("select * from orders order by created_at desc"),
+  );
+  route(
+    "POST",
+    "/orders/:id/payment-proof",
+    "STUDENT",
+    z.strictObject({ last5: last, transfer_at: time }),
+    async ({ s, u, ref }, b) => {
+      await lockBank(s);
+      return s.one(
+        "update orders set status='PENDING_REVIEW',last5=$3,transfer_at=$4 where id=$1 and student_id=$2 and status='PENDING_PAYMENT' and bank_account_id is not null returning *",
+        ref,
+        u.student_id,
+        b.last5,
+        b.transfer_at,
+      );
+    },
+  );
+  route(
+    "POST",
+    "/admin/orders/:id/confirm-payment",
+    "FINANCE",
+    z.strictObject({ reference: str, reason: str }),
+    async (c, b) => {
+      await lockBank(c.s);
+      return settle(c, c.ref, "cash:" + b.reference);
+    },
+  );
+  const base = "/admin/bank";
+  route("POST", base + "/import", "FINANCE", csv, async ({ s }, b) => {
+    const a = bank() ?? fail("INVALID", 400, "Bank not configured");
+    await lockBank(s);
+    const rows = read(b);
+    let inserted = 0;
+    for (const raw of rows) {
+      const r = z
+        .object({
+          tx_date: date,
+          amount_minor: pos,
+          reference: str,
+          last5: z.union([last, z.literal("")]).optional(),
+        })
+        .parse(raw);
+      const fp = digest(r.reference);
+      const x = await s.maybe(
+        "insert into bank_statement_entries(bank_account_id,tx_date,tx_fingerprint,amount_minor,last5,reference) values($1,$2,$3,$4,$5,$6) on conflict do nothing returning id",
+        a.key,
+        r.tx_date,
+        fp,
+        r.amount_minor,
+        r.last5 || null,
+        r.reference,
+      );
+      if (x) inserted++;
+      else
+        ensure(
+          await s.maybe(
+            "select from bank_statement_entries where bank_account_id=$1 and tx_date=$2 and tx_fingerprint=$3 and amount_minor=$4 and last5 is not distinct from $5",
+            a.key,
+            r.tx_date,
+            fp,
+            r.amount_minor,
+            r.last5 || null,
+          ),
+          "BANK_CONFLICT",
+        );
+    }
+    return {
+      inserted,
+      duplicates: rows.length - inserted,
+      matches: await matches(s),
+    };
+  });
+  route("GET", base + "/matches", "ADMIN", empty, async ({ s }) => matches(s));
+  route(
+    "POST",
+    base + "/settle-green",
+    "FINANCE",
+    z.strictObject({ entry_ids: z.array(id).min(1).max(200) }),
+    async (c, b) => {
+      await lockBank(c.s);
+      const all = await matches(c.s),
+        results = [];
+      for (const eid of b.entry_ids) {
+        const row = all.find((x) => x.id === eid);
+        ensure(row?.classification === "GREEN_EXACT", "NOT_GREEN");
+        results.push(await settle(c, row.exact_ids[0], "bank:" + eid, eid));
+      }
+      return results;
+    },
+  );
+  route(
+    "POST",
+    base + "/:id/match",
+    "FINANCE",
+    z.strictObject({ order_id: id, reason: str }),
+    async (c, b) => {
+      await lockBank(c.s);
+      return settle(c, b.order_id, "bank:" + c.ref, c.ref);
+    },
+  );
+}

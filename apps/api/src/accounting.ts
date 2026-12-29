@@ -1,0 +1,166 @@
+import {
+  z,
+  empty,
+  id,
+  date,
+  ensure,
+  tx,
+  epoch,
+  type Sql,
+  type Route,
+  type Ctx,
+} from "./core.ts";
+import { expire } from "./cards.ts";
+// All checks run under one PostgreSQL snapshot. Amounts never pass through JS Number.
+const rules = {
+  CARD_BALANCE: `select c.id from student_cards c left join card_ledger l on l.card_id=c.id group by c.id
+having c.balance_points<>coalesce(sum(l.available_points_delta),0) or c.reserved_points<>coalesce(sum(l.reserved_points_delta),0)
+or c.available_value_minor<>coalesce(sum(l.available_value_delta_minor),0) or c.reserved_value_minor<>coalesce(sum(l.reserved_value_delta_minor),0)`,
+  BOOKING: `select b.id from bookings b left join booking_card_allocations a on a.booking_id=b.id group by b.id having b.points_charged<>coalesce(sum(a.points),0) or b.value_charged_minor<>coalesce(sum(a.amount_minor),0)
+union select a.id from booking_card_allocations a join bookings b on b.id=a.booking_id join student_cards c on c.id=a.card_id left join card_ledger l on l.allocation_id=a.id
+group by a.id,b.id,c.id having c.student_id<>b.student_id or count(*) filter(where l.event_type in ('BOOKING_DEBIT','MIGRATION_OPENING_RESERVED'))<>1
+or bool_or(l.card_id<>a.card_id) or max(l.reserved_points_delta)<>a.points or max(l.reserved_value_delta_minor)<>a.amount_minor
+or sum(l.reserved_points_delta)<>case when b.status='CONFIRMED' then a.points else 0 end
+or sum(l.reserved_value_delta_minor)<>case when b.status='CONFIRMED' then a.amount_minor else 0 end
+union select s.id from class_sessions s where booked_count<>(select count(*) from bookings b where b.session_id=s.id and b.status in ('CONFIRMED','ATTENDED','NO_SHOW'))`,
+  DEFERRED: `with total as (select coalesce(sum(available_value_minor),0) available,coalesce(sum(reserved_value_minor),0) reserved from student_cards),
+j as (select coalesce(sum(credit_minor-debit_minor) filter(where account='AVAILABLE'),0) available,coalesce(sum(credit_minor-debit_minor) filter(where account='RESERVED'),0) reserved from journal_lines)
+select 'deferred' id,total.available::text cards_available,total.reserved::text cards_reserved,j.available::text book_available,j.reserved::text book_reserved from total,j where total.available<>j.available or total.reserved<>j.reserved
+union all select b.id::text,null,null,null,null from bookings b where b.status in ('ATTENDED','NO_SHOW','LATE_CANCEL') and b.value_charged_minor<>coalesce((select sum(credit_minor) from journal_lines l join journal_entries e on e.id=l.entry_id where e.source_id=b.id and l.account='REVENUE'),0)
+union all select e.id::text,null,null,null,null from journal_entries e left join journal_lines l on e.id=l.entry_id group by e.id having sum(debit_minor) is distinct from sum(credit_minor) or count(l.id)<2`,
+  ORDER_BANK: `select o.id from orders o left join order_items i on i.order_id=o.id left join payments p on p.order_id=o.id left join student_cards c on c.order_item_id=i.id left join bank_statement_entries b on b.matched_payment_id=p.id
+where i.id is null or (o.status='FULFILLED')<>(p.id is not null) or (p.id is null)<>(c.id is null)
+or p.amount_minor<>o.total_minor or c.student_id<>o.student_id or c.paid_amount_minor<>p.amount_minor
+or (p.method='BANK')<>(b.id is not null) or b.amount_minor<>p.amount_minor or b.bank_account_id<>o.bank_account_id
+or (c.id is not null and not exists(select from card_ledger where card_id=c.id and event_type='PURCHASE_CREDIT' and available_value_delta_minor=p.amount_minor))
+or (p.id is not null and not exists(select from journal_entries e join journal_lines l on l.entry_id=e.id where e.kind='SALE' and e.source_id=p.id and l.account=p.method and l.debit_minor=p.amount_minor))
+or (select coalesce(sum(amount_minor),0) from refunds where payment_id=p.id)>p.amount_minor`,
+  PAYROLL: `select a.id from class_sessions a left join session_pay_snapshots p on p.session_id=a.id
+where (a.status='COMPLETED')<>(p.id is not null) or a.actual_teacher_id<>p.teacher_id
+union select p.id from session_pay_snapshots p join class_sessions a on a.id=p.session_id join payroll_runs r on (a.starts_at at time zone 'Asia/Taipei')::date>=r.period_start and (a.starts_at at time zone 'Asia/Taipei')::date<r.period_end
+left join payroll_statements t on t.run_id=r.id and t.revision=r.revision and t.teacher_id=p.teacher_id
+left join payroll_items i on i.statement_id=t.id and i.source_id=p.id and i.item_type='SESSION'
+where r.status<>'DRAFT' and (i.id is null or i.amount_minor<>p.amount_minor)
+union select t.id from payroll_statements t join payroll_runs r on r.id=t.run_id and r.revision=t.revision left join payroll_payments pp on pp.statement_id=t.id
+where t.net_minor is distinct from (select sum(amount_minor) from payroll_items where statement_id=t.id)
+or (r.status='PAID' and pp.id is null) or pp.amount_minor<>t.net_minor
+union select i.id from payroll_items i join payroll_statements t on t.id=i.statement_id join payroll_runs r on r.id=t.run_id and r.revision=t.revision
+left join session_pay_snapshots p on p.id=i.source_id where i.item_type='SESSION' and (p.id is null or p.teacher_id<>t.teacher_id or i.amount_minor<>p.amount_minor)`,
+  HASH_CHAIN: `select id from (select id,entry_hash,ledger_hash(l) actual,sequence_no,row_number() over w n,previous_hash,lag(entry_hash,1,repeat('0',64)) over w prev from card_ledger l window w as(partition by card_id order by sequence_no)) h where actual<>entry_hash or prev<>previous_hash or sequence_no<>n`,
+};
+export async function check(s: Sql) {
+  const summary: Record<string, number> = {},
+    issues = [];
+  for (const [rule_code, q] of Object.entries(rules)) {
+    const rows = await s.rows(q);
+    summary[rule_code] = rows.length;
+    for (const x of rows)
+      issues.push({ rule_code, entity_id: x.id, details: x });
+  }
+  const run = await s.insert("reconciliation_runs", {
+    summary,
+    result: issues.length ? "FAIL" : "PASS",
+  });
+  for (const i of issues)
+    await s.insert("reconciliation_issues", { run_id: run.id, ...i });
+  return { ...run, issues };
+}
+export function accounting(route: Route) {
+  route(
+    "GET",
+    "/admin/accounting/deferred-revenue",
+    "ADMIN",
+    empty,
+    async ({ s }) =>
+      s.rows(
+        "select id,student_id,status,available_value_minor,reserved_value_minor,available_value_minor+reserved_value_minor total_minor from student_cards where status<>'VOIDED'",
+      ),
+  );
+  route("GET", "/admin/accounting/journals", "ADMIN", empty, async ({ s }) =>
+    s.rows(
+      "select e.*,l.account,l.debit_minor,l.credit_minor from journal_entries e join journal_lines l on l.entry_id=e.id order by e.created_at desc",
+    ),
+  );
+  route("POST", "/admin/reconciliation-runs", "FINANCE", empty, (c) =>
+    check(c.s),
+  );
+  route("GET", "/admin/reconciliation-runs", "ADMIN", empty, (c) =>
+    c.s.rows("select * from reconciliation_runs order by created_at desc"),
+  );
+  route(
+    "GET",
+    "/admin/reconciliation-runs/:id",
+    "ADMIN",
+    empty,
+    async ({ s, ref }) => ({
+      ...(await s.one("select * from reconciliation_runs where id=$1", ref)),
+      issues: await s.rows(
+        "select * from reconciliation_issues where run_id=$1",
+        ref,
+      ),
+    }),
+  );
+  route("GET", "/admin/audit-logs", "ADMIN", empty, (c) =>
+    c.s.rows("select * from audit_logs order by seq desc limit 500"),
+  );
+  route(
+    "POST",
+    "/admin/accounting-periods",
+    "FINANCE",
+    z.strictObject({ period_start: date }),
+    async ({ s }, b) =>
+      s.one(
+        "insert into accounting_periods(period_start,period_end) values($1,$1::date+interval '1 month') returning *",
+        b.period_start,
+      ),
+  );
+  route("GET", "/admin/accounting-periods", "ADMIN", empty, (c) =>
+    c.s.rows("select * from accounting_periods order by period_start desc"),
+  );
+  route(
+    "POST",
+    "/admin/accounting-periods/:id/close",
+    "FINANCE",
+    empty,
+    async ({ s, ref, u }) => {
+      await s.rows("select pg_advisory_xact_lock(47111)");
+      ensure((await check(s)).result === "PASS", "RECONCILIATION_FAILED");
+      return s.one(
+        "update accounting_periods set status='CLOSED',closed_by=$2 where id=$1 and status='OPEN' and period_end<=(now() at time zone 'Asia/Taipei')::date returning *",
+        ref,
+        u.id,
+      );
+    },
+  );
+}
+
+export async function nightly() {
+  await tx(
+    async (s) => {
+      const actor = await s.one(
+        "select id from users where email='system@internal.invalid'",
+      );
+      const n = await expire({ s, u: actor } as Ctx);
+      if (n.expired)
+        await s.insert("audit_logs", {
+          actor_id: actor.id,
+          action: "EXPIRE",
+          ip: "local",
+          reason: "automatic",
+          detail: n,
+          epoch: epoch(),
+        });
+      if (
+        await s.maybe(
+          "insert into job_runs(job_key) values('check-'||(now() at time zone 'Asia/Taipei'-interval '2 hours')::date) on conflict do nothing returning id",
+        )
+      ) {
+        const report = await check(s);
+        if (report.result === "FAIL")
+          console.error("Reconciliation failed", report.id);
+      }
+    },
+    true,
+    true,
+  );
+}

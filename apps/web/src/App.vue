@@ -1,0 +1,91 @@
+<script setup lang="ts">
+import { computed, onMounted, onUnmounted, ref } from 'vue'
+import { RouterLink, RouterView, useRoute } from 'vue-router'
+import { ChevronRight, Menu, WifiOff, X } from 'lucide-vue-next'
+import type { Role } from '@booking/shared'
+import { get, maintenance, resetPreview } from './api/client'
+import { statusLabel } from './lib/format'
+import { navigation } from './lib/navigation'
+import ReauthModal from './components/ReauthModal.vue'
+import { defaultPath } from './lib/state'
+
+const route = useRoute()
+const role = computed(() => route.meta.role as Role | undefined)
+const links = computed(() => role.value ? navigation[role.value] : [])
+const active = computed(() => links.value.find(item => item.path === route.path) ?? links.value[0])
+const drawer = ref(false)
+const demo = import.meta.env.VITE_DEMO_MODE === 'true'
+const icon = import.meta.env.BASE_URL + 'icon.svg'
+const resetDone = ref(false)
+async function reset() {
+  await resetPreview()
+  drawer.value = false
+  resetDone.value = true
+}
+const offline = ref(!navigator.onLine)
+function connectivity() { offline.value = !navigator.onLine }
+let refresh: ReturnType<typeof setInterval>
+onMounted(() => {
+  window.addEventListener('online', connectivity)
+  window.addEventListener('offline', connectivity)
+  refresh = setInterval(async () => {
+    if (!maintenance.value || offline.value) return
+    try { if ((await get<{ ok: boolean }>('/health/writer')).ok) maintenance.value = false } catch { /* keep banner */ }
+  }, 15_000)
+})
+onUnmounted(() => {
+  window.removeEventListener('online', connectivity)
+  window.removeEventListener('offline', connectivity)
+  clearInterval(refresh)
+})
+</script>
+
+<template>
+  <section v-if="demo" class="preview-banner message warning">
+    <span>GitHub Pages 前端預覽模式（瀏覽器記憶體模擬資料，非正式資料庫與帳務系統）</span>
+    <button class="secondary small" @click="reset">重置模擬資料</button>
+    <span v-if="resetDone" role="status">已重置模擬資料。</span>
+  </section>
+  <div v-if="role" class="workspace" :class="{ 'admin-workspace': role === 'ADMIN' }">
+    <div v-if="drawer" class="drawer-shade" @click="drawer = false"></div>
+    <aside v-if="role === 'ADMIN'" class="sidebar" :class="{ open: drawer }" aria-label="管理後台">
+      <div class="sidebar-brand"><RouterLink class="brand" to="/admin" @click="drawer = false"><img :src="icon" alt="" />日常教室</RouterLink><button class="icon-button drawer-close" aria-label="關閉選單" @click="drawer = false"><X /></button></div>
+      <p class="sidebar-label">管理後台</p>
+      <nav class="side-nav">
+        <RouterLink v-for="item in links" :key="item.path" :to="item.path" :class="{ selected: active?.path === item.path }" :aria-current="active?.path === item.path ? 'page' : undefined" @click="drawer = false">
+          <component :is="item.icon" :size="19" />{{ item.name }}<ChevronRight v-if="active?.path === item.path" class="side-arrow" :size="14" />
+        </RouterLink>
+      </nav>
+    </aside>
+    <div class="workspace-body">
+      <header class="topbar">
+        <div class="topbar-inner">
+          <button v-if="role === 'ADMIN'" class="icon-button mobile-menu" :aria-expanded="drawer" aria-label="開啟管理選單" @click="drawer = !drawer"><Menu /></button>
+          <RouterLink v-if="role !== 'ADMIN'" class="brand" :to="links[0].path"><img :src="icon" alt="" />日常教室</RouterLink>
+          <span v-else class="top-location">管理後台 <ChevronRight :size="14" /> {{ active?.name }}</span>
+          <RouterLink class="role-pill" :to="role === 'ADMIN' ? '/admin/account' : links[4].path">{{ statusLabel(role) }}視角</RouterLink>
+        </div>
+      </header>
+      <main class="content">
+        <p v-if="offline" class="message warning connection" role="status"><WifiOff :size="18" />目前離線。請恢復網路後再查詢或送出操作。</p>
+        <p v-if="maintenance" class="message warning connection" role="alert">系統正在唯讀維護。請在恢復寫入後，以相同資料重試未確認操作。</p>
+        <RouterView :key="route.path" />
+      </main>
+      <nav v-if="role !== 'ADMIN'" class="bottom-nav" aria-label="主要導覽">
+        <RouterLink v-for="item in links" :key="item.path" :to="item.path" :class="{ selected: active?.path === item.path }" :aria-current="active?.path === item.path ? 'page' : undefined"><component :is="item.icon" :size="21" /><span>{{ item.name }}</span></RouterLink>
+      </nav>
+    </div>
+  </div>
+  <main v-else class="auth-shell">
+    <RouterLink class="brand" :to="defaultPath()"><img :src="icon" alt="" />日常教室</RouterLink>
+    <p v-if="offline" class="message warning" role="status">目前離線，請恢復網路後再登入。</p>
+    <p v-if="maintenance" class="message warning" role="alert">系統正在唯讀維護，請稍後再試。</p>
+    <RouterView v-if="route.matched.length" :key="route.path" />
+    <p v-else class="quiet" role="status">正在確認登入狀態…</p>
+  </main>
+  <ReauthModal />
+</template>
+
+<style scoped>
+.preview-banner { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .5rem 1rem; border-radius: 0; }
+</style>

@@ -1,0 +1,376 @@
+import { allocate } from "@booking/shared";
+import {
+  z,
+  id,
+  str,
+  empty,
+  owned,
+  ensure,
+  fail,
+  Failure,
+  journal,
+  ledger,
+  openDate,
+  type Ctx,
+  type Route,
+} from "./core.ts";
+import { validity, expire, cards } from "./cards.ts";
+import { snapshot } from "./payroll.ts";
+async function session(c: Ctx, sid: string) {
+  return c.s.one(
+    `select a.*,coalesce(a.points_cost_override,p.points_cost,k.points_cost) cost,k.category,
+ starts_at-a.cancel_hours*interval '1 hour' deadline from class_sessions a join courses k on k.id=a.course_id
+ left join course_price_rules p on p.course_id=k.id and p.teacher_id=a.scheduled_teacher_id
+ where a.id=$1 and a.status='PUBLISHED' for update of a`,
+    sid,
+  );
+}
+async function reserve(c: Ctx, a: any, student: string, preview = false) {
+  const { s } = c;
+  if (a.booked_count >= a.capacity) fail("FULL");
+  ensure(a.starts_at > new Date(), "STARTED");
+  await s.one("select id from students where id=$1 for update", student);
+  ensure(
+    !(await s.maybe(
+      "select from bookings where student_id=$1 and status='CONFIRMED' and tstzrange(starts_at,ends_at)&&tstzrange($2,$3)",
+      student,
+      a.starts_at,
+      a.ends_at,
+    )),
+    "OVERLAP",
+  );
+  const list = await s.rows(
+    "select * from student_cards where student_id=$1 and status in ('ACTIVE','PENDING_ACTIVATION') and balance_points>0 order by id for update",
+    student,
+  );
+  const valid = list
+    .map((x) =>
+      x.status === "PENDING_ACTIVATION"
+        ? { ...x, ...validity(x.plan_snapshot, a.starts_at) }
+        : x,
+    )
+    .filter(
+      (x) =>
+        (!x.plan_snapshot.category ||
+          x.plan_snapshot.category === a.category) &&
+        x.valid_from <= a.starts_at &&
+        a.starts_at <= x.expires_at &&
+        (x.status === "ACTIVE" || a.starts_at <= x.activate_by),
+    )
+    .sort(
+      (x, y) =>
+        x.expires_at - y.expires_at ||
+        (y.plan_snapshot.category ? 1 : 0) -
+          (x.plan_snapshot.category ? 1 : 0) ||
+        x.purchased_at - y.purchased_at ||
+        x.id.localeCompare(y.id),
+    );
+  let needed = BigInt(a.cost),
+    total = 0n;
+  const allocations = [];
+  for (const x of valid) {
+    const balance = BigInt(x.balance_points),
+      take = needed < balance ? needed : balance;
+    const amount = allocate(BigInt(x.available_value_minor), take, balance);
+    allocations.push({
+      card_id: x.id,
+      points: take,
+      amount_minor: amount,
+      remaining_points: balance - take,
+      valid_from: x.valid_from,
+      expires_at: x.expires_at,
+      activate: x.status === "PENDING_ACTIVATION",
+    });
+    total += amount;
+    needed -= take;
+    if (!needed) break;
+  }
+  if (needed) fail("INSUFFICIENT_POINTS");
+  const data = {
+    session_id: a.id,
+    student_id: student,
+    starts_at: a.starts_at,
+    ends_at: a.ends_at,
+    free_cancel_until: a.deadline,
+    points_charged: a.cost,
+    value_charged_minor: total,
+  };
+  if (preview) return { ...data, allocations };
+  const b = await s.insert("bookings", data);
+  for (const x of allocations) {
+    if (x.activate)
+      await s.rows(
+        "update student_cards set status='ACTIVE',valid_from=$2,expires_at=$3 where id=$1",
+        x.card_id,
+        x.valid_from,
+        x.expires_at,
+      );
+    const d = await s.insert("booking_card_allocations", {
+      booking_id: b.id,
+      card_id: x.card_id,
+      points: x.points,
+      amount_minor: x.amount_minor,
+    });
+    await ledger(
+      c,
+      x.card_id,
+      "BOOKING_DEBIT",
+      -x.points,
+      -x.amount_minor,
+      x.points,
+      x.amount_minor,
+      d.id,
+    );
+  }
+  await journal(s, "BOOK", b.id, "AVAILABLE", "RESERVED", total);
+  await s.one(
+    "update class_sessions set booked_count=booked_count+1 where id=$1 and booked_count<capacity returning id",
+    a.id,
+  );
+  await s.rows(
+    "update waitlist_entries set status='PROMOTED' where session_id=$1 and student_id=$2 and status='WAITING'",
+    a.id,
+    student,
+  );
+  return { ...b, allocations };
+}
+async function settle(c: Ctx, b: any, status: string) {
+  const { s } = c,
+    refund = status === "CANCELLED";
+  const splits = await s.rows(
+    "select * from booking_card_allocations where booking_id=$1 order by card_id",
+    b.id,
+  );
+  for (const d of splits) {
+    const p = BigInt(d.points),
+      v = BigInt(d.amount_minor);
+    if (refund) await expire(c, d.card_id);
+    const card = await s.one(
+      "select * from student_cards where id=$1 for update",
+      d.card_id,
+    );
+    await ledger(
+      c,
+      d.card_id,
+      refund ? "BOOKING_REFUND" : status + "_SETTLE",
+      refund ? p : 0n,
+      refund ? v : 0n,
+      -p,
+      -v,
+      d.id,
+    );
+    if (refund && card.status === "EXPIRED") {
+      const e = await ledger(
+        c,
+        d.card_id,
+        "EXPIRE_RETURNED",
+        -p,
+        -v,
+        0n,
+        0n,
+        d.id,
+      );
+      await journal(s, "EXPIRY", e.id, "AVAILABLE", "EXPIRY_HOLD", v);
+    }
+  }
+  await journal(
+    s,
+    status,
+    b.id,
+    "RESERVED",
+    refund ? "AVAILABLE" : "REVENUE",
+    BigInt(b.value_charged_minor),
+  );
+  return s.one(
+    "update bookings set status=$2 where id=$1 and status='CONFIRMED' returning *",
+    b.id,
+    status,
+  );
+}
+async function promote(c: Ctx, a: any) {
+  if (a.deadline <= new Date()) return;
+  const queue = await c.s.rows(
+    "select * from waitlist_entries where session_id=$1 and status='WAITING' order by queue_no for update",
+    a.id,
+  );
+  for (const w of queue) {
+    await c.s.rows("savepoint try_wait");
+    try {
+      await reserve(c, a, w.student_id);
+      return;
+    } catch (e) {
+      if (!(
+        e instanceof Failure &&
+        ["INSUFFICIENT_POINTS", "CONFLICT"].includes(e.code)
+      ))
+        throw e;
+      await c.s.rows("rollback to try_wait");
+      await c.s.rows(
+        "update waitlist_entries set status='SKIPPED' where id=$1",
+        w.id,
+      );
+    }
+  }
+}
+export function bookings(route: Route) {
+  cards(route);
+  const req = z.strictObject({ session_id: id });
+  for (const path of ["/bookings", "/bookings/preview"])
+    route("POST", path, "STUDENT", req, async (c, b) =>
+      reserve(
+        c,
+        await session(c, b.session_id),
+        c.u.student_id!,
+        path.endsWith("preview"),
+      ),
+    );
+  route("GET", "/me/bookings", "STUDENT", empty, async ({ s, u }) =>
+    s.rows(
+      "select * from bookings where student_id=$1 and status<>'VOIDED' order by starts_at desc",
+      u.student_id,
+    ),
+  );
+  route("POST", "/sessions/:id/waitlist", "STUDENT", empty, async (c) => {
+    const a = await session(c, c.ref);
+    ensure(
+      a.booked_count === a.capacity &&
+        a.deadline > new Date() &&
+        !(await c.s.maybe(
+          "select from bookings where session_id=$1 and student_id=$2 and status='CONFIRMED'",
+          a.id,
+          c.u.student_id,
+        )),
+    );
+    return c.s.insert("waitlist_entries", {
+      session_id: c.ref,
+      student_id: c.u.student_id,
+    });
+  });
+  route("GET", "/me/waitlist", "STUDENT", empty, async ({ s, u }) =>
+    s.rows("select * from waitlist_entries where student_id=$1", u.student_id),
+  );
+  route("DELETE", "/waitlist/:id", "STUDENT", empty, async ({ s, u, ref }) =>
+    s.one(
+      "update waitlist_entries set status='CANCELLED' where id=$1 and student_id=$2 and status='WAITING' returning *",
+      ref,
+      u.student_id,
+    ),
+  );
+  route("POST", "/bookings/:id/cancel", "STUDENT", empty, async (c) => {
+    const { s, u, ref } = c;
+    const a = await session(
+      c,
+      (
+        await s.one(
+          "select session_id from bookings where id=$1 and student_id=$2",
+          ref,
+          u.student_id,
+        )
+      ).session_id,
+    );
+    const b = await s.one(
+      "select * from bookings where id=$1 and status='CONFIRMED' for update",
+      ref,
+    );
+    ensure(a.starts_at > new Date());
+    const out = await settle(
+      c,
+      b,
+      new Date() <= b.free_cancel_until ? "CANCELLED" : "LATE_CANCEL",
+    );
+    await s.rows(
+      "update class_sessions set booked_count=booked_count-1 where id=$1",
+      a.id,
+    );
+    a.booked_count--;
+    await promote(c, a);
+    return out;
+  });
+  route(
+    "POST",
+    "/admin/sessions/:id/cancel",
+    "FINANCE",
+    z.strictObject({ reason: str }),
+    async (c) => {
+      const a = await session(c, c.ref);
+      await openDate(c.s, a.starts_at);
+      ensure(
+        !(await c.s.maybe(
+          "select from attendance_records x join bookings b on x.booking_id=b.id where b.session_id=$1",
+          a.id,
+        )),
+      );
+      for (const b of await c.s.rows(
+        "select * from bookings where session_id=$1 and status='CONFIRMED' order by student_id for update",
+        a.id,
+      ))
+        await settle(c, b, "CANCELLED");
+      await c.s.rows(
+        "update waitlist_entries set status='CANCELLED' where session_id=$1 and status='WAITING'",
+        a.id,
+      );
+      return c.s.one(
+        "update class_sessions set status='CANCELLED',booked_count=0 where id=$1 returning *",
+        a.id,
+      );
+    },
+  );
+
+  const base = "/teachers/me/sessions/:id";
+  route("GET", base + "/students", "TEACHER", empty, async ({ s, u, ref }) =>
+    s.rows(
+      "select b.id booking_id,d.name,r.status from class_sessions a join bookings b on b.session_id=a.id join students d on d.id=b.student_id left join attendance_records r on r.booking_id=b.id where a.id=$1 and a.actual_teacher_id=$2 and b.status in ('CONFIRMED','ATTENDED','NO_SHOW')",
+      ref,
+      u.teacher_id,
+    ),
+  );
+  route(
+    "POST",
+    base + "/attendance",
+    "TEACHER",
+    z.strictObject({
+      records: z
+        .array(
+          z.strictObject({
+            booking_id: id,
+            status: z.enum(["ATTENDED", "NO_SHOW"]),
+          }),
+        )
+        .min(1),
+    }),
+    async (c, b) => {
+      const a = await session(c, c.ref);
+      owned(a.actual_teacher_id === c.u.teacher_id);
+      ensure(a.starts_at <= new Date());
+      await openDate(c.s, a.starts_at);
+      for (const x of b.records) {
+        await c.s.one(
+          "select from bookings where id=$1 and session_id=$2 and status='CONFIRMED'",
+          x.booking_id,
+          a.id,
+        );
+        await c.s.insert("attendance_records", { ...x, checked_by: c.u.id });
+      }
+      return { count: b.records.length };
+    },
+  );
+  route("POST", base + "/complete", "TEACHER", empty, async (c) => {
+    const a = await session(c, c.ref);
+    owned(a.actual_teacher_id === c.u.teacher_id);
+    ensure(a.ends_at <= new Date());
+    await openDate(c.s, a.starts_at);
+    const bs = await c.s.rows(
+      "select b.*,r.status attended from bookings b left join attendance_records r on r.booking_id=b.id where b.session_id=$1 and b.status='CONFIRMED' order by b.student_id",
+      a.id,
+    );
+    for (const b of bs) {
+      ensure(b.attended, "MISSING_ATTENDANCE");
+      await settle(c, b, b.attended);
+    }
+    await c.s.rows(
+      "update class_sessions set status='COMPLETED' where id=$1",
+      a.id,
+    );
+    return snapshot(c, a, bs);
+  });
+}

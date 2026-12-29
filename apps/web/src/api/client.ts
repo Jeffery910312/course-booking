@@ -1,0 +1,177 @@
+import { ref } from 'vue'
+import type { SessionDTO } from '@booking/shared'
+import { needsReauth } from './financeRoutes'
+
+const messages: Record<string, string> = {
+  INVALID: '資料格式有誤，請確認欄位。',
+  UNAUTHORIZED: '帳號、密碼有誤，或登入已逾時。',
+  FORBIDDEN: '目前帳號沒有執行這項操作的權限。',
+  CSRF: '登入驗證已更新，請再送出一次。',
+  REAUTH: '管理員密碼不正確，請重新驗證。',
+  NOT_FOUND: '找不到資料，或資料目前無法操作。',
+  CONFLICT: '資料狀態衝突，請重新整理後確認。',
+  FULL: '這堂課已額滿，可以改加入候補。',
+  INSUFFICIENT_POINTS: '可用點數不足，請檢查課卡資格與效期。',
+  PERIOD_CLOSED: '該會計期間已關帳，無法寫入。',
+  IDEMPOTENCY_CONFLICT: '重送資料與原操作不同，請重新整理確認結果。',
+  IDEMPOTENCY_REQUIRED: '操作識別碼無效，請重新整理。',
+  RATE_LIMIT: '操作過於頻繁，請稍後再試。',
+  FENCED: '系統目前為唯讀維護狀態，這次操作尚未確認。恢復後請重試。',
+  INTERNAL: '伺服器暫時無法處理。若剛送出操作，請使用相同資料重試。',
+  NETWORK: '連線中斷或逾時。若剛送出操作，請使用相同資料重試。',
+  CANCELLED: '已取消密碼驗證。',
+}
+
+export class RequestError extends Error {
+  readonly code: string
+  readonly status: number
+
+  constructor(code: string, status: number, detail?: string) {
+    super((messages[code] ?? '無法完成請求。') +
+      (detail && detail !== code && ['INVALID', 'CONFLICT', 'NOT_FOUND', 'PERIOD_CLOSED'].includes(code) ? ' ' + detail : ''))
+    this.code = code
+    this.status = status
+  }
+}
+
+type Method = 'GET' | 'POST' | 'PATCH' | 'DELETE'
+type WriteMethod = Exclude<Method, 'GET'>
+type Prompt = (message?: string) => Promise<string | null>
+export const maintenance = ref(false)
+let csrfToken: string | undefined
+let prompt: Prompt | undefined
+let sessionLost: (() => void) | undefined
+interface Operation { key: string; pending?: Promise<unknown>; uncertain?: boolean }
+const operations = new Map<string, Operation>()
+
+export function configureClient(options: { reauth: Prompt; onUnauthorized: () => void }) {
+  prompt = options.reauth
+  sessionLost = options.onUnauthorized
+}
+export function setSession(token?: string) {
+  csrfToken = token
+  operations.clear()
+}
+
+function operationKey() {
+  if (typeof crypto.randomUUID === 'function') return crypto.randomUUID()
+  // Web Crypto also exposes getRandomValues on the trusted development LAN over HTTP.
+  const bytes = crypto.getRandomValues(new Uint8Array(16))
+  bytes[6] = (bytes[6] & 15) | 64
+  bytes[8] = (bytes[8] & 63) | 128
+  const hex = Array.from(bytes, value => value.toString(16).padStart(2, '0')).join('')
+  return [hex.slice(0, 8), hex.slice(8, 12), hex.slice(12, 16), hex.slice(16, 20), hex.slice(20)].join('-')
+}
+
+async function request<T>(path: string, method: Method, body?: string, key?: string, password?: string): Promise<T> {
+  const url = path.startsWith('/health/') ? path : '/api/v1' + path
+  const headers = new Headers({ Accept: 'application/json' })
+  if (method !== 'GET') {
+    headers.set('Content-Type', 'application/json')
+    if (csrfToken) headers.set('X-CSRF-Token', csrfToken)
+    if (key) headers.set('Idempotency-Key', key)
+    if (password !== undefined) {
+      try {
+        headers.set('X-Reauth-Password', password)
+      } catch {
+        throw new RequestError('INVALID', 400, '管理員密碼含有無法經 HTTP 標頭傳送的字元。')
+      }
+    }
+  }
+
+  let response: Response
+  try {
+    response = import.meta.env.VITE_DEMO_MODE === 'true'
+      ? (await import('./demoMock')).demoRequest(path, method, headers, body)
+      : await fetch(url, {
+      method, headers, body, credentials: 'include', cache: 'no-store',
+      signal: AbortSignal.timeout(45_000),
+    })
+  } catch {
+    throw new RequestError('NETWORK', 0)
+  }
+  if (path.startsWith('/health/') && response.status === 503) return await response.json() as T
+  if (response.ok) {
+    try {
+      return await response.json() as T
+    } catch {
+      throw new RequestError('NETWORK', 0)
+    }
+  }
+  const error = await response.json().catch(() => ({})) as { error?: string; message?: string }
+  if (error.error === 'FENCED') maintenance.value = true
+  if (response.status === 401 && path !== '/me' && !path.startsWith('/auth/')) sessionLost?.()
+  throw new RequestError(error.error ?? 'INTERNAL', response.status, error.message)
+}
+
+export const get = <T>(path: string) => request<T>(path, 'GET')
+
+export async function resetPreview() {
+  if (import.meta.env.VITE_DEMO_MODE === 'true') {
+    (await import('./demoMock')).resetDemo()
+    setSession()
+    maintenance.value = false
+    sessionLost?.()
+  }
+}
+
+export async function previewCsv(kind: string) {
+  if (import.meta.env.VITE_DEMO_MODE === 'true') return (await import('./demoMock')).demoSamples(kind)
+  return ''
+}
+
+async function execute<T>(path: string, method: WriteMethod, body: string, key?: string): Promise<T> {
+  const requiresPassword = needsReauth(method, path)
+  let passwordMessage: string | undefined
+  let csrfRefreshed = false
+  while (true) {
+    let password: string | undefined
+    if (requiresPassword) {
+      const entered = await prompt?.(passwordMessage)
+      if (entered == null) throw new RequestError('CANCELLED', 0)
+      password = entered
+    }
+    try {
+      return await request<T>(path, method, body, key, password)
+    } catch (error) {
+      if (error instanceof RequestError && error.code === 'REAUTH' && requiresPassword) {
+        passwordMessage = error.message
+        continue
+      }
+      if (error instanceof RequestError && error.code === 'CSRF' && !csrfRefreshed) {
+        csrfToken = (await get<SessionDTO>('/me')).csrfToken
+        csrfRefreshed = true
+        continue
+      }
+      throw error
+    } finally {
+      password = undefined
+    }
+  }
+}
+
+export function write<T = unknown>(path: string, body: object = {}, method: WriteMethod = 'POST'): Promise<T> {
+  const payload = JSON.stringify(body)
+  if (path.startsWith('/auth/')) return execute<T>(path, method, payload)
+  const fingerprint = JSON.stringify([method, path, payload])
+  const operation: Operation = operations.get(fingerprint) ?? { key: operationKey() }
+  if (operation.pending) return operation.pending as Promise<T>
+  operations.set(fingerprint, operation)
+  const pending = execute<T>(path, method, payload, operation.key)
+    .then(result => {
+      maintenance.value = false
+      if (operations.get(fingerprint) === operation) operations.delete(fingerprint)
+      return result
+    })
+    .catch((error: unknown) => {
+      if (error instanceof RequestError) {
+        if (error.code === 'NETWORK' || (error.status >= 500 && error.code !== 'FENCED')) operation.uncertain = true
+        if (!operation.uncertain && error.status >= 400 && error.status < 500 &&
+            error.status !== 429 && operations.get(fingerprint) === operation) operations.delete(fingerprint)
+      }
+      throw error
+    })
+    .finally(() => { operation.pending = undefined })
+  operation.pending = pending
+  return pending
+}

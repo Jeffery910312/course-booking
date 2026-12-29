@@ -1,0 +1,3 @@
+create table claim_requests (id uuid primary key default gen_random_uuid(), created_at timestamptz not null default now(), user_id uuid unique not null references users);
+create table job_runs (id uuid primary key default gen_random_uuid(), created_at timestamptz not null default now(),job_key text unique not null);
+alter table accounting_periods add check(period_start=date_trunc('month',period_start)::date and period_end=(period_start+interval '1 month')::date);

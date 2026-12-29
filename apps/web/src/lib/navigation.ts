@@ -1,0 +1,32 @@
+import {
+  Activity, BookOpen, Calendar, CalendarCheck, CircleUserRound, ClipboardCheck,
+  CreditCard, FileUp, LayoutDashboard, ListChecks, Search, Users, Wallet,
+} from 'lucide-vue-next'
+
+export const navigation = {
+  STUDENT: [
+    { key: 'home', path: '/student', name: '首頁', icon: LayoutDashboard },
+    { key: 'find', path: '/student/find', name: '找課程', icon: Search },
+    { key: 'bookings', path: '/student/bookings', name: '我的預約', icon: CalendarCheck },
+    { key: 'cards', path: '/student/cards', name: '我的課卡', icon: CreditCard },
+    { key: 'account', path: '/student/account', name: '我的帳戶', icon: CircleUserRound },
+  ],
+  TEACHER: [
+    { key: 'schedule', path: '/teacher', name: '課表', icon: Calendar },
+    { key: 'attendance', path: '/teacher/attendance', name: '點名與完課', icon: ClipboardCheck },
+    { key: 'stats', path: '/teacher/stats', name: '授課統計', icon: Activity },
+    { key: 'pay', path: '/teacher/pay', name: '我的薪資', icon: Wallet },
+    { key: 'account', path: '/teacher/account', name: '我的帳戶', icon: CircleUserRound },
+  ],
+  ADMIN: [
+    { key: 'overview', path: '/admin', name: '營運總覽', icon: LayoutDashboard },
+    { key: 'schedule', path: '/admin/schedule', name: '課程與排班', icon: BookOpen },
+    { key: 'people', path: '/admin/people', name: '師生與認領', icon: Users },
+    { key: 'cards', path: '/admin/cards', name: '課卡與點數', icon: CreditCard },
+    { key: 'orders', path: '/admin/orders', name: '訂單與對帳', icon: ListChecks },
+    { key: 'payroll', path: '/admin/payroll', name: '計薪與月結', icon: Wallet },
+    { key: 'accounting', path: '/admin/accounting', name: '帳務安全', icon: Activity },
+    { key: 'migration', path: '/admin/migration', name: 'Omcean 轉移', icon: FileUp },
+    { key: 'account', path: '/admin/account', name: '我的帳戶', icon: CircleUserRound },
+  ],
+}
