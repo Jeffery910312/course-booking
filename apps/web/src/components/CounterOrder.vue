@@ -60,7 +60,7 @@ function submit() {
     <form v-else class="stack" @submit.prevent="submit">
       <fieldset class="form-grid" :disabled="action.busy.value">
         <label>學員<select aria-label="學員" v-model="form.student_id" required @change="resetQuote"><option value="">請選擇</option><option v-for="item in students" :key="item.id" :value="item.id">{{ [item.name, item.member_no, item.email].filter(Boolean).join(' · ') }}</option></select></label>
-        <label>課卡方案<select aria-label="課卡方案" v-model="form.plan_id" required @change="resetQuote"><option value="">請選擇</option><option v-for="item in plans" :key="item.id" :value="item.id">{{ item.name }} · {{ money(item.price_minor) }} · {{ points(item.grant_points) }}</option></select></label>
+        <label>課卡方案<select aria-label="課卡方案" v-model="form.plan_id" required @change="resetQuote"><option value="">請選擇</option><option v-for="item in plans" :key="item.id" :value="item.id">{{ item.name }}{{ item.first_time_only ? '（新客限定）' : '' }} · {{ money(item.price_minor) }} · {{ points(item.grant_points) }}</option></select></label>
         <label>優惠碼（選填）<input v-model="form.coupon_code" maxlength="32" @input="resetQuote" /></label>
       </fieldset>
       <template v-if="quote">

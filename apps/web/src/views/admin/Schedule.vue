@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
+import TeacherCourses from '../../components/TeacherCourses.vue'
+import CheckinScanner from '../../components/CheckinScanner.vue'
 import CounterBooking from '../../components/CounterBooking.vue'
 import { get, write } from '../../api/client'
 import type { Attendance, Room, Row, SeriesCreateResult, SeriesPreview, Session, SessionSeries } from '../../api/types'
@@ -22,6 +24,7 @@ const sections = [
   { key: 'availability', label: '老師排班' }, { key: 'time-offs', label: '老師請假' }, { key: 'price-rules', label: '個別點數規則' },
 ]
 const weekdayNames = ['日', '一', '二', '三', '四', '五', '六']
+const pairingTab = { key: 'teacher-courses', label: '一對一師資' }
 const tab = ref('sessions')
 const overdueOnly = ref(useRoute().query.tab === 'overdue')
 const cancelTarget = ref<Attendance>()
@@ -385,8 +388,9 @@ function autoCancel() {
 </script>
 
 <template>
-  <div class="tabs"><button v-for="item in sections" :key="item.key" type="button" :class="{ active: tab === item.key }" @click="changeTab(item.key)">{{ item.label }}</button></div>
+  <div class="tabs"><button v-for="item in [...sections, ...(allowed('/admin/teacher-courses') ? [pairingTab] : [])]" :key="item.key" type="button" :class="{ active: tab === item.key }" @click="changeTab(item.key)">{{ item.label }}</button></div>
   <Feedback :busy="busy" :error="error" :notice="notice" />
+  <div v-if="tab === 'sessions' && allowed('/admin/checkin/scan', 'POST')" class="actions"><CheckinScanner endpoint="/admin/checkin/scan" @checked="detailId === $event.session_id && loadDetailStudents(detailId)" /></div>
   <CalendarBoard v-if="tab === 'sessions'" :initial-view="overdueOnly ? 'list' : undefined" :items="overdueOnly ? visible.filter(item => item.status === 'PUBLISHED' && Date.parse(item.ends_at) <= Date.now()) : visible" :rooms="roomColumns" :leaves="timeOffs" :label-for="isSubstitute" :color-for="colorFor" creatable
     @select="detailId = $event.id" @slot-click="editSession(undefined, $event)">
     <template #filters>
@@ -417,6 +421,7 @@ function autoCancel() {
       </template>
     </DataTable>
   </section>
+  <TeacherCourses v-else-if="tab === 'teacher-courses'" :teachers="teachers" :courses="courses" />
   <ResourceEditor v-else :key="tab" :title="sections.find(item => item.key === tab)?.label ?? ''" :path="'/admin/' + tab" :fields="configs[tab].fields" :columns="configs[tab].columns" removable :removal-text="tab === 'price-rules' ? '刪除' : '停用'" />
   <Modal v-if="seriesOpen" title="週期批量開課" :locked="seriesAction.busy.value" @close="seriesOpen = false">
     <form class="stack" @submit.prevent="seriesPreview ? submitSeries() : runSeriesPreview()">

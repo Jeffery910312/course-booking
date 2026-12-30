@@ -241,6 +241,18 @@ function profiles(route: Route) {
     from cohort_enrollments ce join cohorts co on co.id=ce.cohort_id where ce.student_id=$1 order by ce.created_at desc`,
         ref,
       );
+      const waiver = await s.one(
+        `select current.version as current_version,
+          coalesce(latest.version=current.version,false) as signed,
+          latest.version as signed_version, latest.agreed_at
+         from (select 1) base
+         left join waiver_templates current on current.active
+         left join lateral (
+           select version, agreed_at from student_waivers where student_id=$1
+           order by agreed_at desc, version desc limit 1
+         ) latest on true`,
+        ref,
+      );
       return {
         student,
         line_linked: student.line_linked,
@@ -250,6 +262,7 @@ function profiles(route: Route) {
         bookings,
         orders,
         cohort_enrollments,
+        waiver,
       };
     },
   );
@@ -307,7 +320,7 @@ export function catalog(route: Route) {
   );
   route("GET", "/public/card-plans", "PUBLIC", empty, ({ s }) =>
     s.rows(`select id,name,plan_kind,price_minor,grant_points,category,activation_mode,
-    valid_days,valid_months,activation_days,fixed_from,fixed_until from card_plans where active and plan_kind='GENERAL' order by created_at`),
+    valid_days,valid_months,activation_days,fixed_from,fixed_until,first_time_only from card_plans where active and plan_kind='GENERAL' order by created_at`),
   );
   route("GET", "/public/teachers", "PUBLIC", empty, ({ s }) =>
     s.rows(
@@ -354,6 +367,7 @@ export function catalog(route: Route) {
         activation_days: count.default(30),
         fixed_from: time.optional(),
         fixed_until: time.optional(),
+        first_time_only: z.boolean().optional(),
       }),
       true,
     ],
@@ -441,8 +455,10 @@ export function catalog(route: Route) {
               ref,
             );
             c.before = old;
-            if (path === "card-plans")
+            if (path === "card-plans") {
               ensure(old.plan_kind === "GENERAL", "INTERNAL_PLAN");
+              b.first_time_only ??= old.first_time_only;
+            }
             if (sessions)
               ensure(old.session_kind === "REGULAR", "USE_SPECIALIZED_EDITOR");
             if (path === "courses")

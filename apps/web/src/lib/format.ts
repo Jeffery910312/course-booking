@@ -59,6 +59,7 @@ export const labels: Record<string, string> = {
   ATTENDANCE_TIER: '出席階梯', BASE_SALARY: '每月底薪', PER_SESSION: '按堂',
   HOURLY: '時薪', BASE_PLUS_HEAD: '底額＋人頭', PER_POINT: '按點', REVENUE_SHARE: '營收分潤',
   OPS_ADMIN: '營運櫃檯', FINANCE_ADMIN: '財務管理', SYSTEM_ADMIN: '系統管理',
+  FROZEN: '已凍結', RESUMED: '已解凍',
   OPERATIONAL_CLEAN: '日常點數一致', CUTOVER_VERIFIED: '通過完整切轉雙核驗', NOT_READY: '尚未達切轉門檻',
   VALUE_NOT_CHECKED: '尚未核對預收價值', RESERVED_NOT_INCLUDED: '未納入預約保留餘額',
   VALUE_DRIFT_PRESENT: '仍有預收價值差異', IDENTITY_CONFLICT_PRESENT: '仍有身分對應衝突',

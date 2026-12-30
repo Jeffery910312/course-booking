@@ -10,6 +10,7 @@ export const router = createRouter({
     { path: '/', redirect: to => ({ path: '/login', query: to.query }) },
     { path: '/login', component: () => import('./views/Auth.vue') },
     { path: '/explore', component: () => import('./views/Explore.vue') },
+    { path: '/register', component: () => import('./views/Auth.vue') },
     { path: '/claim', component: () => import('./views/Auth.vue') },
     { path: '/student/:page(\\w+)?', component: () => import('./views/Student.vue'), meta: { role: 'STUDENT' } },
     { path: '/teacher/:page(\\w+)?', component: () => import('./views/Teacher.vue'), meta: { role: 'TEACHER' } },

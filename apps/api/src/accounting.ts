@@ -11,7 +11,7 @@ import {
   type Route,
   type Ctx,
 } from "./core.ts";
-import { expire } from "./cards.ts";
+import { autoUnfreeze, expire } from "./cards.ts";
 import { autoCancel } from "./bookings.ts";
 import { scanScheduledNotifications } from "./line.ts";
 import { hasActiveBaseSalaryInPeriod } from "./payroll.ts";
@@ -52,7 +52,8 @@ or count(*) filter(where l.card_id=t.to_card_id and l.event_type=t.kind||'_IN'
   and l.available_points_delta=t.points and l.available_value_delta_minor=t.amount_minor)<>1
 or bool_or(l.reserved_points_delta<>0 or l.reserved_value_delta_minor<>0 or l.actor_id<>t.actor_id or l.reason<>t.reason)
 union select c.id from student_cards c where (c.status='ROLLED_OVER')<>
-  exists(select from card_transfers t where t.kind='ROLLOVER' and t.from_card_id=c.id)`,
+  exists(select from card_transfers t where t.kind='ROLLOVER' and t.from_card_id=c.id)
+or (c.status='FROZEN')<>exists(select from card_freezes f where f.card_id=c.id and f.status='ACTIVE')`,
   BOOKING: `select b.id from bookings b left join booking_card_allocations a on a.booking_id=b.id group by b.id having b.points_charged<>coalesce(sum(a.points),0) or b.value_charged_minor<>coalesce(sum(a.amount_minor),0)
 union select a.id from booking_card_allocations a join bookings b on b.id=a.booking_id join student_cards c on c.id=a.card_id left join card_ledger l on l.allocation_id=a.id
 group by a.id,b.id,c.id having c.student_id<>b.student_id or count(*) filter(where l.event_type in ('BOOKING_DEBIT','MIGRATION_OPENING_RESERVED'))<>1
@@ -80,7 +81,10 @@ union select cr.id from coupon_redemptions cr join orders o on o.id=cr.order_id 
 union select p.id from payments p join refund_requests r on r.payment_id=p.id where r.status<>'CANCELLED' group by p.id having sum(r.amount_minor)>p.amount_minor
 union select r.id from refund_requests r join payments p on p.id=r.payment_id join student_cards c on c.id=r.card_id
  left join order_items i on i.id=c.order_item_id left join card_ledger d on d.id=r.id left join refunds f on f.id=r.refund_id
- where r.order_id is distinct from p.order_id or i.order_id is distinct from p.order_id or r.student_id<>c.student_id
+ join orders original on original.id=p.order_id
+ where r.order_id is distinct from p.order_id or coalesce(i.order_id,c.root_order_id) is distinct from p.order_id
+ or r.student_id<>c.student_id or original.student_id<>c.student_id
+ or (c.origin_transfer_id is not null and (c.root_payment_id is distinct from p.id or c.root_order_id is distinct from p.order_id))
  or d.id is null or d.event_type<>'REFUND_DEBIT' or d.card_id<>r.card_id or d.available_points_delta<>-r.points or d.available_value_delta_minor<>-r.amount_minor
  or (r.status='PAID')<>(f.id is not null) or f.payment_id<>p.id or f.amount_minor<>r.amount_minor
 union select id from card_ledger d where event_type='REFUND_DEBIT' and not exists(select from refund_requests where id=d.id and kind='CARD_REFUND')
@@ -93,7 +97,10 @@ union select o.id from orders o where o.session_ids_snapshot is not null and o.s
 union select t.id from card_transfers t join student_cards f on f.id=t.from_card_id
 join student_cards d on d.id=t.to_card_id left join card_value_lots v on v.card_id=d.id
 where (t.kind='ROLLOVER')<>(f.student_id=d.student_id)
+or (t.kind='ROLLOVER' and d.origin_transfer_id=t.id and
+   (d.root_payment_id is distinct from f.root_payment_id or d.root_order_id is distinct from f.root_order_id))
 or (t.kind='TRANSFER' and (d.origin_transfer_id is distinct from t.id or d.order_item_id is not null
+  or d.root_payment_id is not null or d.root_order_id is not null
   or d.original_points<>t.points or d.paid_amount_minor<>t.amount_minor
   or d.plan_snapshot->>'transferred_from' is distinct from f.id::text
   or v.unit_price_den is distinct from t.points or v.unit_price_num is distinct from t.amount_minor))
@@ -337,6 +344,7 @@ export async function nightly() {
         "delete from account_claims where expires_at<now()-interval '30 days'",
       );
     },
+    autoUnfreeze: async (s) => autoUnfreeze({ s } as Ctx),
     expire: async (s) => {
       const actor = await s.one(
         "select id from users where email='system@internal.invalid'",

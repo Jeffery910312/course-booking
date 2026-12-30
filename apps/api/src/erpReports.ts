@@ -634,18 +634,27 @@ coalesce(sum(-credit_net) filter(where posting_date >= $1::date and kind='REFUND
                  else 'UNACTIVATED'
                end
              when c.expires_at is null then 'DUE_OVER_180'
-             when (c.expires_at at time zone 'Asia/Taipei')::date < t.as_of_date then 'EXPIRED'
-             when (c.expires_at at time zone 'Asia/Taipei')::date - t.as_of_date <= 30 then 'DUE_30'
-             when (c.expires_at at time zone 'Asia/Taipei')::date - t.as_of_date <= 90 then 'DUE_31_90'
-             when (c.expires_at at time zone 'Asia/Taipei')::date - t.as_of_date <= 180 then 'DUE_91_180'
+             when maturity.days_left < 0 then 'EXPIRED'
+             when maturity.days_left <= 30 then 'DUE_30'
+             when maturity.days_left <= 90 then 'DUE_31_90'
+             when maturity.days_left <= 180 then 'DUE_91_180'
              else 'DUE_OVER_180'
            end as bucket,
+           c.status='FROZEN' as frozen,
            c.balance_points,
            c.reserved_points,
            c.available_value_minor,
            c.reserved_value_minor
          from student_cards c
          cross join today_ref t
+         left join card_freezes f on f.card_id=c.id and f.status='ACTIVE'
+         cross join lateral (
+           -- Old expiry already includes the unused validity at the start of the freeze.
+           -- A delayed resume job must not classify a still-frozen card as expired.
+           select case when c.status='FROZEN' then
+             greatest(0,((f.old_expiry+(f.planned_resume_at-f.frozen_at)) at time zone 'Asia/Taipei')::date-t.as_of_date)
+             else (c.expires_at at time zone 'Asia/Taipei')::date-t.as_of_date end days_left
+         ) maturity
          where c.status <> 'VOIDED'
            and (
              c.balance_points > 0
@@ -656,8 +665,12 @@ coalesce(sum(-credit_net) filter(where posting_date >= $1::date and kind='REFUND
        )
        select
          (select as_of_date from today_ref) as as_of_date,
+         (select coalesce(sum(available_value_minor+reserved_value_minor),0)
+            from student_cards where status<>'VOIDED') live_cards_total_minor,
          b.bucket,
          count(c.bucket)::bigint as card_count,
+         count(*) filter(where c.frozen) as frozen_count,
+         coalesce(sum(c.available_value_minor+c.reserved_value_minor) filter(where c.frozen),0) as frozen_value,
          coalesce(sum(c.balance_points), 0) as available_points,
          coalesce(sum(c.reserved_points), 0) as reserved_points,
          coalesce(sum(c.available_value_minor), 0) as available_value_minor,
@@ -703,6 +716,7 @@ coalesce(sum(-credit_net) filter(where posting_date >= $1::date and kind='REFUND
     });
 
     const grandTotalValue = totalAvailableValue + totalReservedValue;
+    const liveValue = toBigInt(rows[0].live_cards_total_minor);
 
     const buckets = rawBuckets.map((item) => ({
       bucket: item.bucket,
@@ -719,6 +733,16 @@ coalesce(sum(-credit_net) filter(where posting_date >= $1::date and kind='REFUND
     return {
       as_of_date: asOfDate,
       buckets,
+      live_cards_total_minor: liveValue.toString(),
+      variance_minor: (grandTotalValue - liveValue).toString(),
+      // Informational subset of the six buckets, never added again to totals.
+      frozen_summary: {
+        label: "凍結展延中",
+        card_count: rows.reduce((n, r) => n + toCount(r.frozen_count), 0),
+        total_value_minor: rows
+          .reduce((n, r) => n + toBigInt(r.frozen_value), 0n)
+          .toString(),
+      },
       totals: {
         card_count: totalCardCount,
         available_points: totalAvailablePoints.toString(),

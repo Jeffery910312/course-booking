@@ -3,6 +3,7 @@ import { computed, onMounted, ref } from 'vue'
 import { formatUnits } from '@booking/shared'
 import { get } from '../../api/client'
 import type {
+  Card,
   ErpAging,
   ErpDeferredRollforward,
   ErpIncomeStatement,
@@ -58,6 +59,7 @@ const basis = ref<'POSTING' | 'SERVICE'>('POSTING')
 const incomeStatement = ref<ErpIncomeStatement>()
 const rollforward = ref<ErpDeferredRollforward>()
 const aging = ref<ErpAging>()
+const frozenPoints = ref<string>()
 const ledger = ref<ErpLedger>()
 
 const { busy, error, notice, run } = useAction()
@@ -109,7 +111,19 @@ function load() {
     } else if (tab.value === 'deferred-rollforward') {
       rollforward.value = await get<ErpDeferredRollforward>('/admin/erp/deferred-rollforward' + queryString())
     } else if (tab.value === 'aging') {
-      aging.value = await get<ErpAging>('/admin/erp/aging' + queryString())
+      const report = await get<ErpAging>('/admin/erp/aging' + queryString())
+      aging.value = report
+      const frozen = report.frozen_summary
+      frozenPoints.value = frozen?.available_points
+      if (frozen?.card_count && frozenPoints.value === undefined) {
+        // The aging response includes count and value. Reconcile the point subtotal
+        // against the same population before showing it beside the report.
+        const cards = await get<Card[]>('/admin/cards').catch(() => undefined)
+        const live = cards?.filter(card => card.status === 'FROZEN')
+        if (live?.length === frozen.card_count && live.reduce((sum, card) => sum + BigInt(card.available_value_minor) + BigInt(card.reserved_value_minor), 0n) === BigInt(frozen.total_value_minor)) {
+          frozenPoints.value = live.reduce((sum, card) => sum + BigInt(card.balance_points) + BigInt(card.reserved_points), 0n).toString()
+        }
+      }
     } else {
       ledger.value = await get<ErpLedger>(
         '/admin/erp/ledger' + queryString({
@@ -468,6 +482,11 @@ onMounted(load)
 
   <!-- 4. 預收款到期帳齡 -->
   <section v-else-if="tab === 'aging' && aging" class="panel stack">
+    <div v-if="aging.frozen_summary" class="message warning">
+      <strong>凍結展延中課卡摘要</strong>
+      <p>{{ aging.frozen_summary.card_count }} 張 · 預收 {{ money(aging.frozen_summary.total_value_minor) }}<template v-if="frozenPoints !== undefined"> · {{ points(frozenPoints) }}</template></p>
+      <small>依預計解凍展延日納入帳齡總額，預收款已在各帳齡區間內計入。</small>
+    </div>
     <div class="section-head">
       <div>
         <h2>預收款到期帳齡分析（Deferred Revenue Aging）</h2>

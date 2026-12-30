@@ -1,4 +1,4 @@
-# v0.4.0 ERP 財務報表 API 合約（ERP Financial Reports Contract）
+# v0.5.0 ERP 財務報表 API 合約（ERP Financial Reports Contract）
 
 本文件定義 `apps/api/src/erpReports.ts` 的五支唯讀財務報表端點，供管理後台、日結與月結核對使用。
 
@@ -52,6 +52,14 @@
 - 本期發生額（`from <= posting_date <= to`）：期間借方加總 `period_debit_minor` 與貸方加總 `period_credit_minor`。
 - 期末餘額（`posting_date <= to`）：累計借貸相抵後淨額歸入 `closing_debit_minor` 或 `closing_credit_minor`。
 - `balanced`：期初借=期初貸、本期借=本期貸、期末借=期末貸 **三組皆完全相等** 時為 `true`。
+
+#### 專屬卡轉通用卡後的退款核驗
+
+同學員將期班或特別課的專屬卡轉為通用卡時，受入卡保留 `root_payment_id`、`root_order_id`。轉換的雙邊課卡流水等額移轉可用點數及價值，總帳 AVAILABLE／RESERVED 餘額及試算表各科目的借貸額維持原值。跨學員受讓卡沒有原付款或訂單溯源。
+
+通用卡退款核准時，`REFUND_APPROVE` 借記 AVAILABLE、貸記 REFUND_PAYABLE。付款時，`REFUND_PAID` 借記 REFUND_PAYABLE、貸記 BANK 或 CASH。兩張傳票各自借貸等額，試算表依各筆過帳日納入。試算表的 `balanced` 檢查借貸金額，原付款與課卡的歸屬由六大帳務健檢的 `ORDER_BANK` 核對。
+
+`ORDER_BANK` 核對原訂單、原付款、退款請求、課卡及學員一致。轉換卡的 `root_payment_id`／`root_order_id` 必須對上原收款，且須與來源卡一致。健檢同時核對 `REFUND_DEBIT` 的卡片、點數及金額、已付款退款的付款記錄與分錄，以及同一原付款下未取消的退款請求累計與實際退款累計各自均在原收款金額內。
 
 ### Response `200 OK`
 
@@ -245,12 +253,24 @@ closing_total_minor
 
 | `bucket` | `label` | 判定條件 |
 |---|---|---|
-| `EXPIRED` | 已逾期 | `status = 'EXPIRED'`，或 `PENDING_ACTIVATION` 且 `activate_by` 台北日期 `< as_of_date`，或 `expires_at` 台北日期 `< as_of_date` |
+| `EXPIRED` | 已逾期 | `status = 'EXPIRED'`，或 `PENDING_ACTIVATION` 且 `activate_by` 台北日期 `< as_of_date`，或其他非凍結卡已超過到期日 |
 | `DUE_30` | 30 天內到期 | 剩餘天數 `0..30` 天 |
 | `DUE_31_90` | 31–90 天到期 | 剩餘天數 `31..90` 天 |
 | `DUE_91_180` | 91–180 天到期 | 剩餘天數 `91..180` 天 |
 | `DUE_OVER_180` | 180 天以上到期 | 剩餘天數 `> 180` 天（或無效期上限） |
 | `UNACTIVATED` | 尚未開卡 | `status = 'PENDING_ACTIVATION'` 且尚未超過開卡期限 |
+
+FROZEN 課卡以有效凍結紀錄的 `old_expiry + (planned_resume_at - frozen_at)` 估算解凍展延後的到期時間，取該時間的台北日曆日期，再減 `as_of_date`。剩餘天數最低為 0，即使自動解凍作業延遲，仍在對應的到期組內，最短為 `DUE_30`。解凍後改依實際寫入的 `expires_at` 分組。
+
+| 回應欄位 | 定義 |
+|---|---|
+| `frozen_summary.label` | 固定為「凍結展延中」 |
+| `frozen_summary.card_count` | 六組中符合帳齡篩選條件的 FROZEN 課卡數，JSON 整數 |
+| `frozen_summary.total_value_minor` | 上述凍結卡的可用價值與保留價值合計，十進位分字串 |
+| `live_cards_total_minor` | 所有未作廢課卡可用及保留價值合計，十進位分字串 |
+| `variance_minor` | 六組總值 `totals.total_value_minor` 減 `live_cards_total_minor`，十進位分字串 |
+
+`frozen_summary` 是六組內已計入的凍結子集，展示時直接使用 `totals` 作為總額，避免重複加計。
 
 ### Response `200 OK`
 
@@ -325,6 +345,13 @@ closing_total_minor
       "share_bps": 1538
     }
   ],
+  "live_cards_total_minor": "260000",
+  "variance_minor": "0",
+  "frozen_summary": {
+    "label": "凍結展延中",
+    "card_count": 1,
+    "total_value_minor": "30000"
+  },
   "totals": {
     "card_count": 7,
     "available_points": "2300",

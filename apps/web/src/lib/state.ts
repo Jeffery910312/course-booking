@@ -66,6 +66,10 @@ export function initialize() {
   }
   return restoring
 }
+export async function register(body: Record<string, unknown>) {
+  accept(await write<SessionDTO>('/auth/register', body))
+  await refreshIdentity().catch(() => {})
+}
 export async function login(email: string, password: string) {
   accept(await write<SessionDTO>('/auth/login', { email, password }))
 }

@@ -3,6 +3,18 @@ import type { SessionDTO } from '@booking/shared'
 import { needsReauth } from './financeRoutes'
 
 const messages: Record<string, string> = {
+  REGISTRATION_DISABLED: '教室目前未開放自助註冊，請洽櫃檯。',
+  EMAIL_EXISTS: '此 Email 已註冊，請登入或認領原帳號。',
+  WAIVER_VERSION_MISMATCH: '切結書已有更新，請重新載入後閱讀最新版。',
+  FIRST_TIME_ONLY: '此方案僅限首次購卡之新學員購買。',
+  CHECKIN_TOKEN_EXPIRED: '報到碼已到期，請學員重新整理 QR。',
+  CHECKIN_TOO_EARLY: '尚未進入課前 45 分鐘的報到時段。',
+  INVALID_CHECKIN_TOKEN: '報到碼無效，請重新掃描或貼上完整字串。',
+  SESSION_ENDED: '場次已結束，無法報到。',
+  TEACHER_NOT_QUALIFIED: '這位老師無法教授所選課程。',
+  NO_ROOM_AVAILABLE: '該時段已無可用教室，請重新查詢。',
+  UNAVAILABLE: '此時段已無法預約，請重新查詢。',
+  NOT_ONE_ON_ONE_COURSE: '找不到啟用的一對一課程。',
   INVALID: '資料格式有誤，請確認欄位。',
   INVALID_PASSWORD: '目前密碼不正確，請重新輸入',
   UNAUTHORIZED: '帳號、密碼有誤，或登入已逾時。',
@@ -40,9 +52,9 @@ export class RequestError extends Error {
   readonly status: number
 
   constructor(code: string, status: number, detail?: string) {
-    super((messages[code] ?? '無法完成請求。') +
-      (detail && detail !== code && ['INVALID', 'CONFLICT', 'NOT_FOUND', 'PERIOD_CLOSED'].includes(code) ? ' ' + (details[detail] ?? detail) : ''))
-    this.code = code
+    super((messages[detail ?? ''] ?? messages[code] ?? '無法完成請求。') +
+      (detail && !messages[detail] && detail !== code && ['INVALID', 'CONFLICT', 'NOT_FOUND', 'PERIOD_CLOSED'].includes(code) ? ' ' + (details[detail] ?? detail) : ''))
+    this.code = detail && messages[detail] ? detail : code
     this.status = status
   }
 }
@@ -198,4 +210,14 @@ export function write<T = unknown>(path: string, body: object = {}, method: Writ
     .finally(() => { operation.pending = undefined })
   operation.pending = pending
   return pending
+}
+
+export async function demoCheckinToken() {
+  if (import.meta.env.VITE_DEMO_MODE === 'true') return (await import('./demoMock')).demoCheckinToken()
+  return ''
+}
+
+export async function demoPrivateCourses(): Promise<{ id: string; name: string; type: string }[]> {
+  if (import.meta.env.VITE_DEMO_MODE === 'true') return (await import('./demoMock')).demoPrivateCourses()
+  return []
 }

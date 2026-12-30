@@ -33,6 +33,7 @@ import {
 import { catalog } from "./catalog.ts";
 import { sales } from "./sales.ts";
 import { bookings } from "./bookings.ts";
+import { appointments } from "./appointments.ts";
 import { payroll } from "./payroll.ts";
 import { accounting, nightly } from "./accounting.ts";
 import { imports } from "./imports.ts";
@@ -54,6 +55,8 @@ const management = [
 ] as const;
 const roleCode = z.enum([...management, "TEACHER", "STUDENT"]);
 const operations = new Set([
+  "checkin",
+  "teacher-courses",
   "courses",
   "bookings",
   "waitlist",
@@ -130,6 +133,7 @@ function canManage(
   return (
     roles.includes("OPS_ADMIN") &&
     (operations.has(resource) ||
+      (!write && path === "/admin/cards/:id/freezes") ||
       path === "/admin/line/status" ||
       (write && ["/admin/orders", "/admin/orders/preview"].includes(path)))
   );
@@ -245,6 +249,59 @@ function clearLoginFailure(email: string) {
   loginFailures.delete(email);
 }
 
+const activeWaiver =
+  "select id,version,title,content,created_at from waiver_templates where active";
+async function signWaiver(
+  s: Sql,
+  studentId: string,
+  template: { id: string; version: number; content: string },
+  ip: string,
+) {
+  const signed = await s.maybe(
+    `insert into student_waivers(student_id,template_id,version,content_digest,ip)
+     values($1,$2,$3,$4,$5) on conflict(student_id,version) do nothing returning *`,
+    studentId,
+    template.id,
+    template.version,
+    digest(template.content),
+    ip,
+  );
+  // A concurrent signature is immutable. Read it in a fresh statement.
+  return (
+    signed ??
+    s.one(
+      "select * from student_waivers where student_id=$1 and version=$2",
+      studentId,
+      template.version,
+    )
+  );
+}
+
+async function insertSession(
+  s: Sql,
+  userId: string,
+  sid: string,
+  csrf: string,
+) {
+  await s.rows(
+    "insert into auth_sessions(user_id,token_hash,csrf,expires_at) values($1,$2,$3,now()+interval '12 hours')",
+    userId,
+    digest(sid),
+    csrf,
+  );
+}
+
+// Only expose known business codes. Database diagnostics stay internal.
+const businessCodes = new Set([
+  "RESERVED_POINTS",
+  "CARD_INACTIVE",
+  "EMPTY_CARD",
+  "CARD_NOT_FROZEN",
+  "FIRST_TIME_ONLY",
+  "REGISTRATION_DISABLED",
+  "EMAIL_EXISTS",
+  "WAIVER_VERSION_MISMATCH",
+]);
 const profile =
   "select u.id,u.email,u.password_hash,u.credential_version,t.id teacher_id,d.id student_id,array(select r.code from user_roles ur join roles r on r.id=ur.role_id where ur.user_id=u.id) roles from users u left join teachers t on t.user_id=u.id left join students d on d.user_id=u.id ";
 export async function build() {
@@ -290,7 +347,7 @@ export async function build() {
     reply.header("referrer-policy", "no-referrer");
     reply.header(
       "permissions-policy",
-      "camera=(), microphone=(), geolocation=()",
+      "camera=(self), microphone=(), geolocation=()",
     );
     if (secure) {
       reply.header(
@@ -302,9 +359,10 @@ export async function build() {
   });
   app.setErrorHandler((err: any, req, reply) => {
     if (err instanceof Failure)
-      return reply
-        .code(err.status)
-        .send({ error: err.code, message: err.message });
+      return reply.code(err.status).send({
+        error: businessCodes.has(err.message) ? err.message : err.code,
+        message: err.message,
+      });
     if (
       err instanceof z.ZodError ||
       err?.code?.startsWith?.("22") ||
@@ -570,6 +628,119 @@ export async function build() {
   }));
   const email = z.email().toLowerCase(),
     password = z.string().min(12).max(256);
+  route("GET", "/public/waiver", "PUBLIC", empty, ({ s }) =>
+    s.one(activeWaiver),
+  );
+  route("GET", "/me/waiver", "STUDENT", empty, async ({ s, u }) => {
+    const current = await s.one(activeWaiver);
+    const signed = await s.maybe(
+      "select * from student_waivers where student_id=$1 order by agreed_at desc,version desc limit 1",
+      u.student_id,
+    );
+    return {
+      current,
+      signed: signed ?? null,
+      needs_signing: signed?.version !== current.version,
+    };
+  });
+  route(
+    "POST",
+    "/me/waiver/sign",
+    "STUDENT",
+    z.strictObject({ version: z.int().min(1) }),
+    async ({ s, u, r }, b) => {
+      const current = await s.one(activeWaiver + " for share");
+      ensure(b.version === current.version, "WAIVER_VERSION_MISMATCH");
+      return signWaiver(s, u.student_id!, current, clientIp(r));
+    },
+  );
+
+  const contact = z.string().trim().max(240).nullable().optional();
+  const registration = z.strictObject({
+    email,
+    password,
+    name: str,
+    phone: contact,
+    health_note: z.string().trim().max(4000).optional(),
+    emergency_contact_name: contact,
+    emergency_contact_phone: contact,
+    waiver_accepted: z.literal(true),
+    waiver_version: z.int().min(1).optional(),
+  });
+  app.route({
+    method: "POST",
+    url: "/api/v1/auth/register",
+    config: { rateLimit: { max: 10, timeWindow: "1 minute" } },
+    handler: async (r, reply) => {
+      reply.header("cache-control", "no-store");
+      if (process.env.ALLOW_SELF_REGISTRATION === "false")
+        fail("FORBIDDEN", 403, "REGISTRATION_DISABLED");
+      const b = registration.parse(r.body);
+      const passwordHash = await hash(b.password);
+      const sid = token(),
+        csrf = token(),
+        ip = clientIp(r);
+      const result = await tx(async (s) => {
+        if (await s.maybe("select from users where email=$1", b.email))
+          fail("CONFLICT", 409, "EMAIL_EXISTS");
+        const current = await s.one(activeWaiver + " for share");
+        ensure(
+          b.waiver_version === undefined ||
+            b.waiver_version === current.version,
+          "WAIVER_VERSION_MISMATCH",
+        );
+        const account = await s.maybe(
+          `insert into users(email,password_hash,phone,status) values($1,$2,$3,'ACTIVE')
+          on conflict(email) do nothing returning id,email`,
+          b.email,
+          passwordHash,
+          b.phone || null,
+        );
+        if (!account) fail("CONFLICT", 409, "EMAIL_EXISTS");
+        await s.one(
+          "insert into user_roles(user_id,role_id) select $1,id from roles where code='STUDENT' returning user_id",
+          account.id,
+        );
+        const student = await s.insert("students", {
+          user_id: account.id,
+          name: b.name,
+          health_note: b.health_note ?? "",
+          emergency_contact_name: b.emergency_contact_name,
+          emergency_contact_phone: b.emergency_contact_phone,
+        });
+        const waiver = await signWaiver(s, student.id, current, ip);
+        await insertSession(s, account.id, sid, csrf);
+        await s.insert("audit_logs", {
+          actor_id: account.id,
+          action: "POST /auth/register",
+          ip,
+          epoch: epoch(),
+          reason: "/auth/register",
+          detail: {
+            student_id: student.id,
+            waiver_id: waiver.id,
+            waiver_version: current.version,
+          },
+        });
+        const user = {
+          ...account,
+          student_id: student.id,
+          teacher_id: null,
+          roles: ["STUDENT"],
+        };
+        return {
+          user,
+          student,
+          waiver,
+          waiver_version: current.version,
+          csrf,
+          csrfToken: csrf,
+        };
+      }, true);
+      reply.setCookie("sid", sid, { ...cookieOpts, maxAge: 43200 });
+      return result;
+    },
+  });
   const loginBody = z.strictObject({
     email,
     password: z.string().max(256),
@@ -632,12 +803,7 @@ export async function build() {
           ))
         )
           fail("UNAUTHORIZED", 401);
-        await s.rows(
-          "insert into auth_sessions(user_id,token_hash,csrf,expires_at) values($1,$2,$3,now()+interval '12 hours')",
-          user.id,
-          digest(sid),
-          csrfToken,
-        );
+        await insertSession(s, user.id, sid, csrfToken);
         await s.insert("audit_logs", {
           actor_id: user.id,
           action: "POST /auth/login",
@@ -956,6 +1122,7 @@ export async function build() {
     catalog,
     sales,
     bookings,
+    appointments,
     payroll,
     accounting,
     imports,

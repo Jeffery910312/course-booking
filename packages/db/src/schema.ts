@@ -264,6 +264,7 @@ export const card_plans = pgTable("card_plans", {
   activation_days: integer("activation_days").notNull(),
   fixed_from: timestamp("fixed_from", { withTimezone: true }),
   fixed_until: timestamp("fixed_until", { withTimezone: true }),
+  first_time_only: boolean("first_time_only").notNull().default(false),
   active: boolean("active").notNull(),
 });
 export const coupons=pgTable("coupons",{
@@ -402,6 +403,8 @@ export const student_cards = pgTable("student_cards", {
   order_item_id: uuid("order_item_id"),
   batch_id: uuid("batch_id"),
   origin_transfer_id: uuid("origin_transfer_id"),
+  root_payment_id: uuid("root_payment_id").references(() => payments.id),
+  root_order_id: uuid("root_order_id").references(() => orders.id),
   original_points: bigint("original_points", { mode: "bigint" }).notNull(),
   paid_amount_minor: bigint("paid_amount_minor", { mode: "bigint" }).notNull(),
   balance_points: bigint("balance_points", { mode: "bigint" }).notNull(),
@@ -898,3 +901,50 @@ export const coupon_releases=pgTable("coupon_releases",{
  coupon_id:uuid("coupon_id").notNull().references(()=>coupons.id),
  reason:text("reason").notNull(),
 });
+export const card_freezes = pgTable("card_freezes", {
+  id: uuid("id").defaultRandom().primaryKey(),
+  created_at: timestamp("created_at", { withTimezone: true })
+    .notNull()
+    .defaultNow(),
+  card_id: uuid("card_id").notNull().references(() => student_cards.id),
+  frozen_at: timestamp("frozen_at", { withTimezone: true })
+    .notNull()
+    .defaultNow(),
+  planned_resume_at: timestamp("planned_resume_at", {
+    withTimezone: true,
+  }).notNull(),
+  resumed_at: timestamp("resumed_at", { withTimezone: true }),
+  old_expiry: timestamp("old_expiry", { withTimezone: true }).notNull(),
+  new_expiry: timestamp("new_expiry", { withTimezone: true }),
+  status: text("status").notNull().default("ACTIVE"),
+  reason: text("reason").notNull(),
+  resume_reason: text("resume_reason"),
+  actor_id: uuid("actor_id").notNull().references(() => users.id),
+  resume_actor_id: uuid("resume_actor_id").references(() => users.id),
+});
+export const waiver_templates = pgTable("waiver_templates", {
+  id: uuid("id").defaultRandom().primaryKey(),
+  created_at: timestamp("created_at", { withTimezone: true, precision: 3 })
+    .notNull()
+    .defaultNow(),
+  version: integer("version").notNull().unique(),
+  title: text("title").notNull(),
+  content: text("content").notNull(),
+  active: boolean("active").notNull().default(true),
+});
+export const student_waivers = pgTable("student_waivers", {
+  id: uuid("id").defaultRandom().primaryKey(),
+  created_at: timestamp("created_at", { withTimezone: true, precision: 3 })
+    .notNull()
+    .defaultNow(),
+  student_id: uuid("student_id").notNull().references(() => students.id),
+  template_id: uuid("template_id")
+    .notNull()
+    .references(() => waiver_templates.id),
+  version: integer("version").notNull(),
+  content_digest: text("content_digest").notNull(),
+  agreed_at: timestamp("agreed_at", { withTimezone: true, precision: 3 })
+    .notNull()
+    .defaultNow(),
+  ip: text("ip").notNull(),
+}, (t) => [unique().on(t.student_id, t.version)]);

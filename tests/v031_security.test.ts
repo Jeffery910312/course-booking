@@ -99,7 +99,8 @@ it("enforces security headers, trustProxy cf-connecting-ip audit/anti-spoof, /he
   expect(ready.headers["x-content-type-options"]).toBe("nosniff");
   expect(ready.headers["x-frame-options"]).toBe("DENY");
   expect(ready.headers["referrer-policy"]).toBe("no-referrer");
-  expect(ready.headers["permissions-policy"]).toContain("camera=()");
+  expect(ready.headers["permissions-policy"]).toContain("camera=(self)");
+  expect(ready.headers["permissions-policy"]).toContain("microphone=()");
   expect(ready.json()).toMatchObject({ ok: true, writer: true, state: "ACTIVE" });
 
   // 2. cf-connecting-ip honored ONLY from loopback, ignored from non-loopback

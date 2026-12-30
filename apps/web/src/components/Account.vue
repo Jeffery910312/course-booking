@@ -7,6 +7,7 @@ import { inLine, liffToken } from '../lib/liff'
 import type { LineConfig, MyLineStatus } from '../api/types'
 import { logout, rolePaths, useAction, user } from '../lib/state'
 import { dateTime, statusLabel } from '../lib/format'
+import WaiverCard from './WaiverCard.vue'
 import HealthProfile from './HealthProfile.vue'
 import Badge from './Badge.vue'
 import Feedback from './Feedback.vue'
@@ -183,6 +184,7 @@ onMounted(() => {
     <Feedback :busy="lineAction.busy.value" :error="lineAction.error.value" :notice="lineAction.notice.value" />
   </section>
 
+  <WaiverCard v-if="user?.roles.includes('STUDENT')" />
   <HealthProfile v-if="user?.roles.includes('STUDENT')" />
   <Modal v-if="confirmLogoutAll" title="確認登出所有裝置" :locked="busy" @close="confirmLogoutAll = false">
     <p>將立即撤銷您帳號在所有手機、平板與電腦上的登入狀態，包含目前裝置。</p>

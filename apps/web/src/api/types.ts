@@ -1,6 +1,8 @@
 import type { AllocationDTO, BankMatch, CouponSnapshot, OrderDTO, PreviewDTO } from '@booking/shared'
 
 export interface Card {
+  root_payment_id?: string | null
+  order_item_id?: string | null
   id: string
   student_id: string
   plan_snapshot: { name?: string; category?: string | null; plan_kind?: string; transferred_from?: string }
@@ -133,6 +135,7 @@ export interface Coupon extends CouponSnapshot {
   active: boolean
 }
 export interface CardPlan {
+  first_time_only?: boolean
   id: string
   name: string
   category: string | null
@@ -331,6 +334,7 @@ export interface ErpAgingBucket {
   share_bps: number
 }
 export interface ErpAging {
+  frozen_summary?: { label: string; card_count: number; total_value_minor: string; available_points?: string }
   as_of_date: string
   buckets: ErpAgingBucket[]
   totals: {
@@ -665,3 +669,41 @@ export interface MyCohortEnrollment {
   session_count: number
   created_at: string
 }
+
+export interface WaiverTemplate { id: string; version: number; title: string; content: string }
+export interface WaiverSignature { version: number; agreed_at: string }
+export interface WaiverStatus { current: WaiverTemplate; signed: WaiverSignature | null; needs_signing: boolean }
+export interface CheckinCode { token: string; starts_at: string; ends_at: string; expires_at: string; ttl_seconds: number }
+export interface CheckinResult {
+  checked_in: boolean
+  already_checked_in: boolean
+  student_name: string
+  member_no: string | null
+  health_note: string | null
+  is_first_visit: boolean
+  course_name: string
+  starts_at: string
+  ends_at: string
+  session_id: string
+}
+export interface CardFreeze {
+  id: string
+  frozen_at: string
+  planned_resume_at: string
+  resumed_at?: string | null
+  old_expiry: string
+  new_expiry?: string | null
+  reason: string
+  resume_reason?: string | null
+  status: string
+}
+export interface AppointmentSlot {
+  teacher_id: string
+  teacher_name: string
+  teacher_specialties?: string | null
+  starts_at: string
+  ends_at: string
+  points_cost: string
+  available_rooms: Room[]
+}
+export interface AppointmentSlots { course: { id: string; name: string }; date: string; room_required: boolean; slots: AppointmentSlot[] }

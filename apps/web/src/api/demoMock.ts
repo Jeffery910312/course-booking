@@ -79,6 +79,7 @@ export function resetDemo() {
   const t3 = person('teachers', '周老師', 'teacher3@demo.test', true)
   const s = person('students', '林小明', 'student@demo.test', true)
   const s2 = person('students', '王小華', 'student2@demo.test', true)
+  insert('waiver-templates', { version: 1, title: '教室安全與健康切結書', content: '請於上課前告知授課老師既有傷病與身體不適，並遵循老師的安全指引。\n\n課程中如感到不適，請立即停止並告知老師。請遵守個別課程公告的預約、取消與報到規範。\n\n預覽模式僅供試用，請勿輸入真實健康資訊。', active: true })
   Object.assign(t, { specialties: '基礎瑜珈、呼吸與動作調整', active: true })
   Object.assign(t2, { specialties: '核心肌力與平衡', active: true })
   Object.assign(t3, { specialties: '一對一動作訓練', active: true })
@@ -94,6 +95,7 @@ export function resetDemo() {
   const privateRoom = insert('rooms', { name: '一對一私教房', capacity: 1, active: true })
   const plan = insert('card-plans', { name: '通用 20 點', price_minor: decimal('8000'), grant_points: decimal('20'), plan_kind: 'GENERAL', activation_mode: 'ON_PURCHASE', valid_days: 180, active: true })
   insert('card-plans', { name: '首堂啟用 10 點', price_minor: decimal('3600'), grant_points: decimal('10'), plan_kind: 'GENERAL', activation_mode: 'ON_FIRST_SESSION', valid_months: 3, activation_days: 30, active: true })
+  insert('card-plans', { name: '新客私教體驗 3 點', price_minor: '80000', grant_points: '300', plan_kind: 'GENERAL', activation_mode: 'ON_PURCHASE', valid_days: 30, active: true, first_time_only: true })
   const old = newCard(s.id, { ...plan, name: '即將到期課卡', grant_points: '300', price_minor: '100001' })
   old.expires_at = offset(6)
   ledger(old, 'ADJUSTMENT', -200n, 0n, -allocate(100001n, 200n, 300n), 0n, '示範舊卡已使用點數')
@@ -120,6 +122,17 @@ export function resetDemo() {
   const full = createSession('一對一動作指導', 'ONE_ON_ONE', '300', parallel, 1, privateRoom, t3.id)
   full.demo_occupied = 1
   full.cancel_hours = 0
+  insert('teacher-courses', { teacher_id: t3.id, course_id: full.course_id })
+  for (let weekday = 0; weekday < 7; weekday++) insert('availability', { teacher_id: t3.id, weekday, start_minute: 540, end_minute: 1200, active: true })
+  const forCheckin = createSession('現場報到示範課', 'GROUP', '100', new Date(Date.now() + 5 * 60000).toISOString(), 8, room, t.id)
+  confirmBooking(s.id, forCheckin, [fresh], false).demo_checkin = true
+  const dormant = newCard(s2.id, { ...plan, name: '凍結展延示範課卡', grant_points: '600', price_minor: '240000' })
+  freezeDemoCard(dormant, 14, '示範休課期間', adminAcc.id)
+  journal('OPENING', dormant.id, 'OPENING', 'AVAILABLE', minor(dormant.available_value_minor))
+  const samplePayment = insert('payments', { student_id: s2.id, amount_minor: '90000', reference: 'demo-converted-payment' })
+  const converted = newCard(s2.id, { ...plan, name: '專屬卡轉通用 · 可退款', grant_points: '200', price_minor: '90000' })
+  converted.root_payment_id = samplePayment.id
+  journal('OPENING', converted.id, 'OPENING', 'AVAILABLE', minor(converted.available_value_minor))
   createSession('晨間肌力', 'GROUP', '175', startAt(parallelDay + 1, 8), 8, smallRoom, t2.id)
   createSession('呼吸與動作工作坊', 'WORKSHOP', '250', startAt(Math.max(nextWeek, parallelDay + 2), 14), 12, room, t.id, t.id, 90)
   createSession('戶外身體探索', 'WORKSHOP', '200', startAt(nextWeek + 3, 17), 8, null)
@@ -753,7 +766,7 @@ read('/public/cohorts', 'PUBLIC', () => demoListCohorts(true).map(item => ({
   sessions: item.sessions.map((session: Row) => publicFields(session, publicSessionFields)),
 })))
 read('/public/special-classes', 'PUBLIC', () => demoListSpecials(true).map(item => publicFields(item, [...publicSessionFields, ...basicPublicPricing, 'course_name', 'teacher_name', 'room_name', 'special_title', 'special_description', 'guest_teacher_name', 'active_holds', 'remaining_seats'])))
-read('/public/card-plans', 'PUBLIC', () => table('card-plans').filter(item => item.active && item.plan_kind === 'GENERAL').map(item => publicFields(item, ['id', 'name', 'plan_kind', 'price_minor', 'grant_points', 'category', 'activation_mode', 'valid_days', 'valid_months', 'activation_days', 'fixed_from', 'fixed_until'])))
+read('/public/card-plans', 'PUBLIC', () => table('card-plans').filter(item => item.active && item.plan_kind === 'GENERAL').map(item => publicFields(item, ['id', 'name', 'plan_kind', 'price_minor', 'grant_points', 'category', 'activation_mode', 'valid_days', 'valid_months', 'activation_days', 'fixed_from', 'fixed_until', 'first_time_only'])))
 read('/public/teachers', 'PUBLIC', () => table('teachers').filter(item => item.active !== false).map(item => publicFields(item, ['id', 'name', 'specialties'])))
 
 const selfProfileFields = ['health_note', 'emergency_contact_name', 'emergency_contact_phone', 'birth_date']
@@ -786,6 +799,10 @@ read('/admin/students/:id/profile', admin, ctx => {
   const cards = only('cards', 'student_id', pupil.id)
   const cardFields = ['id', 'status', 'original_points', 'balance_points', 'reserved_points', 'valid_from', 'expires_at', ...(finance ? ['paid_amount_minor', 'available_value_minor', 'reserved_value_minor'] : [])]
   return {
+    waiver: (() => {
+      const state = waiverStatus(pupil.id)
+      return { signed: !state.needs_signing, current_version: state.current.version, signed_version: state.signed?.version ?? null, agreed_at: state.signed?.agreed_at ?? null }
+    })(),
     student: { ...data, user_id: pupil.user_id, ...(showHealth(ctx) ? { admin_note: pupil.admin_note ?? '', tags: pupil.tags ?? [] } : {}) },
     line_linked: data.line_linked,
     dependents: only('dependents', 'student_id', pupil.id).map(item => publicFields(item, ['id', 'name', 'relationship', ...(showHealth(ctx) ? ['notes'] : [])])),
@@ -916,6 +933,11 @@ function couponCode(value: unknown) {
 function quoteOrder(ctx: Context) {
   const plan = row('card-plans', ctx.body.plan_id)
   if (!plan.active) return missing()
+  if (plan.first_time_only) {
+    const sid = student(ctx)
+    if (only('orders', 'student_id', sid).some(item => item.status !== 'CANCELLED') ||
+        only('cards', 'student_id', sid).some(item => item.status !== 'VOIDED')) throw new DemoError(409, 'CONFLICT', 'FIRST_TIME_ONLY')
+  }
   let coupon: OrderPreviewDTO['coupon'] = null
   if (ctx.body.coupon_code !== undefined) {
     const code = couponCode(ctx.body.coupon_code)
@@ -969,6 +991,8 @@ function fulfill(order: Row, reference: string, entry?: Row) {
   if (!entry && table('payments').some(item => item.reference === reference && !item.bank_entry_id)) conflict('此現金收據號已使用。')
   const card = newCard(order.student_id, order.plan_snapshot ?? row('card-plans', order.plan_id), order.total_minor)
   const payment = insert('payments', { order_id: order.id, reference, bank_entry_id: entry?.id, amount_minor: order.total_minor })
+  card.root_payment_id = payment.id
+  card.order_item_id = order.id
   order.status = 'FULFILLED'
   order.card_id = card.id
   if (entry) entry.matched_order_id = order.id
@@ -1435,10 +1459,13 @@ post('/admin/cards/:id/refund', admin, ({ args, body, actor }) => {
   const pts = body.points ? minor(body.points) : balance
   if (pts <= 0n || pts > balance) conflict('退款點數超過可用餘額。')
   const val = allocate(minor(card.available_value_minor), pts, balance)
-  if (val <= 0n) conflict('可退金額須大於 0。')
+  const payment = card.root_payment_id ? row('payments', card.root_payment_id) : table('payments').find(item => item.order_id && item.order_id === card.order_item_id)
+  if (!payment) return missing()
+  const used = only('refund-requests','payment_id',payment.id).filter(item => ['APPROVED','PAID'].includes(item.status)).reduce((sum,item) => sum + minor(item.amount_minor), 0n)
+  if (val <= 0n || used + val > minor(payment.amount_minor)) conflict('退款金額超過原付款可退上限。')
   const entry = ledger(card, 'REFUND_DEBIT', -pts, 0n, -val, 0n, body.reason)
   const req = insert('refund-requests', {
-    id: entry.id, kind: 'CARD_REFUND', order_id: null, payment_id: null, card_id: card.id, student_id: card.student_id,
+    id: entry.id, kind: 'CARD_REFUND', order_id: payment.order_id ?? null, payment_id: payment.id, card_id: card.id, student_id: card.student_id,
     points: pts.toString(), amount_minor: val.toString(), status: 'APPROVED',
     reason: text(body.reason).trim(), requested_by: actor!.id, payment_method: null, reference: null, paid_at: null,
   })
@@ -1472,7 +1499,7 @@ post('/admin/cards/:id/convert-to-general', admin, ({ args, body, actor }) => {
   const pts = minor(src.balance_points)
   const val = minor(src.available_value_minor)
   const dst = insert('cards', {
-    student_id: src.student_id, origin_transfer_id: transferId,
+    student_id: src.student_id, origin_transfer_id: transferId, root_payment_id: src.root_payment_id ?? null,
     plan_snapshot: { name: '專屬卡轉通用', plan_kind: 'GENERAL', category: null, activation_mode: 'ON_PURCHASE', valid_days: validDays, converted_from: src.id },
     status: 'ACTIVE', balance_points: '0', reserved_points: '0', available_value_minor: '0', reserved_value_minor: '0',
     original_points: pts.toString(), paid_amount_minor: val.toString(), valid_from: clock(), activate_by: null, expires_at: offset(validDays),
@@ -1556,6 +1583,7 @@ post('/admin/cards/transfer', admin, ({ actor, body }) => {
   return { transfer_id: transferId, from_card_id: fromCard.id, to_card_id: toCard.id, to_student_id: toStudent.id, points: pts.toString(), amount_minor: val.toString() }
 })
 post('/admin/cards/expire', admin, () => {
+  for (const freeze of table('card-freezes').filter(item => item.status === 'ACTIVE' && date(item.planned_resume_at) <= Date.now())) resumeDemoCard(row('cards', freeze.card_id), 'SCHEDULED_AUTO_UNFREEZE', freeze.actor_id)
   let expired = 0
   for (const card of table('cards')) {
     if (!((card.status === 'ACTIVE' && date(card.expires_at) < Date.now()) || (card.status === 'UNACTIVATED' && date(card.activate_by) < Date.now()))) continue
@@ -2104,6 +2132,7 @@ read('/admin/erp/aging', admin, ({ query }) => {
     { bucket: 'DUE_OVER_180', label: '180 天以上到期' },
     { bucket: 'UNACTIVATED', label: '尚未開卡' },
   ] as const
+  let frozenCount = 0, frozenValue = 0n, frozenPoints = 0n
   const acc = new Map(defs.map(d => [d.bucket, { count: 0, ap: 0n, rp: 0n, av: 0n, rv: 0n }]))
   for (const card of table('cards')) {
     if (card.status === 'VOIDED' || card.status === 'VOID') continue
@@ -2115,7 +2144,10 @@ read('/admin/erp/aging', admin, ({ query }) => {
     else if (card.status === 'UNACTIVATED' || card.status === 'PENDING_ACTIVATION') {
       key = card.activate_by && day(card.activate_by) < taipeiToday ? 'EXPIRED' : 'UNACTIVATED'
     } else if (card.expires_at) {
-      const expDay = day(card.expires_at)
+      const freeze = card.status === 'FROZEN' ? only('card-freezes','card_id',card.id).find(item => item.status === 'ACTIVE') : undefined
+      if (freeze) { frozenCount++; frozenValue += av + rv; frozenPoints += ap + rp }
+      const end = freeze ? new Date(date(freeze.old_expiry) + date(freeze.planned_resume_at) - date(freeze.frozen_at)).toISOString() : card.expires_at
+      const expDay = day(end)
       if (expDay < taipeiToday) key = 'EXPIRED'
       else {
         const [ey, em, ed] = expDay.split('-').map(Number)
@@ -2145,6 +2177,7 @@ read('/admin/erp/aging', admin, ({ query }) => {
   })
   return {
     as_of_date: taipeiToday,
+    frozen_summary: { label: '凍結展延中', card_count: frozenCount, total_value_minor: frozenValue.toString(), available_points: frozenPoints.toString() },
     buckets,
     totals: {
       card_count: totCount,
@@ -2841,6 +2874,200 @@ post('/special-classes/:id/order', st, ctx => {
   const qr = twqr('012', '0000000000000001', minor(amounts.total_minor))
   if (coupon) row('coupons', coupon.id).redeemed_count++
   return { ...insert('orders', { plan_id: plan.id, plan_snapshot: structuredClone(plan), student_id: student(ctx), special_session_id: sess.id, ...amounts, status: 'PENDING_PAYMENT', bank_account_id: 'demo-012', twqr: qr }), is_early_bird }
+})
+
+
+const waiverTemplate = () => table('waiver-templates')[0]!
+function waiverStatus(studentId: string) {
+  const current = waiverTemplate()
+  const signed = only('waiver-signatures', 'student_id', studentId)[0] ?? null
+  return { current, signed, needs_signing: signed?.version !== current.version }
+}
+function signDemoWaiver(studentId: string, version: unknown) {
+  const current = waiverTemplate()
+  if (version !== current.version) throw new DemoError(409, 'WAIVER_VERSION_MISMATCH')
+  return only('waiver-signatures', 'student_id', studentId).find(item => item.version === version)
+    ?? insert('waiver-signatures', { student_id: studentId, template_id: current.id, version, agreed_at: clock() })
+}
+read('/public/waiver', 'PUBLIC', waiverTemplate)
+read('/me/waiver', st, ctx => waiverStatus(student(ctx)))
+post('/me/waiver/sign', st, ctx => signDemoWaiver(student(ctx), ctx.body.version))
+post('/auth/register', 'PUBLIC', ({ body }) => {
+  const email = text(body.email).trim().toLowerCase()
+  assert(/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) && text(body.name).trim().length > 0, '請填寫姓名與有效電子郵件。')
+  assert(typeof body.password === 'string' && body.password.length >= 12 && body.password.length <= 256, '密碼需為 12 至 256 字元。')
+  assert(body.waiver_accepted === true, '請先閱讀並同意切結書。')
+  if (table('accounts').some(item => item.email === email)) throw new DemoError(409, 'CONFLICT', 'EMAIL_EXISTS')
+  const current = waiverTemplate()
+  if (body.waiver_version !== undefined && body.waiver_version !== current.version) throw new DemoError(409, 'WAIVER_VERSION_MISMATCH')
+  const pupil = person('students', text(body.name).trim(), email, true, text(body.phone).trim() || undefined)
+  Object.assign(pupil, { health_note: text(body.health_note), emergency_contact_name: body.emergency_contact_name ?? null, emergency_contact_phone: body.emergency_contact_phone ?? null })
+  const waiver = signDemoWaiver(pupil.id, current.version)
+  const account = row('accounts', pupil.user_id)
+  account.password = body.password
+  loginId = account.id
+  csrf = uuid()
+  return { ...auth(), student: pupil, waiver, waiver_version: current.version }
+})
+
+function newDemoCheckin(booking: Row) {
+  const session = row('sessions', booking.session_id)
+  if (booking.status !== 'CONFIRMED' || !isSessionOpen(session.status) || date(session.ends_at) < Date.now()) return missing()
+  const expires = Date.now() + 300000
+  const codes = table('checkin-codes')
+  tables['checkin-codes'] = codes.filter(item => item.expires > Date.now() - DAY)
+  const entry = insert('checkin-codes', { booking_id: booking.id, expires, token: 'demo.' + uuid() })
+  return { token: entry.token, booking_id: booking.id, session_id: session.id, starts_at: session.starts_at,
+    ends_at: session.ends_at, expires_at: new Date(expires).toISOString(), ttl_seconds: 300 }
+}
+export function demoCheckinToken(): string {
+  const account = table('accounts').find(item => item.id === loginId)
+  if (!account || !(account.roles.includes('TEACHER') || canManage(account.roles, '/admin/checkin/scan', true))) return forbidden()
+  const booking = table('bookings').find(item => item.demo_checkin === true)
+  return booking ? newDemoCheckin(booking).token : missing()
+}
+read('/me/bookings/:id/checkin-qr', st, ctx => newDemoCheckin(belongs(row('bookings', ctx.args[0]), 'student_id', student(ctx))))
+function scanDemoCheckin(ctx: Context, teacherOnly: boolean) {
+  const token = table('checkin-codes').find(item => item.token === text(ctx.body.token).trim())
+  if (!token) throw new DemoError(400, 'INVALID_CHECKIN_TOKEN')
+  if (token.expires <= Date.now()) throw new DemoError(400, 'CHECKIN_TOKEN_EXPIRED')
+  const booking = row('bookings', token.booking_id)
+  const session = row('sessions', booking.session_id)
+  if (teacherOnly && session.actual_teacher_id !== teacher(ctx)) return forbidden()
+  if (booking.status !== 'CONFIRMED' || !isSessionOpen(session.status)) return missing()
+  if (Date.now() < date(session.starts_at) - 45 * 60000) throw new DemoError(409, 'CHECKIN_TOO_EARLY')
+  if (Date.now() > date(session.ends_at)) throw new DemoError(409, 'SESSION_ENDED')
+  const pupil = row('students', booking.student_id)
+  const already_checked_in = booking.attendance_status === 'ATTENDED'
+  booking.attendance_status = 'ATTENDED'
+  const is_first_visit = !only('bookings', 'student_id', pupil.id).some(item => item.status === 'ATTENDED' && date(item.starts_at) < date(booking.starts_at))
+  return { checked_in: true, already_checked_in, booking_id: booking.id, session_id: session.id, student_id: pupil.id,
+    student_name: pupil.name, member_no: pupil.member_no ?? null, health_note: pupil.health_note ?? '', is_first_visit,
+    course_name: sessionInfo(session).name, starts_at: session.starts_at, ends_at: session.ends_at }
+}
+post('/admin/checkin/scan', admin, ctx => scanDemoCheckin(ctx, false))
+post('/teachers/me/checkin/scan', te, ctx => scanDemoCheckin(ctx, true))
+
+export function demoPrivateCourses() {
+  return table('courses').filter(item => item.type === 'ONE_ON_ONE' && item.active !== false)
+    .map(item => ({ id: item.id, name: text(item.name), type: text(item.type) }))
+}
+read('/admin/teacher-courses', admin, () => table('teacher-courses').map(item => {
+  const course = row('courses', item.course_id)
+  return { ...item, teacher_name: row('teachers', item.teacher_id).name, course_name: course.name, course_type: course.type, duration_minutes: course.duration_minutes, points_cost: course.points_cost }
+}))
+post('/admin/teacher-courses', admin, ({ body }) => {
+  const instructor = row('teachers', body.teacher_id)
+  const course = row('courses', body.course_id)
+  assert(instructor.active !== false && course.active !== false, '老師與課程須已啟用。')
+  if (only('teacher-courses', 'teacher_id', instructor.id).some(item => item.course_id === course.id)) conflict('已存在此師資配對。')
+  return insert('teacher-courses', { teacher_id: instructor.id, course_id: course.id })
+})
+on('DELETE', '/admin/teacher-courses/:id', admin, ({ args }) => {
+  const pairing = row('teacher-courses', args[0])
+  remove('teacher-courses', pairing.id)
+  return { id: pairing.id }
+})
+function demoPrivateCourse(id: unknown) {
+  const course = table('courses').find(item => item.id === id && item.active !== false && item.type === 'ONE_ON_ONE')
+  if (!course) throw new DemoError(400, 'NOT_ONE_ON_ONE_COURSE')
+  return course
+}
+const demoOpenRooms = () => table('rooms').filter(item => item.active !== false && item.capacity >= 1).sort((a,b) => text(a.name).localeCompare(text(b.name), 'zh-TW') || a.id.localeCompare(b.id))
+function demoRoomFree(room: Row, start: number, end: number) {
+  return !only('sessions', 'room_id', room.id).some(item => item.status !== 'CANCELLED' && date(item.starts_at) < end && date(item.ends_at) > start)
+}
+function demoTeacherFree(instructor: Row, start: number, end: number) {
+  return !only('sessions','actual_teacher_id',instructor.id).some(item => item.status !== 'CANCELLED' && date(item.starts_at) < end && date(item.ends_at) > start)
+    && !only('time-offs','teacher_id',instructor.id).some(item => item.active && date(item.starts_at) < end && date(item.ends_at) > start)
+}
+function demoListSlots(ctx: Context) {
+  const course = demoPrivateCourse(ctx.query.get('course_id'))
+  const selectedDate = text(ctx.query.get('date'))
+  const midnight = date(selectedDate + 'T00:00:00+08:00')
+  assert(/^\d{4}-\d\d-\d\d$/.test(selectedDate) && Number.isFinite(midnight) && day(new Date(midnight).toISOString()) === selectedDate, '請填寫有效的台北日期。')
+  const weekday = new Date(selectedDate + 'T00:00:00Z').getUTCDay()
+  const rooms = demoOpenRooms()
+  const requested = ctx.query.get('teacher_id')
+  const slots: { teacher_id: string; teacher_name: string; teacher_specialties: string; starts_at: string; ends_at: string; points_cost: string; available_rooms: Record<string, unknown>[] }[] = []
+  const found = new Set<string>()
+  for (const pairing of only('teacher-courses', 'course_id', course.id)) {
+    const instructor = row('teachers', pairing.teacher_id)
+    if (instructor.active === false || (requested && instructor.id !== requested)) continue
+    const rule = only('price-rules', 'teacher_id', instructor.id).find(item => item.course_id === course.id)
+    const periods = only('availability', 'teacher_id', instructor.id).filter(item => item.active && item.weekday === weekday)
+    for (const period of periods) {
+      for (let minute = Number(period.start_minute); minute + Number(course.duration_minutes) <= period.end_minute; minute += 30) {
+        const start = midnight + minute * 60000, end = start + course.duration_minutes * 60000
+        const key = instructor.id + ':' + start
+        if (found.has(key) || start <= Date.now() || !demoTeacherFree(instructor, start, end)) continue
+        const free = rooms.filter(room => demoRoomFree(room, start, end)).map(room => ({ id: room.id, name: room.name, capacity: room.capacity }))
+        if (rooms.length && !free.length) continue
+        found.add(key)
+        slots.push({ teacher_id: instructor.id, teacher_name: instructor.name, teacher_specialties: instructor.specialties ?? '',
+          starts_at: new Date(start).toISOString(), ends_at: new Date(end).toISOString(), points_cost: text(rule?.points_cost ?? course.points_cost), available_rooms: free })
+      }
+    }
+  }
+  slots.sort((a,b) => date(a.starts_at) - date(b.starts_at) || a.teacher_name.localeCompare(b.teacher_name, 'zh-TW'))
+  return { course: publicFields(course, ['id','name','category','duration_minutes','points_cost']), date: selectedDate, room_required: rooms.length > 0, slots }
+}
+read('/public/appointments/courses', 'PUBLIC', () =>
+  table('courses')
+    .filter(item => item.active !== false && item.type === 'ONE_ON_ONE')
+    .map(item => publicFields(item, ['id', 'name', 'category', 'type', 'duration_minutes', 'points_cost'])),
+)
+read('/public/appointments/slots', 'PUBLIC', demoListSlots)
+read('/appointments/slots', st, demoListSlots)
+post('/appointments/book', st, ctx => {
+  const course = demoPrivateCourse(ctx.body.course_id)
+  const instructor = row('teachers', ctx.body.teacher_id)
+  if (instructor.active === false || !only('teacher-courses','teacher_id',instructor.id).some(item => item.course_id === course.id)) throw new DemoError(409, 'TEACHER_NOT_QUALIFIED')
+  const start = date(ctx.body.starts_at), end = start + course.duration_minutes * 60000
+  assert(Number.isFinite(start) && start > Date.now(), '請選擇未來的私教時段。')
+  const local = new Date(start + 8 * 3600000)
+  const endLocal = new Date(end + 8 * 3600000)
+  const minutes = local.getUTCHours() * 60 + local.getUTCMinutes() + (local.getUTCSeconds() + local.getUTCMilliseconds() / 1000) / 60
+  const endMinutes = (end - start) / 60000 + minutes
+  const available = only('availability','teacher_id',instructor.id).some(item => item.active && item.weekday === local.getUTCDay() && minutes >= item.start_minute && endMinutes <= item.end_minute)
+  if (!available || endLocal.getUTCDate() !== local.getUTCDate() && endMinutes > 1440 || !demoTeacherFree(instructor, start, end)) throw new DemoError(409, 'UNAVAILABLE')
+  const rooms = demoOpenRooms()
+  const chosen = rooms.find(item => (!ctx.body.room_id || item.id === ctx.body.room_id) && demoRoomFree(item, start, end))
+  if (!chosen && (rooms.length || ctx.body.room_id)) throw new DemoError(409, 'NO_ROOM_AVAILABLE')
+  const session = insert('sessions', { course_id: course.id, room_id: chosen?.id ?? null, scheduled_teacher_id: instructor.id, actual_teacher_id: instructor.id,
+    starts_at: new Date(start).toISOString(), ends_at: new Date(end).toISOString(), capacity: 1, cancel_hours: 12, status: 'PUBLISHED' })
+  const booking = confirmBooking(student(ctx), session)
+  return { session: { ...session, booked_count: 1 }, booking }
+})
+
+read('/admin/cards/:id/freezes', admin, ({ args }) => only('card-freezes','card_id',args[0]))
+function freezeDemoCard(card: Row, freezeDays: number, reason: string, actor: string) {
+  if (card.status !== 'ACTIVE' || date(card.expires_at) <= Date.now() || minor(card.reserved_points) !== 0n || minor(card.balance_points) <= 0n) conflict('僅能凍結有效、有餘額且無保留點數的課卡。')
+  const now = Date.now()
+  const freeze = insert('card-freezes', { card_id: card.id, frozen_at: new Date(now).toISOString(), planned_resume_at: new Date(now + freezeDays * DAY).toISOString(),
+    old_expiry: card.expires_at, status: 'ACTIVE', reason, actor_id: actor })
+  card.status = 'FROZEN'
+  return { card, freeze }
+}
+function resumeDemoCard(card: Row, reason: string, actor: string) {
+  const freeze = only('card-freezes','card_id',card.id).find(item => item.status === 'ACTIVE')
+  if (card.status !== 'FROZEN' || !freeze) return conflict('課卡目前未凍結。')
+  const planned = Math.round((date(freeze.planned_resume_at) - date(freeze.frozen_at)) / DAY)
+  const extended_days = Math.min(planned, Math.max(1, Math.ceil((Date.now() - date(freeze.frozen_at)) / DAY)))
+  const new_expiry = new Date(date(freeze.old_expiry) + extended_days * DAY).toISOString()
+  Object.assign(freeze, { status: 'RESUMED', resumed_at: clock(), new_expiry, resume_reason: reason, resume_actor_id: actor })
+  Object.assign(card, { status: 'ACTIVE', expires_at: new_expiry })
+  return { card, freeze, extended_days }
+}
+post('/admin/cards/:id/freeze', admin, ({ args, body, actor }) => {
+  requireReason(body)
+  const days = Number(body.freeze_days)
+  assert(Number.isInteger(days) && days >= 1 && days <= 180, '凍結天數須為 1 至 180 天。')
+  return freezeDemoCard(row('cards', args[0]), days, text(body.reason), actor!.id)
+})
+post('/admin/cards/:id/unfreeze', admin, ({ args, body, actor }) => {
+  requireReason(body)
+  return resumeDemoCard(row('cards', args[0]), text(body.reason), actor!.id)
 })
 
 export function demoRequest(path: string, method: string, headers: Headers, payload?: string): Response {

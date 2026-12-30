@@ -7,6 +7,7 @@ import type { Attendance, Estimate, Room, Row, Session, Statement as PayStatemen
 import Account from '../components/Account.vue'
 import AnnouncementBoard from '../components/AnnouncementBoard.vue'
 import Badge from '../components/Badge.vue'
+import CheckinScanner from '../components/CheckinScanner.vue'
 import CalendarBoard from '../components/CalendarBoard.vue'
 import DataTable from '../components/DataTable.vue'
 import Empty from '../components/Empty.vue'
@@ -196,6 +197,7 @@ function showStatement(summary: PayStatement) {
     </template>
 
     <template v-else-if="page === 'attendance'">
+      <div class="actions"><CheckinScanner endpoint="/teachers/me/checkin/scan" @checked="selected?.id === $event.session_id && openRoster(selected)" /></div>
       <section class="panel stack">
         <label>實際授課場次
           <select :value="selected?.id ?? ''" :disabled="busy" @change="event => { const item = attendanceSessions.find(session => session.id === (event.target as HTMLSelectElement).value); if (item) openRoster(item); else { roster.reset(); selected = undefined; users = []; choices = {} } }">

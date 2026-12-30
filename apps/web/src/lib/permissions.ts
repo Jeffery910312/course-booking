@@ -3,7 +3,7 @@ export const roleCodes = [...managementRoles, 'TEACHER', 'STUDENT'] as const
 export type WebRole = typeof roleCodes[number]
 
 export const isAdmin = (roles: readonly string[] = []) => managementRoles.some(role => roles.includes(role))
-const operations = new Set('courses bookings waitlist dependents rooms sessions session-series cohorts special-classes students teachers availability time-offs price-rules announcements claims notifications'.split(' '))
+const operations = new Set('courses checkin teacher-courses bookings waitlist dependents rooms sessions session-series cohorts special-classes students teachers availability time-offs price-rules announcements claims notifications'.split(' '))
 const financial = new Set('pay-rules payroll-runs payroll-statements accounting accounting-periods erp reconciliation-runs refunds bank orders cards card-plans coupons ledger'.split(' '))
 const system = new Set('users notifications claims audit-logs parallel migrations line'.split(' '))
 export function canManage(roles: readonly string[], path: string, write = false, waive = false) {
@@ -16,7 +16,7 @@ export function canManage(roles: readonly string[], path: string, write = false,
     ['/admin/students', '/admin/teachers', '/admin/courses', '/admin/cohorts'].includes(path) ||
     /^\/admin\/students\/[^/]+\/profile$/.test(path)
   )))) return true
-  return roles.includes('OPS_ADMIN') && (operations.has(resource) || path === '/admin/line/status' ||
+  return roles.includes('OPS_ADMIN') && (operations.has(resource) || (!write && /^\/admin\/cards\/[^/]+\/freezes$/.test(path)) || path === '/admin/line/status' ||
     (write && ['/admin/orders', '/admin/orders/preview'].includes(path)))
 }
 

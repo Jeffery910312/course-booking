@@ -276,11 +276,34 @@ export async function lockBank(s: Sql) {
   await s.rows("select pg_advisory_xact_lock(82008)");
 }
 const last = z.string().regex(/^\d{5}$/);
+async function generalQuote(
+  c: Ctx,
+  b: z.infer<typeof orderInput>,
+  redeem: boolean,
+) {
+  // Check eligibility before coupon limits so a concurrent repeat gets the same
+  // response whether it includes a coupon or not.
+  const base = await quote(c, { plan_id: b.plan_id }, redeem);
+  ensure(base.plan.plan_kind === "GENERAL", "INTERNAL_PLAN");
+  if (base.plan.first_time_only) {
+    const student = c.u.student_id;
+    if (redeem)
+      await c.s.one("select id from students where id=$1 for update", student);
+    // A separate statement sees the prior buyer's commit after waiting for the lock.
+    const ineligible = await c.s.maybe(
+      `select 1 where
+      exists(select from orders where student_id=$1 and status<>'CANCELLED')
+      or exists(select from student_cards where student_id=$1 and status<>'VOIDED')`,
+      student,
+    );
+    if (ineligible) fail("CONFLICT", 409, "FIRST_TIME_ONLY");
+  }
+  return b.coupon_code ? quote(c, b, redeem) : base;
+}
 async function createOrder(c: Ctx, b: z.infer<typeof orderInput>) {
   const { s, u } = c,
-    { plan: p, pricing } = await quote(c, b, true),
+    { plan: p, pricing } = await generalQuote(c, b, true),
     a = bank();
-  ensure(p.plan_kind === "GENERAL", "INTERNAL_PLAN");
   const { coupon, subtotal_minor, discount_minor, total_minor } = pricing;
   const o = await s.insert("orders", {
     student_id: u.student_id,
@@ -326,7 +349,7 @@ export function sales(route: Route) {
     "/orders/preview",
     "STUDENT",
     orderInput,
-    async (c, b) => (await quote(c, b, false)).pricing,
+    async (c, b) => (await generalQuote(c, b, false)).pricing,
   );
   route(
     "POST",
@@ -351,8 +374,11 @@ export function sales(route: Route) {
     "ADMIN",
     counterInput,
     async (c, b) => {
-      const result = await quote(await forStudent(c, b.student_id), b, false);
-      ensure(result.plan.plan_kind === "GENERAL", "INTERNAL_PLAN");
+      const result = await generalQuote(
+        await forStudent(c, b.student_id),
+        b,
+        false,
+      );
       return result.pricing;
     },
   );

@@ -7,7 +7,7 @@ function offlineShell(): Plugin {
     name: 'booking-offline-shell',
     apply: 'build',
     generateBundle(_options, bundle) {
-      const files = ['/', '/icon.svg', '/manifest.webmanifest', ...Object.keys(bundle).filter(name => name.startsWith('assets/')).map(name => `/${name}`)].sort()
+      const files = ['/', '/icon.svg', '/icon-192.png', '/icon-512.png', '/manifest.webmanifest', ...Object.keys(bundle).filter(name => name.startsWith('assets/')).map(name => `/${name}`)].sort()
       const version = createHash('sha256').update(JSON.stringify(files)).digest('hex').slice(0, 12)
       this.emitFile({
         type: 'asset', fileName: 'sw.js', source: `

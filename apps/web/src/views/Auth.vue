@@ -5,6 +5,7 @@ import { loginDestination, rememberLineReturn } from '../router'
 import { ArrowRight } from 'lucide-vue-next'
 import { get, write } from '../api/client'
 import type { LineConfig } from '../api/types'
+import RegistrationForm from '../components/RegistrationForm.vue'
 import Feedback from '../components/Feedback.vue'
 import { authIssue, login, loginWithLine, useAction } from '../lib/state'
 
@@ -107,7 +108,7 @@ function submit() {
         confirmPassword.value = ''
       }
       code.value = ''
-      await router.replace({ path: '/login', query: { claimed: '1' } })
+      await router.replace({ path: '/login', query: { claimed: '1', redirect: route.query.redirect } })
     }
   })
 }
@@ -115,6 +116,11 @@ function submit() {
 
 <template>
   <section class="auth-card panel">
+    <nav class="tabs" aria-label="帳號操作">
+      <RouterLink class="button secondary small" :to="{ path: '/login', query: { redirect: route.query.redirect } }">登入</RouterLink>
+      <RouterLink class="button secondary small" :to="{ path: '/register', query: { redirect: route.query.redirect } }">新會員註冊</RouterLink>
+      <RouterLink class="button secondary small" :to="{ path: '/claim', query: { redirect: route.query.redirect } }">帳號認領</RouterLink>
+    </nav>
     <template v-if="route.path === '/login'">
       <h1>歡迎回到日常教室</h1>
       <p class="quiet">登入以查看課程、預約與教室營運資訊。</p>
@@ -138,6 +144,7 @@ function submit() {
       </div>
       <RouterLink to="/claim">認領帳號／重設密碼 <ArrowRight :size="15" /></RouterLink>
     </template>
+    <RegistrationForm v-else-if="route.path === '/register'" @registered="router.replace(loginDestination(route.query.redirect))" />
     <template v-else>
       <h1>認領帳號／重設密碼</h1>
       <div class="tabs"><button type="button" :class="{ active: mode === 'request' }" :disabled="busy" @click="mode = 'request'; error = ''; notice = ''">申請舊帳號認領</button><button type="button" :class="{ active: mode === 'verify' }" :disabled="busy" @click="mode = 'verify'; error = ''; notice = ''">輸入認領碼／重設碼</button></div>

@@ -180,9 +180,11 @@ export function refunds(route: Route) {
     async (c, b) => {
       const { s, ref, u } = c;
       const card = await s.one(
-        `select c.*,i.order_id,p.id payment_id,p.amount_minor payment_amount
- from student_cards c join order_items i on i.id=c.order_item_id join payments p on p.order_id=i.order_id
- where c.id=$1 and c.status in ('ACTIVE','PENDING_ACTIVATION') for update of c,i,p`,
+        `select c.*,p.order_id,p.id payment_id,p.amount_minor payment_amount
+ from student_cards c left join order_items i on i.id=c.order_item_id
+ join payments p on p.id=c.root_payment_id or (c.root_payment_id is null and p.order_id=i.order_id)
+ join orders o on o.id=p.order_id and o.student_id=c.student_id
+ where c.id=$1 and c.status in ('ACTIVE','PENDING_ACTIVATION') for update of c,p`,
         ref,
       );
       const balance = BigInt(card.balance_points),
@@ -313,6 +315,8 @@ export function refunds(route: Route) {
       const dst = await s.insert("student_cards", {
         student_id: src.student_id,
         origin_transfer_id: transfer_id,
+        root_payment_id: src.root_payment_id ?? null,
+        root_order_id: src.root_order_id ?? null,
         original_points: points,
         paid_amount_minor: amount_minor,
         plan_snapshot: plan,

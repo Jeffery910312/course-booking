@@ -1,3 +1,4 @@
+import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { cancelDirectOrders } from "./sales.ts";
 import { allocate } from "@booking/shared";
 import {
@@ -20,6 +21,113 @@ import {
 import { validity, expire, cards } from "./cards.ts";
 import { snapshot } from "./payroll.ts";
 import { enqueueNotification } from "./line.ts";
+
+const checkinTtl = 300;
+const checkinFallback = randomBytes(32);
+const checkinPayload = z.strictObject({
+  v: z.literal(1), bid: id, sid: id, uid: id, exp: z.int().positive(),
+});
+
+function checkinMac(value: string) {
+  const { CHECKIN_SIGNING_SECRET, SESSION_SECRET, DATABASE_URL } = process.env;
+  const secret = CHECKIN_SIGNING_SECRET || SESSION_SECRET ||
+    (DATABASE_URL
+      ? createHash("sha256").update("checkin:" + DATABASE_URL).digest("hex")
+      : checkinFallback);
+  return createHmac("sha256", secret).update(value).digest();
+}
+
+function checkinFailure(code: string, status = 400): never {
+  throw Object.assign(new Failure(status, status === 400 ? "INVALID" : "CONFLICT", code), { code });
+}
+
+function verifyCheckin(token: string) {
+  const parts = token.length <= 512 && /^cb1\.([A-Za-z0-9_-]+)\.([A-Za-z0-9_-]{43})$/.exec(token);
+  if (!parts || parts[0] !== token) checkinFailure("INVALID_CHECKIN_TOKEN");
+  const raw = Buffer.from(parts[1], "base64url");
+  const sig = Buffer.from(parts[2], "base64url");
+  const expected = checkinMac("cb1." + parts[1]);
+  if (sig.length !== expected.length || !timingSafeEqual(sig, expected) ||
+      sig.toString("base64url") !== parts[2] || raw.toString("base64url") !== parts[1]) {
+    checkinFailure("INVALID_CHECKIN_TOKEN");
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw.toString("utf8"));
+  } catch {
+    checkinFailure("INVALID_CHECKIN_TOKEN");
+  }
+  const payload = checkinPayload.safeParse(parsed);
+  if (!payload.success) checkinFailure("INVALID_CHECKIN_TOKEN");
+  if (payload.data.exp <= Math.floor(Date.now() / 1000)) checkinFailure("CHECKIN_TOKEN_EXPIRED");
+  return payload.data;
+}
+
+function checkinRoutes(route: Route) {
+  route("GET", "/me/bookings/:id/checkin-qr", "STUDENT", empty, async ({ s, u, ref }) => {
+    const row = await s.one(
+      `select b.id, b.session_id, a.starts_at, a.ends_at, d.user_id
+       from bookings b join class_sessions a on a.id=b.session_id
+       join students d on d.id=b.student_id
+       where b.id=$1 and b.student_id=$2 and d.user_id=$3
+         and b.status='CONFIRMED' and a.status='PUBLISHED' and a.ends_at>clock_timestamp()`,
+      ref, u.student_id, u.id,
+    );
+    const exp = Math.floor(Date.now() / 1000) + checkinTtl;
+    const value = "cb1." + Buffer.from(JSON.stringify({
+      v: 1, bid: row.id, sid: row.session_id, uid: row.user_id, exp,
+    })).toString("base64url");
+    return {
+      token: value + "." + checkinMac(value).toString("base64url"),
+      booking_id: row.id, session_id: row.session_id, starts_at: row.starts_at,
+      ends_at: row.ends_at, expires_at: new Date(exp * 1000).toISOString(), ttl_seconds: checkinTtl,
+    };
+  });
+
+  for (const role of ["ADMIN", "TEACHER"] as const) {
+    const path = role === "ADMIN" ? "/admin/checkin/scan" : "/teachers/me/checkin/scan";
+    // The signed QR is longer than the shared 240-character text field.
+    route("POST", path, role, z.strictObject({ token: z.string().trim() }), async ({ s, u }, b) => {
+      const payload = verifyCheckin(b.token);
+      // Match the lock order used by cancellation and manual attendance.
+      const session = await s.one(
+        `select a.id, a.actual_teacher_id, a.starts_at, a.ends_at, k.name as course_name
+         from class_sessions a join courses k on k.id=a.course_id
+         where a.id=$1 and a.status='PUBLISHED' for update of a`,
+        payload.sid,
+      );
+      if (role === "TEACHER") owned(session.actual_teacher_id === u.teacher_id);
+      const student = await s.one(
+        `select b.student_id, d.name as student_name, d.member_no, d.health_note,
+         not exists(select from bookings h where h.student_id=b.student_id
+           and h.status='ATTENDED' and h.starts_at<b.starts_at) as is_first_visit
+         from bookings b join students d on d.id=b.student_id
+         where b.id=$1 and b.session_id=$2 and d.user_id=$3 and b.status='CONFIRMED'
+         for update of b`,
+        payload.bid, payload.sid, payload.uid,
+      );
+      const now = Date.now();
+      if (payload.exp <= Math.floor(now / 1000)) checkinFailure("CHECKIN_TOKEN_EXPIRED");
+      if (now < session.starts_at.getTime() - 45 * 60000) checkinFailure("CHECKIN_TOO_EARLY", 409);
+      if (now > session.ends_at.getTime()) checkinFailure("SESSION_ENDED", 409);
+      const attendance = await s.maybe("select status from attendance_records where booking_id=$1", payload.bid);
+      const already_checked_in = attendance?.status === "ATTENDED";
+      if (!already_checked_in) {
+        await openDate(s, session.starts_at);
+        await s.rows(
+          `insert into attendance_records(booking_id,status,checked_by) values($1,'ATTENDED',$2)
+           on conflict(booking_id) do update set status=excluded.status, checked_by=excluded.checked_by`,
+          payload.bid, u.id,
+        );
+      }
+      return {
+        checked_in: true, already_checked_in, booking_id: payload.bid, session_id: session.id,
+        ...student, course_name: session.course_name, starts_at: session.starts_at,
+        ends_at: session.ends_at,
+      };
+    });
+  }
+}
 function taipeiTime(date: Date) {
   return new Intl.DateTimeFormat("sv-SE", {
     timeZone: "Asia/Taipei",
@@ -363,6 +471,7 @@ export async function autoCancel(c: Ctx) {
   return { cancelled: session_ids.length, session_ids };
 }
 export function bookings(route: Route) {
+  checkinRoutes(route);
   route("POST", "/admin/sessions/auto-cancel", "FINANCE", empty, autoCancel);
   cards(route);
   const req = z.strictObject({ session_id: id });

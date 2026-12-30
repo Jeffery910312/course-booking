@@ -2,10 +2,11 @@
 import { computed, onMounted, ref } from 'vue'
 import { formatUnits } from '@booking/shared'
 import { get, write } from '../../api/client'
-import type { Card, CardTransfer, LedgerEntry, Row } from '../../api/types'
+import type { Card, CardFreeze, CardTransfer, LedgerEntry, Row } from '../../api/types'
 import Command from '../../components/Command.vue'
 import DataTable from '../../components/DataTable.vue'
 import Empty from '../../components/Empty.vue'
+import FreezeHistory from '../../components/FreezeHistory.vue'
 import Feedback from '../../components/Feedback.vue'
 import Modal from '../../components/Modal.vue'
 import ResourceEditor from '../../components/ResourceEditor.vue'
@@ -22,6 +23,7 @@ const students = ref<Row[]>([])
 const transfers = ref<CardTransfer[]>([])
 const search = ref('')
 const recent = ref<LedgerEntry>()
+const freezeCardId = ref('')
 const ledgerCard = ref<Card>()
 const ledgerEntries = ref<LedgerEntry[]>([])
 const ledgerAction = useAction()
@@ -29,7 +31,8 @@ const copiedLedgerId = ref('')
 const { busy, error, notice, run } = useAction()
 const { command, confirm, post } = useCommand()
 const canMove = (card: Card) => card.status === 'ACTIVE' && BigInt(card.balance_points) > 0n
-const canRefund = (card: Card) => ['ACTIVE', 'PENDING_ACTIVATION'].includes(card.status) && BigInt(card.balance_points) > 0n
+const canRefund = (card: Card) => ['ACTIVE', 'PENDING_ACTIVATION'].includes(card.status) && BigInt(card.balance_points) > 0n && Boolean(card.order_item_id || card.root_payment_id)
+const canFreeze = (card: Card) => card.status === 'ACTIVE' && BigInt(card.reserved_points) === 0n && BigInt(card.balance_points) > 0n && Date.parse(card.expires_at ?? '') > Date.now()
 const isDedicated = (card: Card) => {
   const cat = card.plan_snapshot?.category ?? ''
   return (cat.startsWith('__COHORT__:') || cat.startsWith('__SPECIAL__:')) &&
@@ -55,6 +58,7 @@ const transferRows = computed(() => transfers.value.map(item => ({
 const fixed = (state: FormState) => state.activation_mode === 'FIXED_PERIOD'
 const duration = (state: FormState) => !!state.activation_mode && !fixed(state)
 const planFields: Field[] = [
+  { key: 'first_time_only', label: '限新客首次體驗購買', type: 'check' },
   textField('name', '方案名稱'), decimal('price_minor', '售價（整元）'), decimal('grant_points', '發放點數（點）'), textField('category', '適用分類', true),
   select('activation_mode', '啟用方式', [option('ON_PURCHASE', '購買時啟用'), option('ON_FIRST_SESSION', '首堂啟用'), option('FIXED_PERIOD', '固定效期')]),
   { ...integer('valid_days', '效期（天）', 1), optional: true, visible: state => duration(state) && !state.valid_months, hint: '效期請選天或月。' },
@@ -200,6 +204,23 @@ function reverseFromLedger(id: string) {
   ledgerCard.value = undefined
   reverse(id)
 }
+function freeze(card: Card) {
+  post<{ freeze: CardFreeze }>('/admin/cards/' + card.id + '/freeze', {
+    title: '凍結課卡', description: '凍結期間保留點數與原預收價值，課卡暫停使用。',
+    fields: [integer('freeze_days', '凍結天數', 1, 180), reason], button: '確認凍結',
+  }, async result => {
+    await refresh()
+    notice.value = '課卡已凍結，預計於 ' + dateTime(result.freeze.planned_resume_at) + ' 解凍。'
+  })
+}
+function unfreeze(card: Card) {
+  post<{ card: Card; extended_days: number }>('/admin/cards/' + card.id + '/unfreeze', {
+    title: '提前解凍', fields: [reason], button: '確認提前解凍',
+  }, async result => {
+    await refresh()
+    notice.value = '已順延 ' + result.extended_days + ' 天，新到期日 ' + dateTime(result.card.expires_at) + '。'
+  })
+}
 function refundCard(card: Card) {
   confirm({
     title: '申請課卡退款',
@@ -234,7 +255,7 @@ function convertToGeneral(card: Card) {
 </script>
 <template>
   <div class="tabs"><button :class="{ active: tab === 'plans' }" @click="tab = 'plans'">課卡方案</button><button :class="{ active: tab === 'cards' }" @click="tab = 'cards'; refresh()">學生課卡</button><button :class="{ active: tab === 'coupons' }" @click="tab = 'coupons'">折價券</button><button :class="{ active: tab === 'transfers' }" @click="tab = 'transfers'; refreshTransfers()">移轉紀錄</button></div>
-  <ResourceEditor v-if="tab === 'plans'" title="課卡方案" path="/admin/card-plans" :fields="planFields" :columns="{ name: '方案', price_minor: '售價', grant_points: '點數', activation_mode: '啟用方式', valid_days: '效期天數', valid_months: '效期月數', active: '啟用' }" removable />
+  <ResourceEditor v-if="tab === 'plans'" title="課卡方案" path="/admin/card-plans" :fields="planFields" :columns="{ name: '方案', price_minor: '售價', grant_points: '點數', activation_mode: '啟用方式', valid_days: '效期天數', valid_months: '效期月數', first_time_only: '新客限定', active: '啟用' }" removable />
   <Coupons v-else-if="tab === 'coupons'" />
   <section v-else-if="tab === 'transfers'" class="panel stack">
     <div class="section-head"><h2>課卡移轉紀錄</h2><div class="actions"><button class="secondary small" :disabled="busy" @click="refreshTransfers">重新整理</button><button class="primary small" :disabled="!transfers.length" @click="exportTransfers">匯出 CSV</button></div></div>
@@ -248,8 +269,11 @@ function convertToGeneral(card: Card) {
     <div v-if="recent" class="message success"><div>人工調整流水 <code class="wrap">{{ recent.id }}</code></div><button class="secondary small" @click="reverse(recent.id)">沖正此筆</button></div>
     <DataTable :rows="visible" :columns="{ student: '學生', plan: '課卡', status: '狀態', balance_points: '可用', reserved_points: '待核銷', available_value_minor: '可用價值', reserved_value_minor: '待核銷價值', valid_from: '生效', expires_at: '到期' }">
       <template #actions="{ row }">
+        <button v-if="canFreeze(row as Card) && allowed('/admin/cards/' + (row as Card).id + '/freeze', 'POST')" class="secondary small" @click="freeze(row as Card)">凍結課卡</button>
+        <button v-if="(row as Card).status === 'FROZEN' && allowed('/admin/cards/' + (row as Card).id + '/unfreeze', 'POST')" class="primary small" @click="unfreeze(row as Card)">提前解凍</button>
+        <button v-if="allowed('/admin/cards/' + (row as Card).id + '/freezes')" class="secondary small" @click="freezeCardId = (row as Card).id">凍結歷程</button>
         <button class="secondary small" @click="openLedger(row as Card)">流水</button>
-        <button v-if="!['PENDING_ACTIVATION', 'UNACTIVATED'].includes((row as Card).status)" class="secondary small" @click="extend((row as Card).id)">展延</button>
+        <button v-if="!['PENDING_ACTIVATION', 'UNACTIVATED', 'FROZEN'].includes((row as Card).status)" class="secondary small" @click="extend((row as Card).id)">展延</button>
         <button v-if="(row as Card).status === 'ACTIVE'" class="secondary small" @click="adjust((row as Card).id)">補扣點</button>
         <button v-if="canMove(row as Card)" class="secondary small" @click="rollover(row as Card)">結轉</button>
         <button v-if="canMove(row as Card)" class="secondary small" @click="transfer(row as Card)">轉讓</button>
@@ -258,6 +282,7 @@ function convertToGeneral(card: Card) {
       </template>
     </DataTable>
   </section>
+  <FreezeHistory v-if="freezeCardId" :card-id="freezeCardId" @close="freezeCardId = ''" />
   <Modal v-if="ledgerCard" :title="'課卡不可變流水 — ' + (ledgerCard.plan_snapshot?.name ?? shortId(ledgerCard.id))" @close="ledgerCard = undefined">
     <p class="quiet">課卡 UUID：<code class="wrap">{{ ledgerCard.id }}</code></p>
     <Feedback :busy="ledgerAction.busy.value" :error="ledgerAction.error.value" />

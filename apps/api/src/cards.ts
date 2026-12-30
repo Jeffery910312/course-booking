@@ -95,6 +95,72 @@ async function postTransfer(
   return { transfer_id, from_card_id, to_card_id, points, amount_minor };
 }
 
+const dayMs = 86_400_000;
+
+async function unfreezeCard(
+  c: Ctx,
+  cardId: string,
+  reason: string,
+  actorId: string,
+) {
+  const { s } = c;
+  const before = await s.one(
+    "select * from student_cards where id=$1 for update",
+    cardId,
+  );
+  ensure(before.status === "FROZEN", "CARD_NOT_FROZEN");
+  c.before = before;
+  const freeze = await s.one(
+    "select * from card_freezes where card_id=$1 and status='ACTIVE' for update",
+    cardId,
+  );
+  const now = new Date();
+  const plannedDays = Math.max(
+    1,
+    Math.round(
+      (freeze.planned_resume_at.getTime() - freeze.frozen_at.getTime()) / dayMs,
+    ),
+  );
+  const elapsedMs = Math.max(0, now.getTime() - freeze.frozen_at.getTime());
+  const actualDays = Math.min(
+    plannedDays,
+    Math.max(1, Math.ceil(elapsedMs / dayMs)),
+  );
+  const newExpiry = new Date(freeze.old_expiry.getTime() + actualDays * dayMs);
+  const resumed = await s.one(
+    `update card_freezes set status='RESUMED',resumed_at=$2,new_expiry=$3,resume_reason=$4,resume_actor_id=$5
+       where id=$1 and status='ACTIVE' returning *`,
+    freeze.id,
+    now,
+    newExpiry,
+    reason,
+    actorId,
+  );
+  await s.insert("card_extensions", {
+    card_id: cardId,
+    old_expiry: freeze.old_expiry,
+    new_expiry: newExpiry,
+    reason: `解凍展延(${actualDays}天)：${reason}`,
+  });
+  const card = await s.one(
+    "update student_cards set status='ACTIVE',expires_at=$2 where id=$1 returning *",
+    cardId,
+    newExpiry,
+  );
+  return { card, freeze: resumed, extended_days: actualDays };
+}
+
+export async function autoUnfreeze(c: Ctx) {
+  // Lock cards first, as in manual resumption. A concurrent worker can skip busy cards.
+  const due = await c.s.rows(`select f.card_id,f.actor_id from student_cards c
+    join card_freezes f on f.card_id=c.id
+    where f.status='ACTIVE' and f.planned_resume_at<=clock_timestamp() and c.status='FROZEN'
+    order by c.id for update of c,f skip locked`);
+  for (const f of due)
+    await unfreezeCard(c, f.card_id, "SCHEDULED_AUTO_UNFREEZE", f.actor_id);
+  return { resumed: due.length };
+}
+
 export function cards(route: Route) {
   route("GET", "/me/cards", "STUDENT", empty, async ({ s, u }) =>
     s.rows(
@@ -212,6 +278,47 @@ export function cards(route: Route) {
     },
   );
   route("POST", "/admin/cards/expire", "FINANCE", empty, (c) => expire(c));
+  route("GET", "/admin/cards/:id/freezes", "ADMIN", empty, ({ s, ref }) =>
+    s.rows(
+      "select * from card_freezes where card_id=$1 order by frozen_at desc,id desc",
+      ref,
+    ),
+  );
+  route(
+    "POST",
+    "/admin/cards/:id/freeze",
+    "FINANCE",
+    z.strictObject({ freeze_days: z.int().min(1).max(180), reason: str }),
+    async (c, b) => {
+      const { s, ref, u } = c;
+      const [before] = await lockActiveCards(c, ref);
+      ensure(BigInt(before.reserved_points) === 0n, "RESERVED_POINTS");
+      ensure(BigInt(before.balance_points) > 0n, "EMPTY_CARD");
+      c.before = before;
+      const now = new Date();
+      const freeze = await s.insert("card_freezes", {
+        card_id: ref,
+        frozen_at: now,
+        planned_resume_at: new Date(now.getTime() + b.freeze_days * dayMs),
+        old_expiry: before.expires_at,
+        status: "ACTIVE",
+        reason: b.reason,
+        actor_id: u.id,
+      });
+      const card = await s.one(
+        "update student_cards set status='FROZEN' where id=$1 returning *",
+        ref,
+      );
+      return { card, freeze };
+    },
+  );
+  route(
+    "POST",
+    "/admin/cards/:id/unfreeze",
+    "FINANCE",
+    z.strictObject({ reason: str }),
+    (c, b) => unfreezeCard(c, c.ref, b.reason, c.u.id),
+  );
   route(
     "POST",
     "/admin/cards/:id/extend",

@@ -4,17 +4,19 @@ import { get, write } from '../api/client'
 import type { Row } from '../api/types'
 import Command from './Command.vue'
 import DataTable from './DataTable.vue'
+import FreezeHistory from './FreezeHistory.vue'
 import Feedback from './Feedback.vue'
 import Modal from './Modal.vue'
-import { points } from '../lib/format'
+import { dateTime, points } from '../lib/format'
 import { textField, type Field } from '../lib/forms'
 import { useCommand } from '../lib/commands'
 import { allowed, useAction } from '../lib/state'
 
 const props = defineProps<{ id: string }>()
 defineEmits<{ close: [] }>()
-type Profile = { student: Row; dependents: Row[]; cards: Row[]; bookings: Row[]; orders: Row[]; cohort_enrollments: Row[]; points_summary: { balance_points: string; reserved_points: string } }
+type Profile = { waiver?: { signed: boolean; current_version: number | null; signed_version: number | null; agreed_at: string | null }; student: Row; dependents: Row[]; cards: Row[]; bookings: Row[]; orders: Row[]; cohort_enrollments: Row[]; points_summary: { balance_points: string; reserved_points: string } }
 const profile = ref<Profile>()
+const freezeCardId = ref('')
 const tab = ref('basic')
 const tabs = { basic: '基本與安全備註', dependents: '家屬聯絡人', cards: '課卡', bookings: '最近預約', orders: '訂單', cohort_enrollments: '期班報名' } as const
 const columns = {
@@ -52,6 +54,9 @@ onMounted(refresh)
       <div class="tabs"><button v-for="(label, key) in tabs" :key="key" type="button" :class="{ active: tab === key }" @click="tab = key">{{ label }}</button></div>
       <dl v-if="tab === 'basic'" class="details">
         <dt>會員編號</dt><dd>{{ profile.student.member_no || '—' }}</dd><dt>電子郵件</dt><dd>{{ profile.student.email }}</dd><dt>電話</dt><dd>{{ profile.student.phone || '—' }}</dd>
+        <template v-if="profile.waiver">
+          <dt>安全與健康切結書</dt><dd><span class="badge" :class="profile.waiver.signed ? 'good' : 'warning'">{{ profile.waiver.signed ? '已簽署 v' + profile.waiver.signed_version : '尚未簽署最新版' }}</span><small v-if="profile.waiver.agreed_at"> · {{ dateTime(profile.waiver.agreed_at) }}</small></dd>
+        </template>
         <dt>可用／保留點數</dt><dd>{{ points(profile.points_summary.balance_points) }}／{{ points(profile.points_summary.reserved_points) }}</dd>
         <template v-if="'health_note' in profile.student">
           <dt>傷病／教學注意事項</dt><dd class="wrap">{{ profile.student.health_note || '—' }}</dd><dt>內部營運備註</dt><dd class="wrap">{{ profile.student.admin_note || '—' }}</dd>
@@ -65,8 +70,13 @@ onMounted(refresh)
           <template #actions="{ row }"><button v-if="allowed('/admin/dependents/' + (row as Row).id, 'DELETE')" class="danger small" @click="remove(row as Row)">移除</button></template>
         </DataTable>
       </section>
-      <DataTable v-else :rows="profile[tab as keyof typeof columns]" :columns="{ ...columns[tab as keyof typeof columns], ...(tab === 'orders' && allowed('/admin/orders') ? { total_minor: '實付金額' } : {}) }" searchable />
+      <DataTable v-else :rows="profile[tab as keyof typeof columns]" :columns="{ ...columns[tab as keyof typeof columns], ...(tab === 'orders' && allowed('/admin/orders') ? { total_minor: '實付金額' } : {}) }" searchable>
+        <template v-if="tab === 'cards'" #actions="{ row }">
+          <button v-if="allowed('/admin/cards/' + (row as Row).id + '/freezes')" type="button" class="secondary small" @click="freezeCardId = (row as Row).id">凍結歷程</button>
+        </template>
+      </DataTable>
     </template>
   </Modal>
+  <FreezeHistory v-if="freezeCardId" :card-id="freezeCardId" @close="freezeCardId = ''" />
   <Command v-if="command" v-bind="command" @close="command = undefined" />
 </template>
