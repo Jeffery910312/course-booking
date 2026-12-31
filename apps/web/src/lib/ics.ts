@@ -8,7 +8,7 @@ export interface CalendarEvent {
   room?: string | null
   startsAt: string
   endsAt: string
-  freeCancelUntil: string
+  freeCancelUntil?: string
 }
 
 function escapeText(value: string) {
@@ -19,7 +19,7 @@ const description = (event: CalendarEvent) => [
   studio.value.studio_name,
   studio.value.contact_address,
   event.teacher ? '授課老師：' + event.teacher : '',
-  '免費取消截止（台北時間）：' + dateTime(event.freeCancelUntil),
+  event.freeCancelUntil ? '免費取消截止（台北時間）：' + dateTime(event.freeCancelUntil) : '',
 ].filter(Boolean).join('\n')
 
 function fold(line: string) {
@@ -37,7 +37,7 @@ function fold(line: string) {
 
 export function calendarFile(event: CalendarEvent, created = new Date()) {
   return [
-    'BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//Course Booking//Student Calendar//ZH-TW', 'CALSCALE:GREGORIAN',
+    'BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//Course Booking//Calendar//ZH-TW', 'CALSCALE:GREGORIAN',
     'BEGIN:VEVENT', 'UID:' + escapeText(event.id) + '@course-booking', 'DTSTAMP:' + utc(created.toISOString()),
     'DTSTART:' + utc(event.startsAt), 'DTEND:' + utc(event.endsAt), 'SUMMARY:' + escapeText(event.title),
     'LOCATION:' + escapeText(event.room ?? ''), 'DESCRIPTION:' + escapeText(description(event)),

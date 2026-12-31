@@ -12,10 +12,11 @@ import Modal from '../../components/Modal.vue'
 import ResourceEditor from '../../components/ResourceEditor.vue'
 import Coupons from './Coupons.vue'
 import { useCommand } from '../../lib/commands'
+import { taipeiDay } from '../../lib/calendar'
 import { downloadCsv } from '../../lib/export'
 import { dateTime, money, points, shortId, statusLabel, today } from '../../lib/format'
 import { dateTimeField, decimal, integer, option, reason, select, textField, type Field, type FormState } from '../../lib/forms'
-import { allowed, useAction } from '../../lib/state'
+import { allowed, useAction, user } from '../../lib/state'
 
 const tab = ref('plans')
 const cards = ref<Card[]>([])
@@ -43,12 +44,25 @@ const cardLabel = (id: string) => {
   const card = cards.value.find(item => item.id === id)
   return (card?.plan_snapshot?.name ?? '課卡') + '（' + shortId(id) + '）'
 }
+const cardFilter = ref('')
+const cardFilters = [['','全部'],['ACTIVE','有效'],['pending','待啟用'],['FROZEN','已凍結'],['expiring','30天內到期'],['EXPIRED','已過期'],['ROLLED_OVER','已結轉']] as const
+function matchesCard(item:Card,key:string) {
+  if (key === 'pending') return ['PENDING_ACTIVATION','UNACTIVATED'].includes(item.status)
+  if (key === 'expiring') return item.status === 'ACTIVE' && Boolean(item.expires_at) && Date.parse(item.expires_at!) >= Date.now() && taipeiDay(Date.parse(item.expires_at!))-taipeiDay() <= 30
+  return !key || item.status === key
+}
+function exportCards(rows:(Card & {student:string;plan:string})[]) {
+  const finance = user.value?.roles.some(role => role === 'ADMIN' || role === 'FINANCE_ADMIN')
+  const fmt = (value:string) => formatUnits(BigInt(value))
+  downloadCsv('學員課卡.csv',['學員','方案','狀態','可用點數','待核銷點數','到期日',...(finance ? ['可用價值（元）','保留價值（元）'] : [])],
+    rows.map(item => [item.student,item.plan,statusLabel(item.status),fmt(item.balance_points),fmt(item.reserved_points),item.expires_at ?? '',...(finance ? [fmt(item.available_value_minor),fmt(item.reserved_value_minor)] : [])]))
+}
 const visible = computed(() => {
   const term = search.value.trim().toLowerCase()
   return cards.value.map(card => {
     const student = students.value.find(row => row.id === card.student_id)
     return { ...card, student: String(student?.name ?? card.student_id), email: String(student?.email ?? ''), plan: card.plan_snapshot?.name ?? '課卡' }
-  }).filter(card => !term || [card.id, card.student, card.email, card.plan].some(value => value.toLowerCase().includes(term)))
+  }).filter(card => matchesCard(card,cardFilter.value) && (!term || [card.id, card.student, card.email, card.plan].some(value => value.toLowerCase().includes(term))))
 })
 const transferRows = computed(() => transfers.value.map(item => ({
   ...item,
@@ -264,9 +278,11 @@ function convertToGeneral(card: Card) {
   </section>
   <section v-else class="panel stack">
     <div class="section-head"><h2>全站學生課卡</h2><div class="actions"><button class="secondary small" :disabled="busy" @click="refresh">重新整理</button><button class="secondary small" @click="reverse()">沖正調整</button><button class="primary small" @click="expire">到期結清</button></div></div>
+    <div class="actions" aria-label="課卡狀態快篩"><button v-for="[key,label] in cardFilters" :key="key" class="chip" :class="{selected:cardFilter===key}" :aria-pressed="cardFilter===key" @click="cardFilter=key">{{ label }}（{{ cards.filter(item=>matchesCard(item,key)).length }}）</button></div>
     <label>搜尋學生或課卡<input v-model="search" type="search" placeholder="姓名、電子郵件、方案或課卡 UUID" /></label>
     <Feedback :busy="busy" :error="error" :notice="notice" />
     <div v-if="recent" class="message success"><div>人工調整流水 <code class="wrap">{{ recent.id }}</code></div><button class="secondary small" @click="reverse(recent.id)">沖正此筆</button></div>
+    <div><button class="secondary small" :disabled="!visible.length" @click="exportCards(visible)">匯出目前課卡 CSV</button></div>
     <DataTable :rows="visible" :columns="{ student: '學生', plan: '課卡', status: '狀態', balance_points: '可用', reserved_points: '待核銷', available_value_minor: '可用價值', reserved_value_minor: '待核銷價值', valid_from: '生效', expires_at: '到期' }">
       <template #actions="{ row }">
         <button v-if="canFreeze(row as Card) && allowed('/admin/cards/' + (row as Card).id + '/freeze', 'POST')" class="secondary small" @click="freeze(row as Card)">凍結課卡</button>

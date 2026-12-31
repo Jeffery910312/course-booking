@@ -141,7 +141,24 @@ export function resetDemo() {
   const completed = createSession('動作基礎複習', 'GROUP', '150', startAt(today - 1, 15), 8, smallRoom, t2.id)
   completed.status = 'COMPLETED'
   insert('time-offs', { teacher_id: t3.id, starts_at: startAt(parallelDay + 1, 13), ends_at: startAt(parallelDay + 1, 15), reason: '示範請假', active: true })
-  for (let weekday = 0; weekday < 7; weekday++) insert('availability', { teacher_id: t.id, weekday, start_minute: 0, end_minute: 1440, active: true })
+  for (let weekday = 0; weekday < 7; weekday++) if (weekday !== 2) insert('availability', { teacher_id: t.id, weekday, start_minute: 540, end_minute: 1200, active: true })
+  insert('teacher-courses',{ teacher_id:t.id,course_id:full.course_id })
+  const quietStudent = person('students','許安靜','quiet@demo.test',true,'0912-555-670')
+  Object.assign(quietStudent,{member_no:'M009',tags:['關懷','初學']})
+  const quietCard = newCard(quietStudent.id,{...plan,name:'關懷學員課卡',grant_points:'650',price_minor:'260000'})
+  quietCard.purchased_at = offset(-60)
+  quietCard.valid_from = offset(-60)
+  journal('OPENING',quietCard.id,'OPENING','AVAILABLE',minor(quietCard.available_value_minor))
+  const practice = newCard(s.id,{...plan,name:'練習紀錄課卡',grant_points:'600',price_minor:'240000'})
+  practice.valid_from=offset(-80)
+  journal('OPENING',practice.id,'OPENING','AVAILABLE',minor(practice.available_value_minor))
+  for (const [ago,pupil,card] of [[2,s,practice],[9,s,practice],[22,s,practice],[46,quietStudent,quietCard]] as const) {
+    const session=insert('sessions',{course_id:past.course_id,scheduled_teacher_id:t.id,actual_teacher_id:t.id,room_id:smallRoom.id,starts_at:startAt(today-ago,11),ends_at:startAt(today-ago,12),capacity:8,cancel_hours:12,status:'COMPLETED'})
+    const booking=confirmBooking(pupil.id,session,[card],false)
+    journal('BOOK',booking.id,'AVAILABLE','RESERVED',minor(booking.value_charged_minor))
+    booking.status='ATTENDED'
+    settleBooking(booking,false)
+  }
   insert('pay-rules', { teacher_id: t.id, course_id: null, rule_type: 'PER_SESSION', rate_minor: '80000', min_guarantee_minor: '80000', guarantee_mode: 'ALWAYS_IF_COMPLETED', active: true, tiers: [] })
   insert('pay-rules', { teacher_id: t2.id, course_id: null, rule_type: 'ATTENDANCE_TIER', min_guarantee_minor: '50000', guarantee_mode: 'IF_ATTENDED', active: true, tiers: [{ min_people: 1, min_points: '0', amount_minor: '50000' }, { min_people: 4, min_points: '0', amount_minor: '80000' }] })
   const start = new Date(clock())
@@ -821,7 +838,28 @@ read('/admin/students/:id/profile', admin, ctx => {
     cohort_enrollments: only('cohort-enrollments', 'student_id', pupil.id).map(item => ({ ...item, cohort_name: row('cohorts', item.cohort_id).name })),
   }
 })
-for (const entity of ['availability', 'time-offs']) read('/teachers/me/' + entity, te, ctx => only(entity, 'teacher_id', teacher(ctx)))
+for (const entity of ['availability','time-offs']) {
+  const path = '/teachers/me/' + entity
+  read(path,te,ctx=>only(entity,'teacher_id',teacher(ctx)).filter(item=>item.active).sort((a,b)=>entity==='availability' ? a.weekday-b.weekday || a.start_minute-b.start_minute : date(b.starts_at)-date(a.starts_at)))
+  post(path,te,ctx=>{
+    const id=teacher(ctx), body=ctx.body
+    if (entity==='availability') {
+      const {weekday,start_minute,end_minute} = body
+      assert(typeof weekday==='number' && Number.isInteger(weekday) && weekday>=0 && weekday<=6 && typeof start_minute==='number' && Number.isInteger(start_minute) && start_minute>=0 && typeof end_minute==='number' && Number.isInteger(end_minute) && end_minute<=1440 && end_minute>start_minute,'固定時段無效。')
+      if (only(entity,'teacher_id',id).some(item=>item.active && item.weekday===weekday && item.start_minute<end_minute && item.end_minute>start_minute)) throw new DemoError(409,'CONFLICT','OVERLAPPING_AVAILABILITY')
+      return insert(entity,{teacher_id:id,weekday,start_minute,end_minute,active:true})
+    }
+    const start=date(body.starts_at), end=date(body.ends_at)
+    assert(Number.isFinite(start) && end>start && text(body.reason).trim() && text(body.reason).trim().length<=240,'請填寫有效的請假時段及事由。')
+    if (only('sessions','actual_teacher_id',id).some(item=>item.status!=='CANCELLED' && date(item.starts_at)<end && date(item.ends_at)>start)) throw new DemoError(409,'SESSION_CONFLICT_REASSIGN_FIRST')
+    return insert(entity,{teacher_id:id,starts_at:body.starts_at,ends_at:body.ends_at,reason:body.reason,active:true})
+  })
+  on('DELETE',path+'/:id',te,ctx=>{
+    const item=only(entity,'teacher_id',teacher(ctx)).find(item=>item.id===ctx.args[0] && item.active) ?? missing()
+    item.active=false
+    return {id:item.id}
+  })
+}
 read('/admin/dashboard/summary', admin, ctx => {
   const finance = showFinance(ctx)
   const month = period()
@@ -3162,6 +3200,99 @@ function demoReceipt(order: Row) {
 }
 read('/me/orders/:id/receipt',st,ctx => demoReceipt(table('orders').find(item => item.id === ctx.args[0] && item.student_id === student(ctx)) ?? missing()))
 read('/admin/orders/:id/receipt',admin,({ args }) => demoReceipt(row('orders',args[0])))
+
+
+const fillBps = (count:number,total:number) => total ? Math.trunc(count*10000/total) : 0
+function reportSeats(sessions:Row[]) {
+  const total_capacity = sessions.reduce((sum,item)=>sum+sessionInfo(item).capacity,0)
+  const total_booked = sessions.reduce((sum,item)=>sum+sessionInfo(item).booked_count,0)
+  return { total_capacity,total_booked,fill_rate_bps:fillBps(total_booked,total_capacity) }
+}
+function reportAttendance(bookings:Row[]) {
+  const total_attended = bookings.filter(item=>item.status==='ATTENDED').length
+  const total_no_show = bookings.filter(item=>item.status==='NO_SHOW').length
+  return { total_attended,total_no_show,attendance_rate_bps:fillBps(total_attended,total_attended+total_no_show) }
+}
+const groupBy = (rows:Row[],key:string) => {
+  const groups = new Map<string,Row[]>()
+  for (const row of rows) { const id=text(row[key]); const group=groups.get(id) ?? [];group.push(row);groups.set(id,group) }
+  return groups
+}
+read('/admin/analytics/overview',admin,ctx=>{
+  const to = ctx.query.get('to') ?? day()
+  const from = ctx.query.get('from') ?? day(offset(-29))
+  const days = (date(to)-date(from))/DAY+1
+  assert([from,to].every(value=>/^\d{4}-\d{2}-\d{2}$/.test(value) && Number.isFinite(date(value))) && days>=1 && days<=366,'請選擇 1 至 366 天的日期區間。')
+  const inRange = (value:string) => day(value)>=from && day(value)<=to
+  const finance = showFinance(ctx)
+  const sessions = table('sessions').filter(item=>item.status!=='CANCELLED' && inRange(item.starts_at))
+  const roster = (rows:Row[]) => {
+    const ids = new Set(rows.map(item=>item.id))
+    return table('bookings').filter(item=>ids.has(item.session_id) && ['CONFIRMED','ATTENDED','NO_SHOW','LATE_CANCEL'].includes(item.status))
+  }
+  const bookings = roster(sessions)
+  const trend = (rows:{ total_booked:number; session_count:number }[])=>rows.sort((a,b)=>b.total_booked-a.total_booked || b.session_count-a.session_count)
+  const top_courses = trend([...groupBy(sessions,'course_id')].map(([id,rows])=>{
+    const course = row('courses',id), records=roster(rows)
+    return {course_id:id,course_name:course.name,category:course.category,course_type:course.type,session_count:rows.length,...reportSeats(rows),
+      total_attended:reportAttendance(records).total_attended,
+      ...(finance ? { recognized_revenue_minor:records.filter(item=>item.status!=='CONFIRMED').reduce((total,item)=>total+minor(item.value_charged_minor),0n).toString() } : {})}
+  })).slice(0,20)
+  const teacher_performance = trend([...groupBy(sessions,'actual_teacher_id')].map(([id,rows])=>({
+    teacher_id:id,teacher_name:row('teachers',id).name,session_count:rows.length,completed_count:rows.filter(item=>item.status==='COMPLETED').length,
+    ...reportSeats(rows),...reportAttendance(roster(rows)),
+  })))
+  const weekday_heatmap = Array.from({length:7},(_,weekday)=>['MORNING','AFTERNOON','EVENING'].map((slot,index)=>{
+    const rows=sessions.filter(item=>{
+      const local=new Date(date(item.starts_at)+8*3600000), hour=local.getUTCHours()
+      return local.getUTCDay()===weekday && (hour<12 ? 0 : hour<18 ? 1 : 2)===index
+    })
+    return {weekday,slot,session_count:rows.length,...reportSeats(rows)}
+  })).flat()
+  const churn_risk_students = table('students').flatMap(pupil=>{
+    if (row('accounts',pupil.user_id).status!=='ACTIVE') return []
+    const cards=only('cards','student_id',pupil.id).filter(item=>item.status==='ACTIVE' && date(item.expires_at)>Date.now() && minor(item.balance_points)>0n)
+    const visits=only('bookings','student_id',pupil.id).filter(item=>row('sessions',item.session_id).status!=='CANCELLED')
+    if (!cards.length || visits.some(item=>item.status==='CONFIRMED' && date(item.starts_at)>Date.now())) return []
+    const last=visits.filter(item=>item.status==='ATTENDED').map(item=>text(item.starts_at)).sort().at(-1)
+    const first=cards.map(item=>text(item.purchased_at ?? item.created_at)).sort()[0]
+    const since=taipeiDay()-taipeiDay(date(last ?? first))
+    if (since < (last ? 30 : 14)) return []
+    return [{student_id:pupil.id,student_name:pupil.name,member_no:pupil.member_no ?? null,email:pupil.email,phone:pupil.phone,
+      balance_points:cards.reduce((sum,item)=>sum+minor(item.balance_points),0n).toString(),
+      nearest_expiry:cards.map(item=>text(item.expires_at)).sort()[0],last_attended_at:last ?? null,days_since_last_visit:since,
+      ...(finance ? {available_value_minor:cards.reduce((sum,item)=>sum+minor(item.available_value_minor),0n).toString()} : {})}]
+  }).sort((a,b)=>date(a.nearest_expiry)-date(b.nearest_expiry)||b.days_since_last_visit-a.days_since_last_visit).slice(0,100)
+  return { from,to,taipei_today:day(),top_courses,teacher_performance,weekday_heatmap,churn_risk_students,
+    summary:{ total_sessions:sessions.length,completed_sessions:sessions.filter(item=>item.status==='COMPLETED').length,...reportSeats(sessions),...reportAttendance(bookings),
+      active_students_count:new Set(bookings.filter(item=>['CONFIRMED','ATTENDED'].includes(item.status)).map(item=>item.student_id)).size,
+      new_students_count:table('students').filter(item=>inRange(item.created_at)).length,
+      ...(finance ? {
+        recognized_revenue_minor:table('journals').filter(item=>item.account==='REVENUE' && item.posting_date>=from && item.posting_date<=to).reduce((sum,item)=>sum+minor(item.credit_minor)-minor(item.debit_minor),0n).toString(),
+        cash_in_minor:table('payments').filter(item=>inRange(item.created_at)).reduce((sum,item)=>sum+minor(item.amount_minor),0n).toString(),
+      } : {})}
+  }
+})
+read('/me/stats',st,ctx=>{
+  const lessons=only('bookings','student_id',student(ctx)).filter(item=>row('sessions',item.session_id).status!=='CANCELLED')
+  const attended=lessons.filter(item=>item.status==='ATTENDED').map(item=>row('sessions',item.session_id))
+  const weekdays=new Set(attended.map(item=>monday(taipeiDay(date(item.starts_at)))))
+  const now=monday(taipeiDay())
+  let week=weekdays.has(now) ? now : now-7, streak=0
+  while(weekdays.has(week)){ streak++; week-=7 }
+  const [year,month]=day().split('-').map(Number)
+  const history=Array.from({length:6},(_,index)=>{
+    const monthId=new Date(Date.UTC(year,month-6+index,1)).toISOString().slice(0,7)
+    return {month:monthId,attended_count:attended.filter(item=>period(item.starts_at)===monthId).length}
+  })
+  function favorite(key:string,entity:string) {
+    return [...groupBy(attended,key)].map(([id,rows])=>({id,name:text(row(entity,id).name),attended_count:rows.length}))
+      .sort((a,b)=>b.attended_count-a.attended_count||a.name.localeCompare(b.name)||a.id.localeCompare(b.id))[0] ?? null
+  }
+  return {total_attended:attended.length,month_attended:history.at(-1)!.attended_count,upcoming_count:lessons.filter(item=>item.status==='CONFIRMED' && date(item.starts_at)>Date.now()).length,
+    total_no_show:lessons.filter(item=>item.status==='NO_SHOW').length,active_streak_weeks:streak,monthly_history:history,
+    favorite_course:favorite('course_id','courses'),favorite_teacher:favorite('actual_teacher_id','teachers')}
+})
 
 export function demoRequest(path: string, method: string, headers: Headers, payload?: string): Response {
   const [pathname, search = ''] = path.split('?', 2)

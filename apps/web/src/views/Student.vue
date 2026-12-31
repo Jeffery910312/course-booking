@@ -6,6 +6,7 @@ import QRCode from 'qrcode'
 import type { OrderPreviewDTO } from '@booking/shared'
 import { get, RequestError, write } from '../api/client'
 import type { Booking, Card, CardPlan, Cohort, CohortEnrollPreview, LedgerEntry, MyCohortEnrollment, Order, Preview, Room, Session, SpecialClass, Waitlist } from '../api/types'
+import LearningStats from '../components/LearningStats.vue'
 import OrderReceipt from '../components/OrderReceipt.vue'
 import BrandMark from '../components/BrandMark.vue'
 import Appointments from '../components/Appointments.vue'
@@ -98,9 +99,16 @@ function daysUntilExpiry(card: Card) {
   const days = taipeiDay(Date.parse(card.expires_at)) - taipeiDay()
   return days >= 0 && days <= 7 ? days : undefined
 }
+const rangeFilter = ref('all')
+const dateOptions = [['all','全部'],['today','今日'],['7','7 天內'],['30','30 天內']] as const
+function matchesDate(startsAt: string) {
+  if (rangeFilter.value === 'all') return true
+  const difference = taipeiDay(Date.parse(startsAt)) - taipeiDay()
+  return difference >= 0 && difference < (rangeFilter.value === 'today' ? 1 : Number(rangeFilter.value))
+}
 const visibleSessions = computed(() => {
   const term = query.value.trim().toLowerCase()
-  return sessions.value.filter(session => matchesRoom(session, roomFilter.value) &&
+  return sessions.value.filter(session => matchesDate(session.starts_at) && matchesRoom(session, roomFilter.value) &&
     (!teacherFilter.value || teacherKey(session) === teacherFilter.value) &&
     (!categoryFilter.value || category(session) === categoryFilter.value) &&
     (!onlyAvailable.value || remainingSeats(session) > 0) &&
@@ -379,6 +387,7 @@ function cancelMyOrder(order: Order) {
         <div v-if="next" class="actions"><button class="primary small" @click="checkinBooking = next">出示報到 QR</button><CalendarExport :event="eventFor(next)" /></div>
         <Empty v-else-if="!load.busy.value" text="目前沒有即將開始的課程"><RouterLink class="button primary" to="/student/find">探索可預約場次 <ArrowRight :size="17" /></RouterLink></Empty>
       </section>
+      <LearningStats />
       <div class="quick-links"><RouterLink to="/student/find" class="panel"><Search />找課程 <ArrowRight :size="16" /></RouterLink><RouterLink to="/student/cards" class="panel"><Ticket />查看課卡 <ArrowRight :size="16" /></RouterLink></div>
     </template>
 
@@ -389,6 +398,7 @@ function cancelMyOrder(order: Order) {
         <button type="button" :class="{ active: findTab === 'programs' }" @click="findTab = 'programs'">期班／特別課（{{ cohorts.length + specialClasses.length }}）</button>
       </div>
       <template v-if="findTab === 'regular'">
+      <div class="actions" aria-label="快速日期篩選"><button v-for="[key,label] in dateOptions" :key="key" class="chip" :class="{selected:rangeFilter===key}" :aria-pressed="rangeFilter===key" @click="rangeFilter=key">{{ label }}</button></div>
       <label class="search-box"><Search :size="19" /><input v-model="query" type="search" aria-label="搜尋課程名稱" placeholder="搜尋課程名稱" /></label>
       <div v-if="categories.length" class="actions" aria-label="課程分類">
         <button type="button" class="chip" :class="{ selected: !categoryFilter }" :aria-pressed="!categoryFilter" @click="categoryFilter = ''">全部分類</button>

@@ -7,7 +7,7 @@ import { allowed, user } from '../lib/state'
 import Modal from './Modal.vue'
 
 const router = useRouter()
-const keywords: Record<string,string> = { overview:'dashboard', schedule:'calendar schedule', programs:'cohorts class', people:'students members teachers 名冊', cards:'cards credits', orders:'orders bank payments', payroll:'salary payroll', accounting:'accounting audit', erp:'reports', engagement:'announcements line', migration:'migration import', settings:'brand theme settings 主題 設定', account:'account profile' }
+const keywords: Record<string,string> = { overview:'dashboard', analytics:'analytics metrics reporting 營運 數據', schedule:'calendar schedule', programs:'cohorts class', people:'students members teachers 名冊', cards:'cards credits', orders:'orders bank payments', payroll:'salary payroll', accounting:'accounting audit', erp:'reports', engagement:'announcements line', migration:'migration import', settings:'brand theme settings 主題 設定', account:'account profile' }
 const shortcuts = [
   { name:'現場掃碼報到',path:'/admin/schedule?action=checkin',permission:'/admin/checkin/scan',write:true, terms:'qr checkin scan 報到' },
   { name:'代客預約',path:'/admin/schedule?tab=list',permission:'/admin/bookings',write:true,terms:'book reservation' },

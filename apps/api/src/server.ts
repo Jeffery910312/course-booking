@@ -45,6 +45,7 @@ import { cohorts } from "./cohorts.ts";
 import { parallel } from "./parallel.ts";
 import { refunds } from "./refunds.ts";
 import { settings } from "./settings.ts";
+import { analytics } from "./analytics.ts";
 
 const LOGIN_WINDOW_MS = 15 * 60 * 1000;
 const LOGIN_MAX_FAILURES = 8;
@@ -56,6 +57,7 @@ const management = [
 ] as const;
 const roleCode = z.enum([...management, "TEACHER", "STUDENT"]);
 const operations = new Set([
+  "analytics",
   "checkin",
   "teacher-courses",
   "courses",
@@ -77,6 +79,7 @@ const operations = new Set([
   "notifications",
 ]);
 const financialResources = new Set([
+  "analytics",
   "pay-rules",
   "payroll-runs",
   "payroll-statements",
@@ -301,6 +304,7 @@ async function insertSession(
 
 // Only expose known business codes. Database diagnostics stay internal.
 const businessCodes = new Set([
+  "SESSION_CONFLICT_REASSIGN_FIRST",
   "CUSTOM_THEME_COLOR_REQUIRED",
   "ORDER_NOT_FULFILLED",
   "RESERVED_POINTS",
@@ -624,7 +628,8 @@ export async function build() {
             return out;
           },
           write,
-          path === "/admin/reconciliation-runs",
+          path === "/admin/reconciliation-runs" ||
+            path === "/admin/analytics/overview",
           path.startsWith("/admin/migrations/"),
         );
         return JSON.parse(json(result));
@@ -1129,6 +1134,7 @@ export async function build() {
     },
   );
   for (const register of [
+    analytics,
     settings,
     catalog,
     sales,

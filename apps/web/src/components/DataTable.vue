@@ -40,6 +40,7 @@ watch(pages, count => { page.value = Math.min(page.value, count) })
 
 <template>
   <label v-if="searchable && rows.length">搜尋表格<input v-model="term" type="search" placeholder="輸入關鍵字" /></label>
+  <slot name="toolbar" :rows="filtered" />
   <Empty v-if="!filtered.length" :text="rows.length ? '沒有符合搜尋的紀錄' : empty ?? '目前沒有紀錄'" />
   <div v-else class="table-scroll"><table>
     <thead><tr><th v-for="(name, key) in columns" :key="key">{{ name }}</th><th v-if="$slots.actions">操作</th></tr></thead>

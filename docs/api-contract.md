@@ -1,4 +1,4 @@
-# Course Booking v0.6.1 後端 API 合約
+# Course Booking v0.7.0 後端 API 合約
 
 本版單一營運組織，單筆訂單一張卡。所有路徑以 `/api/v1` 開頭，健康檢查除外。前端部署使用同源相對路徑。Vite 開發時將 /api 與 /health proxy 到 http://127.0.0.1:3000。API 偵測到 apps/web/dist/index.html 時同埠提供 SPA，前端更新後重啟後端。
 
@@ -67,6 +67,7 @@ const result = await fetch('/api/v1/bookings', {
 | 作業 | 可用角色 | 重驗密碼 |
 |---|---|---|
 | 營運儀表板 | ADMIN、OPS_ADMIN、FINANCE_ADMIN、SYSTEM_ADMIN。金額由 ADMIN／FINANCE_ADMIN 查看 | 無 |
+| 營運數據分析（`analytics`） | ADMIN、OPS_ADMIN、FINANCE_ADMIN。金額限 ADMIN／FINANCE_ADMIN，僅具 SYSTEM_ADMIN 回 403 | 無 |
 | 查閱教室設定 | ADMIN、OPS_ADMIN、FINANCE_ADMIN、SYSTEM_ADMIN | 無 |
 | 修改教室設定、發布電子切結書新版本 | ADMIN、SYSTEM_ADMIN | 無 |
 | 查閱電子切結書歷史版本與簽署數 | ADMIN、SYSTEM_ADMIN、OPS_ADMIN | 無 |
@@ -164,7 +165,7 @@ const result = await fetch('/api/v1/bookings', {
 |GET /admin/students/:id/profile|A|學員名片、LINE 綁定狀態、眷屬、課卡、點數摘要、近期預約／訂單與期班；帳務金額僅具財務讀權限可見，傷病及緊急聯絡資料僅具營運讀權限可見|
 |POST /admin/students/:id/dependents、DELETE /admin/dependents/:id|A|新增 `{name,relationship?,notes?}` 或刪除指定眷屬|
 |GET /teachers/me/schedule|T|原排班或實際排班場次列（含課程 name、room_id、room_name）|
-|GET /teachers/me/availability、GET /teachers/me/time-offs|T|本人固定可排時段及請假紀錄|
+|GET /teachers/me/availability、GET /teachers/me/time-offs|T|本人有效固定可排時段及請假紀錄，新增及取消見[老師自助排班與請假](#老師自助排班與請假)|
 
 `credential_version` 是伺服器內部資料，登入與受保護寫入會核對版本及有效工作階段。改密、重設密碼、角色或帳號狀態變更會遞增版本、作廢舊認領／重設碼並撤銷既有工作階段。本人改密保留目前工作階段；其他失效的工作階段須重新登入。
 
@@ -204,6 +205,23 @@ const result = await fetch('/api/v1/bookings', {
 `GET /card-plans`、`GET /admin/card-plans` 與 `GET /public/card-plans` 均回 `first_time_only`。一般方案設為 `true` 時，會員或櫃檯預覽、建立訂單及現金開卡都會檢查學員資格。已有任何未取消訂單（含待付款）或任何未作廢課卡時，回 409 `FIRST_TIME_ONLY`。正式下單在交易內鎖定學員再檢查，避免併發下單重複取得資格。
 
 POST /admin/sessions/:id/substitute（A）傳 actual_teacher_id,reason → 更新場次。POST /admin/sessions/:id/cancel（F）傳 reason → 停課場次，已確認預約全退，已有點名拒絕。POST /admin/sessions/auto-cancel（F）傳 {} → {cancelled,session_ids}，針對已過 auto_cancel_at 且人數不足 min_attendees 之場次執行自動停課與原路全額退點（每分鐘背景工作亦自動執行）。教師沒有設定任何固定排班時視為可排，仍會檢查請假及重疊。
+
+### 老師自助排班與請假
+
+以下端點限登入的 `TEACHER` 操作本人紀錄。寫入需帶 `X-CSRF-Token` 與 `Idempotency-Key`，請求 body 採嚴格驗證，老師 ID 由登入身分取得。
+
+| 方法及路徑 | 輸入與回應 |
+|---|---|
+| GET /teachers/me/availability | 無 query。回有效紀錄陣列，各列含 `id,created_at,teacher_id,weekday,start_minute,end_minute,active`，依 `weekday,start_minute,created_at` 升序 |
+| POST /teachers/me/availability | `{weekday,start_minute,end_minute}` 均為整數。星期為 0（日）至 6（六），起點為 0–1439、終點為 1–1440，且終點須大於起點。分鐘以台北當日午夜起算。回新建立的有效紀錄 |
+| DELETE /teachers/me/availability/:id | 空物件 `{}`。將本人有效紀錄設為 `active=false` 並回 `{id}` |
+| GET /teachers/me/time-offs | 無 query。回有效紀錄陣列，各列含 `id,created_at,teacher_id,starts_at,ends_at,reason,active`，依 `starts_at,created_at` 降序 |
+| POST /teachers/me/time-offs | `{starts_at,ends_at,reason}`。時間為含時區的 ISO 8601，結束須晚於開始。原因去除首尾空白後須為 1–240 字元。回新建立的有效紀錄 |
+| DELETE /teachers/me/time-offs/:id | 空物件 `{}`。將本人有效紀錄設為 `active=false` 並回 `{id}` |
+
+同一星期的有效固定時段採 `[start_minute,end_minute)`。重疊回 409（`error=CONFLICT`、`message=OVERLAPPING_AVAILABILITY`），相鄰時段可分開登記。新增請假會在交易內鎖定老師並檢查 `[starts_at,ends_at)`。區間內若有該老師實際授課（`actual_teacher_id`）的未取消場次，回 409 `SESSION_CONFLICT_REASSIGN_FIRST`。請先由管理員改派代課。改派後原老師可登記該時段請假。時間反向或相同回 400 `INVALID`。
+
+取消時只更新本人仍有效的紀錄，跨老師、不存在或已取消均回 404 `NOT_FOUND`。有效的固定時段及請假紀錄會反映在私教可預約時段。
 
 ### 週期性課程排程（Recurring Class Series）
 
@@ -437,6 +455,45 @@ allocations[] 含 card_id,points,amount_minor,remaining_points,activate,valid_fr
 |GET /teachers/me/payroll/statements/:id|T|本人薪資明細，越權 403|
 
 規則欄位 teacher_id,course_id?,category?,rule_type,rate_minor?,extra_minor?,threshold?,threshold_points?,share_bps?,min_guarantee_minor?,guarantee_mode?,pay_no_show?,tiers?。數值預設零，pay_no_show 預設 false，guarantee_mode 預設 IF_ATTENDED（至少 1 人出席計薪才享保底）或 ALWAYS_IF_COMPLETED（0 人出席完課亦發保底費；BASE_SALARY 禁止設保底）。支援 9 種模式：BASE_SALARY（每月底薪）、PER_SESSION（按堂）、HOURLY（時薪按場次分鐘折算）、PER_POINT（每顯示點）、BASE_PLUS_HEAD（底薪加超出 threshold 人數乘 extra_minor）、BASE_PLUS_POINT（底薪加超出 threshold_points 點數乘 extra_minor / 100）、REVENUE_SHARE（share_bps，4000 代表 40%）、ATTENDANCE_TIER（tiers 按 min_people 取最高符合門檻）、POINT_TIER（tiers 按 min_points 取最高符合門檻）。`POST /admin/pay-rules/simulate`（A，免 reauth）傳規則欄位加 `{people,unit_points,unit_value_minor,duration_minutes}` 即時試算回傳 `{people,total_points,revenue_minor,computed_minor,min_guarantee_minor,guarantee_applied,final_amount_minor}`。完課快照 `rule_snapshot` 另記錄 `computed_minor`, `min_guarantee_minor`, `guarantee_mode`, `guarantee_applied`, `unit_points`。以完課時實際老師的課程、分類、預設優先序取費率。底薪按試算時有效版本。已核定使用鎖定快照。
+
+## 營運數據分析與學習統計
+
+### GET /admin/analytics/overview
+
+開放 `ADMIN`、`OPS_ADMIN`、`FINANCE_ADMIN`，僅具 `SYSTEM_ADMIN` 回 403 `FORBIDDEN`。Query 僅接受可選的 `from`、`to`，格式為 `YYYY-MM-DD`，依台北日曆日期取起訖兩日。省略 `from` 時使用台北今日往前 29 天，省略 `to` 時使用台北今日。區間須為 1–366 天，否則回 400 `INVALID`。回應含實際套用的 `from,to,taipei_today`，其餘欄位在同一個 `REPEATABLE READ` 快照內取得。
+
+場次指標只計開始時間落在區間內且未取消的場次。`fill_rate_bps = floor(total_booked × 10000 / total_capacity)`，`attendance_rate_bps = floor(total_attended × 10000 / (total_attended + total_no_show))`。分母為零時回 0。人數、堂數及基點是 JSON 整數，金額是十進位分字串。
+
+| 欄位 | 結構與口徑 |
+|---|---|
+| `summary` | `total_sessions,completed_sessions,total_capacity,total_booked,fill_rate_bps,total_attended,total_no_show,attendance_rate_bps,active_students_count,new_students_count`。活躍學員按區間內場次的 `CONFIRMED`／`ATTENDED` 預約去重，新學員按區間內建立的學員紀錄計數 |
+| `top_courses` | 最多 20 列，各列含 `course_id,course_name,category,course_type,session_count,total_capacity,total_booked,fill_rate_bps,total_attended`。依 `total_booked,session_count` 降序，再依課名及 ID 升序 |
+| `teacher_performance` | 按實際授課老師分組，各列含 `teacher_id,teacher_name,session_count,completed_count,total_capacity,total_booked,fill_rate_bps,total_attended,total_no_show,attendance_rate_bps`。依 `total_booked,session_count` 降序，再依老師姓名及 ID 升序 |
+| `weekday_heatmap` | 固定 21 格（星期 0 至 6 × 三時段），各列含 `weekday,slot,session_count,total_capacity,total_booked,fill_rate_bps`。依台北開課時間分為 `MORNING`（12:00 前）、`AFTERNOON`（12:00 至 18:00 前）、`EVENING`（18:00 起），無課仍回零值格 |
+| `churn_risk_students` | 最多 100 列，各列含 `student_id,student_name,member_no,email,phone,balance_points,nearest_expiry,last_attended_at,days_since_last_visit`。`balance_points` 為點數單位字串，`last_attended_at` 無紀錄時為 `null` |
+
+沉睡預警採查詢當下狀況。學員帳號須為 `ACTIVE`，有未到期且尚有可用點數的 `ACTIVE` 課卡，並且沒有未來已確認預約。曾出席者自最近出席場次起算至少 30 天。從未出席者自符合條件課卡中最早購卡日起算至少 14 天。依最近到期日升序、未到訪天數降序及學員 ID 升序排列。
+
+具財務讀權限者另收到以下金額欄位。僅具 `OPS_ADMIN` 的回應會完全省略這些欄位。
+
+| 金額欄位 | 計算依據 |
+|---|---|
+| `summary.recognized_revenue_minor` | 依過帳日加總 `REVENUE` 科目貸方減借方 |
+| `summary.cash_in_minor` | 依收款紀錄的建立日期加總實收，含現金與銀行收款 |
+| `top_courses[].recognized_revenue_minor` | 依開課日分組，加總 `ATTENDED`、`NO_SHOW`、`LATE_CANCEL` 預約的扣抵價值 |
+| `churn_risk_students[].available_value_minor` | 該學員符合預警篩選條件的課卡可用價值合計 |
+
+### GET /me/stats
+
+限 `STUDENT`，無 query，從登入身分查詢本人未取消場次的預約統計。
+
+| 欄位 | 口徑 |
+|---|---|
+| `total_attended`、`month_attended` | 累計及台北當月的 `ATTENDED` 次數，依開課時間歸月 |
+| `upcoming_count`、`total_no_show` | 尚未開始的 `CONFIRMED` 預約數，以及累計 `NO_SHOW` 次數 |
+| `active_streak_weeks` | 以台北星期一為每週起點。從本週或上週最近一次有出席的週起回溯，計算連續有出席的週數。兩週均無出席時回 0 |
+| `favorite_course`、`favorite_teacher` | 本人出席次數最多的課程及實際授課老師。各回 `{id,name,attended_count}`，同次數依名稱及 ID 排序，無出席時為 `null` |
+| `monthly_history` | 台北當月及前五個月，從舊到新固定六筆 `{month,attended_count}`。`month` 為 `YYYY-MM`，無出席月份補 0 |
 
 ## 帳務、監控
 

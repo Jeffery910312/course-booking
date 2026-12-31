@@ -10,6 +10,8 @@ const messages: Record<string, string> = {
   WAIVER_VERSION_MISMATCH: '切結書已有更新，請重新載入後閱讀最新版。',
   FIRST_TIME_ONLY: '此方案僅限首次購卡之新學員購買。',
   CHECKIN_TOKEN_EXPIRED: '報到碼已到期，請學員重新整理 QR。',
+  SESSION_CONFLICT_REASSIGN_FIRST: '此時段您已有實際授課場次，請先聯繫管理員改派代課後再登記請假。',
+  OVERLAPPING_AVAILABILITY: '這段時間與既有固定可排時段重疊。',
   CHECKIN_TOO_EARLY: '尚未進入課前 45 分鐘的報到時段。',
   INVALID_CHECKIN_TOKEN: '報到碼無效，請重新掃描或貼上完整字串。',
   SESSION_ENDED: '場次已結束，無法報到。',

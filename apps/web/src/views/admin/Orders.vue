@@ -3,6 +3,8 @@ import { computed, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import OrderReceipt from '../../components/OrderReceipt.vue'
 import CounterOrder from '../../components/CounterOrder.vue'
+import { formatUnits } from '@booking/shared'
+import { downloadCsv } from '../../lib/export'
 import { get, previewCsv, write } from '../../api/client'
 import type { Row, Match, Order, RefundRequest } from '../../api/types'
 import Badge from '../../components/Badge.vue'
@@ -30,7 +32,10 @@ watch(() => route.query.action, action => {
   const { action: _action, ...query } = route.query
   void router.replace({ query })
 }, { immediate:true })
-watch(() => route.query.tab, value => { if (value === 'matches' || value === 'refunds') tab.value = value })
+watch(() => route.query.tab, value => {
+  if (value === 'matches' || value === 'refunds') tab.value = value
+  else { tab.value = 'orders'; orderFilter.value = value === 'review' || value === 'refund-review' ? value : '' }
+})
 const orders = ref<Order[]>([])
 const matches = ref<Match[]>([])
 const students = ref<Row[]>([])
@@ -65,9 +70,16 @@ const refundRows = computed(() => refunds.value.map(item => ({
   student: [item.student_name ?? shortId(item.student_id), item.email].filter(Boolean).join(' · '),
   payment: [item.payment_method ? statusLabel(item.payment_method) : '', item.reference].filter(Boolean).join(' · '),
 })))
-const orderRows = computed(() => orders.value.filter(item =>
-  orderFilter.value === 'review' ? item.status === 'PENDING_REVIEW' :
-    orderFilter.value === 'refund-review' ? item.needs_refund_review && item.status === 'PENDING_REVIEW' : true))
+const orderFilters = [['','全部'],['PENDING_PAYMENT','待付款'],['review','待審轉帳'],['FULFILLED','已核帳'],['CANCELLED','已取消'],['refund-review','待退費審查']] as const
+function matchesOrder(item:Order, filter:string) {
+  if (filter === 'refund-review') return item.needs_refund_review && item.status === 'PENDING_REVIEW'
+  return !filter || item.status === (filter === 'review' ? 'PENDING_REVIEW' : filter)
+}
+const orderRows = computed(() => orders.value.filter(item => matchesOrder(item,orderFilter.value)))
+function exportOrders(rows:Order[]) {
+  downloadCsv('訂單紀錄.csv',['訂單編號','學員','會員編號','方案','狀態','原價（元）','折抵（元）','實付（元）','建立時間'],
+    rows.map(item => [item.id,item.student_name ?? '',item.member_no ?? '',item.plan_name ?? '',statusLabel(item.status),formatUnits(BigInt(item.subtotal_minor)),formatUnits(BigInt(item.discount_minor)),formatUnits(BigInt(item.total_minor)),item.created_at]))
+}
 const orderLabel = (item: Order) => [item.student_name, item.member_no, item.plan_name, money(item.total_minor), '#' + shortId(item.id)].filter(Boolean).join(' · ')
 const ordersById = computed(() => new Map(orders.value.map(order => [order.id, order])))
 const green = computed(() => matches.value.filter(match => match.classification === 'GREEN_EXACT'))
@@ -180,8 +192,9 @@ function manual(match: Match) {
   <Feedback :busy="busy" :error="error" :notice="notice" />
   <section v-if="allowed('/admin/orders') && tab === 'orders'" class="panel stack">
     <div class="section-head"><h2>全站訂單</h2><button class="secondary small" :disabled="load.busy.value" @click="refresh">重新整理</button></div>
-    <label>訂單篩選<select v-model="orderFilter"><option value="">全部</option><option value="review">待審轉帳單</option><option value="refund-review">待退費審查</option></select></label>
+    <div class="actions" aria-label="訂單狀態快篩"><button v-for="[key,label] in orderFilters" :key="key" class="chip" :class="{selected:orderFilter===key}" :aria-pressed="orderFilter===key" @click="orderFilter=key">{{ label }}（{{ orders.filter(item=>matchesOrder(item,key)).length }}）</button></div>
     <DataTable searchable :rows="orderRows" :columns="{ plan_name: '方案名稱', student_name: '學員', member_no: '會員編號', status: '狀態', subtotal_minor: '原價', discount_minor: '折抵', coupon_code: '優惠碼', total_minor: '實付', last5: '末五碼', transfer_at: '轉帳時間', created_at: '建立時間' }">
+      <template #toolbar="{rows}"><div><button class="secondary small" :disabled="!rows.length" @click="exportOrders(rows as Order[])">匯出目前訂單 CSV</button></div></template>
       <template #actions="{ row }">
         <button v-if="(row as Order).status === 'FULFILLED' && allowed('/admin/orders/' + (row as Order).id + '/receipt')" class="secondary small" @click="receiptId = (row as Order).id">收據</button>
         <button v-if="(row as Order).status === 'PENDING_PAYMENT'" class="primary small" @click="cash(row as Order)">收據核帳開卡</button>

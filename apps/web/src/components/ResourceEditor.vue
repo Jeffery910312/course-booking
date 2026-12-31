@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onMounted, ref, shallowRef } from 'vue'
+import { computed, onMounted, ref, shallowRef } from 'vue'
 import { Plus, RefreshCw } from 'lucide-vue-next'
 import { get, write } from '../api/client'
 import type { Row } from '../api/types'
@@ -17,9 +17,11 @@ const props = defineProps<{
   removable?: boolean
   removalText?: string
   editFields?: Field[]
+  filterRows?: (rows: Row[]) => Row[]
   prepare?: (body: Record<string, unknown>) => Record<string, unknown>
 }>()
 const items = shallowRef<Row[]>([])
+const visible = computed(() => props.filterRows ? props.filterRows(items.value) : items.value)
 const edit = ref<Record<string, unknown>>()
 const editId = ref('')
 const remove = ref('')
@@ -46,7 +48,9 @@ async function deleteRow() {
   <section class="panel stack">
     <div class="section-head"><h2>{{ title }}</h2><div class="actions"><button class="secondary small" :disabled="busy" @click="refresh"><RefreshCw :size="15" /> 重新整理</button><button v-if="allowed(path, 'POST')" class="primary small" @click="begin()"><Plus :size="16" /> 新增</button></div></div>
     <Feedback :busy="busy" :error="error" :notice="notice" />
-    <DataTable searchable v-if="!busy || items.length" :rows="items" :columns="columns">
+    <slot name="filters" :rows="items" />
+    <DataTable searchable v-if="!busy || items.length" :rows="visible" :columns="columns">
+      <template v-if="$slots.toolbar" #toolbar="{ rows }"><slot name="toolbar" :rows="rows as Row[]" /></template>
       <template #actions="{ row }">
         <button v-if="allowed(path + '/' + (row as Row).id, 'PATCH')" class="secondary small" @click="begin(row as Row)">編輯</button>
         <slot name="actions" :row="row as Row" :refresh="refresh" />

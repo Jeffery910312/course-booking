@@ -9,13 +9,14 @@ import AnnouncementBoard from '../components/AnnouncementBoard.vue'
 import Badge from '../components/Badge.vue'
 import CheckinScanner from '../components/CheckinScanner.vue'
 import CalendarBoard from '../components/CalendarBoard.vue'
-import DataTable from '../components/DataTable.vue'
+import CalendarExport from '../components/CalendarExport.vue'
+import TeacherAvailability from '../components/TeacherAvailability.vue'
 import Empty from '../components/Empty.vue'
 import Feedback from '../components/Feedback.vue'
 import Modal from '../components/Modal.vue'
 import Statement from '../components/Statement.vue'
 import { dateTime, money, points, shortId, sum, today } from '../lib/format'
-import { matchesRoom, minuteLabel, roomName, roomOptions } from '../lib/calendar'
+import { matchesRoom, roomName, roomOptions } from '../lib/calendar'
 import { autoCancelNotice } from '../lib/autoCancel'
 import { useAction, useLatestRequest, user } from '../lib/state'
 
@@ -27,8 +28,6 @@ const titles: Record<string, string> = { schedule: '我的課表', attendance: '
 const schedule = ref<TeacherSession[]>([])
 const availability = ref<Row[]>([])
 const timeOffs = ref<Row[]>([])
-const weekdayNames = ['日', '一', '二', '三', '四', '五', '六']
-const availabilityRows = computed(() => availability.value.map(item => ({ ...item, day: '週' + weekdayNames[Number(item.weekday)], hours: minuteLabel(Number(item.start_minute)) + ' – ' + minuteLabel(Number(item.end_minute)) })))
 const rooms = ref<Room[]>([])
 const roomFilter = ref('')
 const courseMap = ref(new Map<string, { id: string; name: string; type: string }>())
@@ -181,17 +180,14 @@ function showStatement(summary: PayStatement) {
         </article>
         </template>
       </CalendarBoard>
-      <section class="panel stack">
-        <h2>我的固定可排時段與請假</h2>
-        <h3>固定可排時段</h3><DataTable :rows="availabilityRows" :columns="{ day: '星期', hours: '時段', active: '啟用' }" />
-        <h3>請假</h3><DataTable :rows="timeOffs" :columns="{ starts_at: '開始', ends_at: '結束', reason: '原因', active: '啟用' }" />
-      </section>
+      <TeacherAvailability :availability="availability" :time-offs="timeOffs" @changed="refresh" />
       <Modal v-if="scheduleDetail" title="場次摘要" @close="scheduleDetail = undefined">
         <div class="section-head"><h3>{{ scheduleDetail.name }}</h3><Badge :value="scheduleDetail.status" /></div>
         <p>{{ dateTime(scheduleDetail.starts_at) }} – {{ dateTime(scheduleDetail.ends_at) }}</p>
         <p>{{ scheduleLabel(scheduleDetail) }} · {{ scheduleDetail.room_name }}</p>
         <p v-if="autoCancelNotice(scheduleDetail)" class="message warning">{{ autoCancelNotice(scheduleDetail) }}</p>
         <p v-if="scheduleDetail.points_cost != null">{{ points(scheduleDetail.points_cost) }}</p>
+        <CalendarExport v-if="scheduleDetail.status !== 'CANCELLED'" :event="{ id:scheduleDetail.id,title:scheduleDetail.name,room:scheduleDetail.room_name,startsAt:scheduleDetail.starts_at,endsAt:scheduleDetail.ends_at }" />
         <div v-if="isActual(scheduleDetail) && scheduleDetail.status !== 'CANCELLED'" class="actions end"><button type="button" class="primary" @click="goToAttendance(scheduleDetail)">點名與完課</button></div>
       </Modal>
     </template>

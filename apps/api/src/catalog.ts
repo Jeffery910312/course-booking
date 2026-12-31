@@ -9,6 +9,7 @@ import {
   pos,
   time,
   ensure,
+  Failure,
   lockTeacher,
   type Route,
   type Sql,
@@ -157,17 +158,7 @@ function profiles(route: Route) {
       },
     );
   }
-  for (const [path, table] of [
-    ["availability", "teacher_availability"],
-    ["time-offs", "teacher_time_offs"],
-  ]) {
-    route("GET", "/teachers/me/" + path, "TEACHER", empty, ({ s, u }) =>
-      s.rows(
-        "select * from " + table + " where teacher_id=$1 order by created_at",
-        u.teacher_id,
-      ),
-    );
-  }
+  teacherSelfScheduling(route);
   const me = "select " + studentInfo + "," + personalInfo + studentJoin;
   route("GET", "/me/profile", "STUDENT", empty, ({ s, u }) =>
     s.one(me, u.student_id),
@@ -266,6 +257,83 @@ function profiles(route: Route) {
       };
     },
   );
+}
+
+function teacherSelfScheduling(route: Route) {
+  const availability = "/teachers/me/availability";
+  const timeOffs = "/teachers/me/time-offs";
+
+  route("GET", availability, "TEACHER", empty, ({ s, u }) =>
+    s.rows(
+      "select * from teacher_availability where teacher_id=$1 and active order by weekday,start_minute,created_at",
+      u.teacher_id,
+    ),
+  );
+  route(
+    "POST",
+    availability,
+    "TEACHER",
+    z.strictObject({
+      weekday: z.int().min(0).max(6),
+      start_minute: z.int().min(0).max(1439),
+      end_minute: z.int().min(1).max(1440),
+    }).refine((b) => b.end_minute > b.start_minute),
+    async ({ s, u }, b) => {
+      const teacherId = u.teacher_id!;
+      await lockTeacher(s, teacherId);
+      ensure(
+        !(await s.maybe(
+          `select id from teacher_availability where teacher_id=$1 and weekday=$2 and active
+            and start_minute<$4 and end_minute>$3 limit 1`,
+          teacherId, b.weekday, b.start_minute, b.end_minute,
+        )),
+        "OVERLAPPING_AVAILABILITY",
+      );
+      return s.insert("teacher_availability", { teacher_id: teacherId, ...b, active: true });
+    },
+  );
+
+  route("GET", timeOffs, "TEACHER", empty, ({ s, u }) =>
+    s.rows(
+      "select * from teacher_time_offs where teacher_id=$1 and active order by starts_at desc,created_at desc",
+      u.teacher_id,
+    ),
+  );
+  route(
+    "POST",
+    timeOffs,
+    "TEACHER",
+    z.strictObject({ starts_at: time, ends_at: time, reason: str })
+      .refine((b) => Date.parse(b.ends_at) > Date.parse(b.starts_at)),
+    async ({ s, u }, b) => {
+      const teacherId = u.teacher_id!;
+      await lockTeacher(s, teacherId);
+      const conflict = await s.maybe(
+        `select id from class_sessions where actual_teacher_id=$1 and status<>'CANCELLED'
+          and tstzrange(starts_at,ends_at,'[)') && tstzrange($2,$3,'[)') limit 1`,
+        teacherId, b.starts_at, b.ends_at,
+      );
+      if (conflict) {
+        const code = "SESSION_CONFLICT_REASSIGN_FIRST";
+        throw Object.assign(new Failure(409, "CONFLICT", code), { code });
+      }
+      return s.insert("teacher_time_offs", { teacher_id: teacherId, ...b, active: true });
+    },
+  );
+
+  for (const [path, table] of [
+    [availability, "teacher_availability"],
+    [timeOffs, "teacher_time_offs"],
+  ]) {
+    route("DELETE", path + "/:id", "TEACHER", empty, async ({ s, u, ref }) => {
+      const teacherId = u.teacher_id!;
+      await lockTeacher(s, teacherId);
+      return s.one(
+        `update ${table} set active=false where id=$1 and teacher_id=$2 and active returning id`,
+        ref, teacherId,
+      );
+    });
+  }
 }
 async function dashboard(s: Sql, finance: boolean) {
   const action_items = await s.one(`select

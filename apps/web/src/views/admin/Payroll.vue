@@ -44,8 +44,8 @@ const teacherField = () => allowed('/admin/teachers') ? select('teacher_id', '�
 const fields = computed<Field[]>(() => [
   teacherField(), { ...(allowed('/admin/courses') ? select('course_id', '適用課程', options(courses.value), true) : textField('course_id', '適用課程 UUID', true)), visible: state => state.rule_type !== 'BASE_SALARY' },
   { ...textField('category', '適用分類', true), visible: state => state.rule_type !== 'BASE_SALARY' }, select('rule_type', '計薪方式', kindOptions),
-  { key: 'effective_from', label: '生效起日', type: 'date', initial: today().slice(0, 7) + '-01', visible: state => state.rule_type === 'BASE_SALARY' },
-  { key: 'effective_until', label: '生效迄日（不含）', type: 'date', optional: true, visible: state => state.rule_type === 'BASE_SALARY' },
+  { key: 'effective_from', label: '生效起日', type: 'date', optional: true, hint: '留白時採用系統預設生效日。' },
+  { key: 'effective_until', label: '生效迄日（不含）', type: 'date', optional: true },
   { ...decimal('rate_minor', '基準費率／保底（元）'), visible: state => !!state.rule_type && !['ATTENDANCE_TIER', 'POINT_TIER', 'REVENUE_SHARE'].includes(String(state.rule_type)) },
   { ...decimal('extra_minor', '超出門檻每人／每點加給（元）'), visible: state => ['BASE_PLUS_HEAD', 'BASE_PLUS_POINT'].includes(String(state.rule_type)) },
   { ...integer('threshold', '人數門檻'), visible: state => state.rule_type === 'BASE_PLUS_HEAD' },
@@ -248,7 +248,7 @@ function payment(id: string) {
   <Feedback :busy="load.busy.value" :error="load.error.value" :notice="load.notice.value" />
   <section v-if="tab === 'rules'" class="panel stack">
     <div class="section-head"><h2>老師計薪規則</h2><div class="actions"><button class="secondary small" :disabled="load.busy.value" @click="refresh">重新整理</button><button class="primary small" @click="editRule()"><Plus :size="16" /> 新增規則</button></div></div>
-    <DataTable :rows="displayRules" :columns="{ teacher: '老師', course_id: '課程', category: '分類', rule_type: '計薪方式', rate_minor: '基準費率', guarantee: '保底開課', tiers: '階梯', active: '啟用' }">
+    <DataTable :rows="displayRules" :columns="{ teacher: '老師', course_id: '課程', category: '分類', rule_type: '計薪方式', rate_minor: '基準費率', guarantee: '保底開課', tiers: '階梯', effective_from: '生效起日', effective_until: '生效迄日', active: '啟用' }">
       <template #actions="{ row }"><template v-if="(row as Row).active !== false"><button class="secondary small" @click="editRule(row as Row)">建立新版</button><button class="danger small" @click="disableRule((row as Row).id)">停用</button></template></template>
     </DataTable>
   </section>

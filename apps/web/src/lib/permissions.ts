@@ -3,8 +3,8 @@ export const roleCodes = [...managementRoles, 'TEACHER', 'STUDENT'] as const
 export type WebRole = typeof roleCodes[number]
 
 export const isAdmin = (roles: readonly string[] = []) => managementRoles.some(role => roles.includes(role))
-const operations = new Set('courses checkin teacher-courses bookings waitlist dependents rooms sessions session-series cohorts special-classes students teachers availability time-offs price-rules announcements claims notifications'.split(' '))
-const financial = new Set('pay-rules payroll-runs payroll-statements accounting accounting-periods erp reconciliation-runs refunds bank orders cards card-plans coupons ledger'.split(' '))
+const operations = new Set('courses analytics checkin teacher-courses bookings waitlist dependents rooms sessions session-series cohorts special-classes students teachers availability time-offs price-rules announcements claims notifications'.split(' '))
+const financial = new Set('pay-rules payroll-runs payroll-statements accounting accounting-periods erp analytics reconciliation-runs refunds bank orders cards card-plans coupons ledger'.split(' '))
 const system = new Set('users notifications claims audit-logs parallel migrations line settings waiver-templates'.split(' '))
 export function canManage(roles: readonly string[], path: string, write = false, waive = false) {
   const resource = path.startsWith('/admin/') ? path.split('/')[2] : ''
@@ -21,7 +21,7 @@ export function canManage(roles: readonly string[], path: string, write = false,
 }
 
 const pageRoutes: Record<string, string[]> = {
-  checkin: ['/admin/checkin/today'], settings: ['/admin/settings'], overview: ['/admin/dashboard/summary'], schedule: ['/admin/sessions'], programs: ['/admin/cohorts'],
+  analytics: ['/admin/analytics/overview'], checkin: ['/admin/checkin/today'], settings: ['/admin/settings'], overview: ['/admin/dashboard/summary'], schedule: ['/admin/sessions'], programs: ['/admin/cohorts'],
   people: ['/admin/students', '/admin/users', '/admin/claims'], cards: ['/admin/cards'], orders: ['/admin/orders'],
   payroll: ['/admin/pay-rules'], accounting: ['/admin/accounting', '/admin/audit-logs'],
   erp: ['/admin/erp'], engagement: ['/admin/announcements', '/admin/line/status', '/admin/notifications'], migration: ['/admin/parallel'],

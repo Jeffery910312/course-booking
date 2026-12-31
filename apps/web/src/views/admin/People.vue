@@ -7,6 +7,7 @@ import DataTable from '../../components/DataTable.vue'
 import Feedback from '../../components/Feedback.vue'
 import Modal from '../../components/Modal.vue'
 import StudentProfile from '../../components/StudentProfile.vue'
+import { downloadCsv } from '../../lib/export'
 import ResourceEditor from '../../components/ResourceEditor.vue'
 import { useCommand } from '../../lib/commands'
 import { reason, textField, type Field } from '../../lib/forms'
@@ -21,6 +22,20 @@ const route = useRoute()
 const canClaim = computed(() => allowed('/admin/claims'))
 const tab = ref(route.query.tab === 'claims' && canClaim.value ? 'claims' : roster.value ? 'students' : canClaim.value ? 'claims' : 'roles')
 const profile = ref<Row>()
+const tag = ref('')
+const tagsOf = (row:Row) => Array.isArray(row.tags) ? [...new Set(row.tags.filter((value):value is string => typeof value === 'string' && Boolean(value)))] : []
+function tagCounts(rows:Row[]) {
+  const counts = new Map<string,number>()
+  for (const row of rows) for (const value of tagsOf(row)) counts.set(value,(counts.get(value) ?? 0)+1)
+  return [...counts].sort(([a],[b])=>a.localeCompare(b,'zh-TW'))
+}
+function filterPeople(rows:Row[]) { return tab.value === 'students' && tag.value ? rows.filter(row=>tagsOf(row).includes(tag.value)) : rows }
+function exportPeople(rows:Row[]) {
+  const notes = user.value?.roles.some(role=>role==='ADMIN' || role==='OPS_ADMIN') && !user.value.roles.includes('FINANCE_ADMIN')
+  const optional = [['phone','電話'],['health_note','傷病備註'],['admin_note','內部備註']].filter(([key]) => (key==='phone'||notes) && rows.some(row=>Object.hasOwn(row,key)))
+  downloadCsv('學生名冊.csv',['姓名','會員編號','電子郵件','狀態','標籤',...optional.map(([,label])=>label)],rows.map(row=>
+    [String(row.name ?? ''),String(row.member_no ?? ''),String(row.email ?? ''),statusLabel(String(row.status ?? '')),tagsOf(row).join('、'),...optional.map(([key])=>String(row[key] ?? ''))]))
+}
 const tabs = computed(() => [
   ...(roster.value ? [{ id: 'students', name: '學生' }, { id: 'teachers', name: '老師' }] : []),
   ...(canClaim.value ? [{ id: 'claims', name: '認領申請' }] : []),
@@ -136,7 +151,11 @@ async function copyCode() {
 <template>
   <div class="tabs"><button v-for="item in tabs" :key="item.id" type="button" :class="{ active: tab === item.id }" @click="tab = item.id; if (tab === 'claims') refresh()">{{ item.name }}</button></div>
   <Feedback v-if="notice" :busy="false" error="" :notice="notice" />
-  <ResourceEditor v-if="tab === 'students' || tab === 'teachers'" :key="tab" :title="tab === 'students' ? '學生名冊' : '老師名冊'" :path="'/admin/' + tab" :fields="fields" :edit-fields="editFields" :prepare="preparePerson" :columns="{ ...(tab === 'students' ? { member_no: '會員編號' } : { specialties: '專長' }), name: '姓名', email: '電子郵件', phone: '電話', status: '狀態' }">
+  <ResourceEditor v-if="tab === 'students' || tab === 'teachers'" :key="tab" :title="tab === 'students' ? '學生名冊' : '老師名冊'" :path="'/admin/' + tab" :fields="fields" :edit-fields="editFields" :prepare="preparePerson" :filter-rows="filterPeople" :columns="{ ...(tab === 'students' ? { member_no: '會員編號' } : { specialties: '專長' }), name: '姓名', email: '電子郵件', phone: '電話', status: '狀態' }">
+    <template v-if="tab === 'students'" #filters="{rows}"><div class="actions" aria-label="學員標籤快篩">
+      <button v-for="[key,count] in [['',rows.length] as const,...tagCounts(rows)]" :key="key" class="chip" :class="{selected:tag===key}" :aria-pressed="tag===key" @click="tag=key">{{ key || '全部' }}（{{ count }}）</button>
+    </div></template>
+    <template v-if="tab === 'students'" #toolbar="{rows}"><div><button class="secondary small" :disabled="!rows.length" @click="exportPeople(rows)">匯出名冊 CSV</button></div></template>
     <template #actions="{ row, refresh: reloadRows }"><button v-if="tab === 'students' && allowed('/admin/students/' + row.id + '/profile')" class="secondary small" @click="profile = row">360° 檔案</button><button v-if="canAssign && row.user_id" class="secondary small" @click="assignRoles(row)">調整角色</button>
       <button v-if="canAssign && row.status === 'ACTIVE'" type="button" class="secondary small" @click="resetPassword(row)">重設密碼</button>
       <button v-if="canAssign && row.status === 'ACTIVE'" type="button" class="danger small" @click="setUserStatus(row, 'SUSPENDED', reloadRows)">停權</button>
