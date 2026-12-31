@@ -285,6 +285,18 @@ async function generalQuote(
   // response whether it includes a coupon or not.
   const base = await quote(c, { plan_id: b.plan_id }, redeem);
   ensure(base.plan.plan_kind === "GENERAL", "INTERNAL_PLAN");
+  const { sale_starts_at, sale_ends_at } = base.plan;
+  if (sale_starts_at || sale_ends_at) {
+    // Compare the quoted plan (locked FOR SHARE on purchase) against one DB instant.
+    const window = await c.s.one(
+      `select $1::timestamptz > at_time upcoming, $2::timestamptz <= at_time ended
+       from (select clock_timestamp() at_time) t`,
+      sale_starts_at,
+      sale_ends_at,
+    );
+    if (window.upcoming) fail("CONFLICT", 409, "PLAN_NOT_YET_ON_SALE");
+    if (window.ended) fail("CONFLICT", 409, "PLAN_SALE_ENDED");
+  }
   if (base.plan.first_time_only) {
     const student = c.u.student_id;
     if (redeem)

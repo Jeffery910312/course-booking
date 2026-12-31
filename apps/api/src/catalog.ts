@@ -15,6 +15,9 @@ import {
   type Sql,
 } from "./core.ts";
 const count = z.int().min(1).max(10000);
+const onSale = `a.active and a.plan_kind='GENERAL'
+  and (a.sale_starts_at is null or a.sale_starts_at <= clock_timestamp())
+  and (a.sale_ends_at is null or a.sale_ends_at > clock_timestamp())`;
 const cancellation = {
   min_attendees: z.int().min(0).max(10000).optional(),
   auto_cancel_mode: z.enum(["NONE", "HOURS_BEFORE", "FIXED_TIME"]).optional(),
@@ -388,7 +391,8 @@ export function catalog(route: Route) {
   );
   route("GET", "/public/card-plans", "PUBLIC", empty, ({ s }) =>
     s.rows(`select id,name,plan_kind,price_minor,grant_points,category,activation_mode,
-    valid_days,valid_months,activation_days,fixed_from,fixed_until,first_time_only from card_plans where active and plan_kind='GENERAL' order by created_at`),
+    valid_days,valid_months,activation_days,fixed_from,fixed_until,first_time_only,sale_starts_at,sale_ends_at
+    from card_plans a where ${onSale} order by created_at`),
   );
   route("GET", "/public/teachers", "PUBLIC", empty, ({ s }) =>
     s.rows(
@@ -436,7 +440,16 @@ export function catalog(route: Route) {
         fixed_from: time.optional(),
         fixed_until: time.optional(),
         first_time_only: z.boolean().optional(),
-      }),
+        sale_starts_at: time.nullable().optional(),
+        sale_ends_at: time.nullable().optional(),
+        active: z.boolean().optional(),
+      }).refine(
+        (b) =>
+          !b.sale_starts_at ||
+          !b.sale_ends_at ||
+          Date.parse(b.sale_ends_at) > Date.parse(b.sale_starts_at),
+        { path: ["sale_ends_at"] },
+      ),
       true,
     ],
     [
@@ -482,18 +495,23 @@ export function catalog(route: Route) {
             table +
             " a join teachers t on t.id=a.teacher_id"
           : "select a.* from " + table + " a";
+    const adminSelect =
+      path === "card-plans"
+        ? `select a.*, case
+            when not a.active then 'INACTIVE'
+            when a.sale_starts_at > clock_timestamp() then 'SCHEDULED'
+            when a.sale_ends_at <= clock_timestamp() then 'ENDED'
+            else 'ON_SALE'
+          end sale_status from card_plans a where a.plan_kind='GENERAL'`
+        : select;
     route("GET", base, "ADMIN", empty, async ({ s }) =>
-      s.rows(
-        select +
-          (path === "card-plans" ? " where a.plan_kind='GENERAL'" : "") +
-          " order by a.created_at",
-      ),
+      s.rows(adminSelect + " order by a.created_at"),
     );
     if (pub) {
       const filter = sessions
         ? "a.status='PUBLISHED' and a.starts_at>now() and c.active"
         : path === "card-plans"
-          ? "a.active and a.plan_kind='GENERAL'"
+          ? onSale
           : "a.active";
       route("GET", "/" + path, "ANY", empty, async ({ s }) =>
         s.rows(
@@ -526,6 +544,7 @@ export function catalog(route: Route) {
             if (path === "card-plans") {
               ensure(old.plan_kind === "GENERAL", "INTERNAL_PLAN");
               b.first_time_only ??= old.first_time_only;
+              b.active ??= old.active;
             }
             if (sessions)
               ensure(old.session_kind === "REGULAR", "USE_SPECIALIZED_EDITOR");

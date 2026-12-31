@@ -108,3 +108,6 @@ export const labels: Record<string, string> = {
   CASH: '現金', BANK: '銀行轉帳',
 }
 export const statusLabel = (value: string) => labels[value] ?? value
+
+const saleLabels: Record<string, string> = { ON_SALE: '販售中', SCHEDULED: '預約上市中', ENDED: '已到期下架', INACTIVE: '已停用' }
+export const saleStatusLabel = (value: string) => saleLabels[value] ?? statusLabel(value)

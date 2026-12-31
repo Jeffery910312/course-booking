@@ -2,7 +2,7 @@
 import { computed, onMounted, ref } from 'vue'
 import { formatUnits } from '@booking/shared'
 import { get, write } from '../../api/client'
-import type { Card, CardFreeze, CardTransfer, LedgerEntry, Row } from '../../api/types'
+import type { PlanSaleStatus, Card, CardFreeze, CardTransfer, LedgerEntry, Row } from '../../api/types'
 import Command from '../../components/Command.vue'
 import DataTable from '../../components/DataTable.vue'
 import Empty from '../../components/Empty.vue'
@@ -14,7 +14,7 @@ import Coupons from './Coupons.vue'
 import { useCommand } from '../../lib/commands'
 import { taipeiDay } from '../../lib/calendar'
 import { downloadCsv } from '../../lib/export'
-import { dateTime, money, points, shortId, statusLabel, today } from '../../lib/format'
+import { dateTime, money, points, shortId, saleStatusLabel, statusLabel, today } from '../../lib/format'
 import { dateTimeField, decimal, integer, option, reason, select, textField, type Field, type FormState } from '../../lib/forms'
 import { allowed, useAction, user } from '../../lib/state'
 
@@ -71,7 +71,22 @@ const transferRows = computed(() => transfers.value.map(item => ({
 })))
 const fixed = (state: FormState) => state.activation_mode === 'FIXED_PERIOD'
 const duration = (state: FormState) => !!state.activation_mode && !fixed(state)
+const saleFilter = ref<PlanSaleStatus | ''>('')
+const saleFilters = ['', 'ON_SALE', 'SCHEDULED', 'ENDED', 'INACTIVE'] as const
+function filterPlans(rows: Row[]) {
+  return saleFilter.value ? rows.filter(row => row.sale_status === saleFilter.value) : rows
+}
+function preparePlan(body: Record<string, unknown>) {
+  const { sale_starts_at, sale_ends_at } = body
+  if (typeof sale_starts_at === 'string' && typeof sale_ends_at === 'string' && Date.parse(sale_ends_at) <= Date.parse(sale_starts_at)) {
+    throw new Error('預約下架時間必須晚於預約上市時間')
+  }
+  return body
+}
 const planFields: Field[] = [
+  { ...dateTimeField('sale_starts_at', '預約上市時間（台北）'), optional: true, emptyValue: null, hint: '留空表示立即上架；設定未來時間將在時間到達後自動公開販售。' },
+  { ...dateTimeField('sale_ends_at', '預約下架時間（台北）'), optional: true, emptyValue: null, hint: '留空表示無下架期限；到達下架時間後自動停止新購（已成立訂單與已發課卡不受影響）。' },
+  { key: 'active', label: '啟用方案（取消勾選即手動下架）', type: 'check', initial: true },
   { key: 'first_time_only', label: '限新客首次體驗購買', type: 'check' },
   textField('name', '方案名稱'), decimal('price_minor', '售價（整元）'), decimal('grant_points', '發放點數（點）'), textField('category', '適用分類', true),
   select('activation_mode', '啟用方式', [option('ON_PURCHASE', '購買時啟用'), option('ON_FIRST_SESSION', '首堂啟用'), option('FIXED_PERIOD', '固定效期')]),
@@ -269,7 +284,15 @@ function convertToGeneral(card: Card) {
 </script>
 <template>
   <div class="tabs"><button :class="{ active: tab === 'plans' }" @click="tab = 'plans'">課卡方案</button><button :class="{ active: tab === 'cards' }" @click="tab = 'cards'; refresh()">學生課卡</button><button :class="{ active: tab === 'coupons' }" @click="tab = 'coupons'">折價券</button><button :class="{ active: tab === 'transfers' }" @click="tab = 'transfers'; refreshTransfers()">移轉紀錄</button></div>
-  <ResourceEditor v-if="tab === 'plans'" title="課卡方案" path="/admin/card-plans" :fields="planFields" :columns="{ name: '方案', price_minor: '售價', grant_points: '點數', activation_mode: '啟用方式', valid_days: '效期天數', valid_months: '效期月數', first_time_only: '新客限定', active: '啟用' }" removable />
+  <ResourceEditor v-if="tab === 'plans'" title="課卡方案" path="/admin/card-plans" :fields="planFields" :prepare="preparePlan" :filter-rows="filterPlans" :columns="{ name: '方案', price_minor: '售價', grant_points: '點數', activation_mode: '啟用方式', valid_days: '效期天數', valid_months: '效期月數', first_time_only: '新客限定', sale_status: '販售狀態', sale_starts_at: '預約上市', sale_ends_at: '預約下架' }" removable>
+    <template #filters="{ rows }">
+      <div class="actions" aria-label="販售狀態快篩">
+        <button v-for="status in saleFilters" :key="status" type="button" class="chip" :class="{ selected: saleFilter === status }" :aria-pressed="saleFilter === status" @click="saleFilter = status">
+          {{ status ? saleStatusLabel(status) : '全部' }}（{{ status ? rows.filter(row => row.sale_status === status).length : rows.length }}）
+        </button>
+      </div>
+    </template>
+  </ResourceEditor>
   <Coupons v-else-if="tab === 'coupons'" />
   <section v-else-if="tab === 'transfers'" class="panel stack">
     <div class="section-head"><h2>課卡移轉紀錄</h2><div class="actions"><button class="secondary small" :disabled="busy" @click="refreshTransfers">重新整理</button><button class="primary small" :disabled="!transfers.length" @click="exportTransfers">匯出 CSV</button></div></div>

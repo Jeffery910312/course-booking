@@ -265,6 +265,14 @@ export const card_plans = pgTable("card_plans", {
   activation_days: integer("activation_days").notNull(),
   fixed_from: timestamp("fixed_from", { withTimezone: true }),
   fixed_until: timestamp("fixed_until", { withTimezone: true }),
+  sale_starts_at: timestamp("sale_starts_at", {
+    withTimezone: true,
+    precision: 3,
+  }),
+  sale_ends_at: timestamp("sale_ends_at", {
+    withTimezone: true,
+    precision: 3,
+  }),
   first_time_only: boolean("first_time_only").notNull().default(false),
   active: boolean("active").notNull(),
 });

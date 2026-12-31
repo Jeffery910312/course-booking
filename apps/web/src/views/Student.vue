@@ -539,7 +539,7 @@ function cancelMyOrder(order: Order) {
       <template v-else>
         <div class="card-grid">
           <article v-for="plan in plans" :key="plan.id" class="panel session-card">
-            <div class="section-head"><h2>{{ plan.name }}</h2><Badge :value="plan.activation_mode" /></div><span v-if="plan.first_time_only" class="badge warning">新客體驗限定</span>
+            <div class="section-head"><h2>{{ plan.name }}</h2><Badge :value="plan.activation_mode" /></div><div v-if="plan.first_time_only || plan.sale_ends_at" class="actions"><span v-if="plan.first_time_only" class="badge warning">新客體驗限定</span><span v-if="plan.sale_ends_at" class="badge warning">限時販售至 {{ dateTime(plan.sale_ends_at) }}（台北）</span></div>
             <p>可用 {{ points(plan.grant_points) }}{{ plan.category ? ' · ' + plan.category : '' }}</p>
             <p v-if="plan.valid_days || plan.valid_months" class="quiet">效期 {{ plan.valid_days ? plan.valid_days + ' 天' : plan.valid_months + ' 個月' }}</p>
             <p v-if="plan.fixed_until" class="quiet">{{ dateTime(plan.fixed_from) }} 至 {{ dateTime(plan.fixed_until) }}</p>

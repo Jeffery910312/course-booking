@@ -96,8 +96,10 @@ export function resetDemo() {
   const smallRoom = insert('rooms', { name: '小教室 B', capacity: 8, active: true })
   const privateRoom = insert('rooms', { name: '一對一私教房', capacity: 1, active: true })
   const plan = insert('card-plans', { name: '通用 20 點', price_minor: decimal('8000'), grant_points: decimal('20'), plan_kind: 'GENERAL', activation_mode: 'ON_PURCHASE', valid_days: 180, active: true })
-  insert('card-plans', { name: '首堂啟用 10 點', price_minor: decimal('3600'), grant_points: decimal('10'), plan_kind: 'GENERAL', activation_mode: 'ON_FIRST_SESSION', valid_months: 3, activation_days: 30, active: true })
+  const starterPlan = insert('card-plans', { name: '首堂啟用 10 點', price_minor: decimal('3600'), grant_points: decimal('10'), plan_kind: 'GENERAL', activation_mode: 'ON_FIRST_SESSION', valid_months: 3, activation_days: 30, active: true })
   insert('card-plans', { name: '新客私教體驗 3 點', price_minor: '80000', grant_points: '300', plan_kind: 'GENERAL', activation_mode: 'ON_PURCHASE', valid_days: 30, active: true, first_time_only: true })
+  insert('card-plans', { name: '季節限時 10 點卡', price_minor: '420000', grant_points: '1000', plan_kind: 'GENERAL', activation_mode: 'ON_PURCHASE', valid_days: 90, active: true, sale_ends_at: offset(14) })
+  insert('card-plans', { name: '春季早鳥 20 點卡', price_minor: '720000', grant_points: '2000', plan_kind: 'GENERAL', activation_mode: 'ON_PURCHASE', valid_days: 180, active: true, sale_starts_at: offset(7) })
   const old = newCard(s.id, { ...plan, name: '即將到期課卡', grant_points: '300', price_minor: '100001' })
   old.expires_at = offset(6)
   ledger(old, 'ADJUSTMENT', -200n, 0n, -allocate(100001n, 200n, 300n), 0n, '示範舊卡已使用點數')
@@ -180,7 +182,7 @@ export function resetDemo() {
     if (minor(card.reserved_value_minor) > 0n) journal('OPENING', card.id, 'OPENING', 'RESERVED', minor(card.reserved_value_minor))
   }
   for (const [amount, last5] of [['800000', '00420'], ['360000', '01420'], ['360000', '01421']]) {
-    const purchased = amount === '800000' ? plan : table('card-plans')[0]
+    const purchased = amount === '800000' ? plan : starterPlan
     insert('orders', { student_id: s.id, plan_id: purchased.id, plan_snapshot: structuredClone(purchased),
       ...orderAmounts(purchased, null), status: 'PENDING_REVIEW', bank_account_id: 'demo-012', last5, transfer_at: clock() })
   }
@@ -190,7 +192,7 @@ export function resetDemo() {
   signDemoWaiver(s.id,1)
   createCoupon({ code: 'WELCOME15', name: '首次購卡 85 折', discount_type: 'PERCENT_OFF', discount_bps: 1500, max_discount_minor: '100000' })
   const reviewCoupon = createCoupon({ code: 'SAVE500', name: '限量折抵 NT$500', discount_type: 'FIXED_AMOUNT', discount_minor: '50000', max_redemptions: 10 })
-  const reviewPlan = table('card-plans')[0]
+  const reviewPlan = starterPlan
   const reviewSnapshot: OrderPreviewDTO['coupon'] = { id: reviewCoupon.id, code: reviewCoupon.code, name: reviewCoupon.name, discount_type: reviewCoupon.discount_type, discount_minor: reviewCoupon.discount_minor, discount_bps: reviewCoupon.discount_bps, max_discount_minor: reviewCoupon.max_discount_minor }
   reviewCoupon.redeemed_count++
   insert('orders', { student_id: s2.id, plan_id: reviewPlan.id, plan_snapshot: structuredClone(reviewPlan), ...orderAmounts(reviewPlan, reviewSnapshot),
@@ -771,10 +773,22 @@ read('/rooms', 'USER', () => table('rooms').filter(room => room.active !== false
 read('/sessions/:id', 'USER', ({ args }) => {
   const session = row('sessions', args[0]); return sessionOpen(session) ? sessionInfo(session) : missing()
 })
-for (const entity of ['courses', 'card-plans']) {
-  read('/' + entity, 'USER', () => table(entity).filter(item => item.active && (entity !== 'card-plans' || !item.plan_kind || item.plan_kind === 'GENERAL')))
-  read('/' + entity + '/:id', 'USER', ({ args }) => { const item = row(entity, args[0]); return item.active ? item : missing() })
+function saleStatus(plan: Row, now = Date.now()) {
+  if (!plan.active) return 'INACTIVE'
+  if (plan.sale_starts_at && date(plan.sale_starts_at) > now) return 'SCHEDULED'
+  if (plan.sale_ends_at && date(plan.sale_ends_at) <= now) return 'ENDED'
+  return 'ON_SALE'
 }
+const isGeneralPlan = (plan: Row) => plan.plan_kind === 'GENERAL'
+const availablePlans = () => {
+  const now = Date.now()
+  return table('card-plans').filter(plan => isGeneralPlan(plan) && saleStatus(plan, now) === 'ON_SALE')
+}
+const withSaleDates = (plan: Row) => ({ ...plan, sale_starts_at: plan.sale_starts_at ?? null, sale_ends_at: plan.sale_ends_at ?? null })
+read('/courses', 'USER', () => table('courses').filter(item => item.active))
+read('/courses/:id', 'USER', ({ args }) => { const item = row('courses', args[0]); return item.active ? item : missing() })
+read('/card-plans', 'USER', () => availablePlans().sort((a,b) => text(a.name).localeCompare(text(b.name),'zh-TW')).map(withSaleDates))
+read('/card-plans/:id', 'USER', ({ args }) => withSaleDates(availablePlans().find(item => item.id === args[0]) ?? missing()))
 const publicFields = (value: Record<string, unknown>, fields: string[]) => Object.fromEntries(fields.map(key => [key, value[key]]))
 const basicPublicPricing = ['pricing_mode', 'direct_price_minor', 'early_bird_price_minor', 'early_bird_until', 'active_direct_price_minor', 'is_early_bird']
 const publicSessionFields = ['id', 'starts_at', 'ends_at', 'capacity', 'booked_count', 'session_kind', 'cohort_id', 'points_cost']
@@ -788,7 +802,7 @@ read('/public/cohorts', 'PUBLIC', () => demoListCohorts(true).map(item => ({
   sessions: item.sessions.map((session: Row) => publicFields(session, publicSessionFields)),
 })))
 read('/public/special-classes', 'PUBLIC', () => demoListSpecials(true).map(item => publicFields(item, [...publicSessionFields, ...basicPublicPricing, 'course_name', 'teacher_name', 'room_name', 'special_title', 'special_description', 'guest_teacher_name', 'active_holds', 'remaining_seats'])))
-read('/public/card-plans', 'PUBLIC', () => table('card-plans').filter(item => item.active && item.plan_kind === 'GENERAL').map(item => publicFields(item, ['id', 'name', 'plan_kind', 'price_minor', 'grant_points', 'category', 'activation_mode', 'valid_days', 'valid_months', 'activation_days', 'fixed_from', 'fixed_until', 'first_time_only'])))
+read('/public/card-plans', 'PUBLIC', () => availablePlans().reverse().map(item => publicFields(withSaleDates(item), ['id', 'name', 'plan_kind', 'price_minor', 'grant_points', 'category', 'activation_mode', 'valid_days', 'valid_months', 'activation_days', 'fixed_from', 'fixed_until', 'first_time_only', 'sale_starts_at', 'sale_ends_at'])))
 read('/public/teachers', 'PUBLIC', () => table('teachers').filter(item => item.active !== false).map(item => publicFields(item, ['id', 'name', 'specialties'])))
 
 const selfProfileFields = ['health_note', 'emergency_contact_name', 'emergency_contact_phone', 'birth_date']
@@ -976,6 +990,11 @@ function couponCode(value: unknown) {
 function quoteOrder(ctx: Context) {
   const plan = row('card-plans', ctx.body.plan_id)
   if (!plan.active) return missing()
+  if (isGeneralPlan(plan)) {
+    const status = saleStatus(plan)
+    if (status === 'SCHEDULED') throw new DemoError(409, 'PLAN_NOT_YET_ON_SALE')
+    if (status === 'ENDED') throw new DemoError(409, 'PLAN_SALE_ENDED')
+  }
   if (plan.first_time_only) {
     const sid = student(ctx)
     if (only('orders', 'student_id', sid).some(item => item.status !== 'CANCELLED') ||
@@ -1205,7 +1224,7 @@ for (const entity of catalog) {
   read(path, admin, () => entity === 'sessions'
     ? table(entity).map(sessionInfo)
     : entity === 'card-plans'
-      ? table(entity).filter(item => !item.plan_kind || item.plan_kind === 'GENERAL')
+      ? table(entity).filter(isGeneralPlan).reverse().map(item => ({ ...withSaleDates(item), sale_status: saleStatus(item) }))
       : ['availability', 'time-offs', 'price-rules'].includes(entity)
         ? table(entity).map(item => ({ ...item, teacher_name: row('teachers', item.teacher_id).name, ...(entity === 'price-rules' ? { course_name: row('courses', item.course_id).name } : {}) }))
         : table(entity))
@@ -1218,6 +1237,18 @@ for (const entity of catalog) {
         Object.assign(next, cancellationSettings(body, current))
       }
       if (entity === 'card-plans') {
+        if (current && !isGeneralPlan(current)) conflict('僅可編輯一般課卡方案。')
+        assert(body.active === undefined || typeof body.active === 'boolean', '啟用狀態無效。')
+        for (const key of ['sale_starts_at','sale_ends_at']) {
+          const value = body[key]
+          assert(value == null || (typeof value === 'string' && /(?:Z|[+-]\d{2}:\d{2})$/.test(value) && Number.isFinite(date(value))), '請填寫有效的販售日期與時間。')
+          next[key] = value ?? null
+        }
+        assert(!next.sale_starts_at || !next.sale_ends_at || date(next.sale_ends_at) > date(next.sale_starts_at), '預約下架時間必須晚於預約上市時間')
+        next.active = body.active ?? current?.active ?? true
+        next.first_time_only = body.first_time_only ?? current?.first_time_only ?? false
+        next.plan_kind = 'GENERAL'
+        next.activation_days = body.activation_days ?? 30
         const price = minor(body.price_minor)
         assert(price > 0n && price % 100n === 0n && minor(body.grant_points) > 0n, '請輸入整元售價與正點數。')
         assert(body.activation_mode === 'FIXED_PERIOD' ? date(body.fixed_until) > date(body.fixed_from) : Boolean(body.valid_days) !== Boolean(body.valid_months), '請設定有效起訖日，或填寫天數／月數其中一項。')

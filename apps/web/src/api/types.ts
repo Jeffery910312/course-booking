@@ -134,7 +134,12 @@ export interface Coupon extends CouponSnapshot {
   ends_at: string | null
   active: boolean
 }
+export type PlanSaleStatus = 'ON_SALE' | 'SCHEDULED' | 'ENDED' | 'INACTIVE'
 export interface CardPlan {
+  sale_starts_at?: string | null
+  sale_ends_at?: string | null
+  sale_status?: PlanSaleStatus
+  active?: boolean
   first_time_only?: boolean
   id: string
   name: string

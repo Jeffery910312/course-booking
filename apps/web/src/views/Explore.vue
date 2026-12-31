@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
 import { RouterLink, useRoute } from 'vue-router'
+import type { CardPlan } from '../api/types'
 import { get } from '../api/client'
 import Appointments from '../components/Appointments.vue'
 import BrandMark from '../components/BrandMark.vue'
@@ -15,13 +16,12 @@ import { useAction, user } from '../lib/state'
 
 type PublicSession = CalendarItem & { teacher_name: string; teacher_specialties?: string; category?: string; room_name?: string; capacity: number; booked_count: number }
 type Program = { id: string; name?: string; course_name: string; special_title?: string; description?: string; special_description?: string; teacher_name?: string; guest_teacher_name?: string; room_name?: string; sessions?: { starts_at: string }[]; starts_at?: string; remaining_seats: number; total_points?: string; points_cost?: string; active_direct_price_minor?: string; is_early_bird?: boolean; early_bird_until?: string }
-type Plan = { first_time_only?: boolean; id: string; name: string; price_minor: string; grant_points: string; category?: string; valid_days?: number; valid_months?: number; fixed_until?: string }
 type Instructor = { id: string; name: string; specialties?: string }
 const tab = ref(useRoute().query.tab === 'appointments' ? 'appointments' : 'sessions')
 const tabs = [{ id: 'sessions', label: '公開課表' }, { id: 'appointments', label: '一對一私教預約' }, { id: 'programs', label: '期班與特別課' }, { id: 'plans', label: '課卡方案與師資陣容' }]
 const sessions = ref<PublicSession[]>([])
 const programs = ref<Program[]>([])
-const plans = ref<Plan[]>([])
+const plans = ref<CardPlan[]>([])
 const teachers = ref<Instructor[]>([])
 const teacher = ref('')
 const category = ref('')
@@ -36,7 +36,7 @@ function refresh() {
     const results = await Promise.allSettled([
       get<PublicSession[]>('/public/sessions').then(rows => { sessions.value = rows.map(row => ({ ...row, status: 'PUBLISHED' })) }),
       Promise.all([get<Program[]>('/public/cohorts'), get<Program[]>('/public/special-classes')]).then(rows => { programs.value = rows.flat() }),
-      get<Plan[]>('/public/card-plans').then(rows => { plans.value = rows }),
+      get<CardPlan[]>('/public/card-plans').then(rows => { plans.value = rows }),
       get<Instructor[]>('/public/teachers').then(rows => { teachers.value = rows }),
     ])
     const failed = results.find(result => result.status === 'rejected')
@@ -81,7 +81,7 @@ onMounted(refresh)
       <Empty v-if="!programs.length && !action.busy.value" text="目前沒有開放報名的期班或特別課" />
     </section>
     <template v-else>
-      <section class="stack"><h2>課卡方案</h2><div class="card-grid"><article v-for="item in plans" :key="item.id" class="panel stack"><h3>{{ item.name }}</h3><span v-if="item.first_time_only" class="badge warning">新客體驗限定</span><p><strong>{{ money(item.price_minor) }}</strong> · {{ points(item.grant_points) }}</p><p v-if="item.valid_days || item.valid_months || item.fixed_until" class="quiet">{{ item.fixed_until ? '效期至 ' + item.fixed_until : item.valid_months ? item.valid_months + ' 個月' : item.valid_days + ' 天' }}</p><div><RouterLink class="button primary" :to="destination">購買</RouterLink></div></article></div><Empty v-if="!plans.length && !action.busy.value" text="目前沒有可購買的方案" /></section>
+      <section class="stack"><h2>課卡方案</h2><div class="card-grid"><article v-for="item in plans" :key="item.id" class="panel stack"><h3>{{ item.name }}</h3><div v-if="item.first_time_only || item.sale_ends_at" class="actions"><span v-if="item.first_time_only" class="badge warning">新客體驗限定</span><span v-if="item.sale_ends_at" class="badge warning">限時販售至 {{ dateTime(item.sale_ends_at) }}（台北）</span></div><p><strong>{{ money(item.price_minor) }}</strong> · {{ points(item.grant_points) }}</p><p v-if="item.valid_days || item.valid_months || item.fixed_until" class="quiet">{{ item.fixed_until ? '效期至 ' + dateTime(item.fixed_until) + '（台北）' : item.valid_months ? item.valid_months + ' 個月' : item.valid_days + ' 天' }}</p><div><RouterLink class="button primary" :to="destination">購買</RouterLink></div></article></div><Empty v-if="!plans.length && !action.busy.value" text="目前沒有可購買的方案" /></section>
       <section class="stack"><h2>師資陣容</h2><div class="card-grid"><article v-for="item in teachers" :key="item.id" class="panel stack"><h3>{{ item.name }}</h3><p v-if="item.specialties">{{ item.specialties }}</p></article></div><Empty v-if="!teachers.length && !action.busy.value" text="目前沒有公開師資" /></section>
     </template>
     <footer v-if="studio.contact_phone || studio.contact_address || studio.business_hours" class="panel stack">

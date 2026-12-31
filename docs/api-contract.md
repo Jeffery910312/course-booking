@@ -1,4 +1,4 @@
-# Course Booking v0.7.0 後端 API 合約
+# Course Booking v0.7.1 後端 API 合約
 
 本版單一營運組織，單筆訂單一張卡。所有路徑以 `/api/v1` 開頭，健康檢查除外。前端部署使用同源相對路徑。Vite 開發時將 /api 與 /health proxy 到 http://127.0.0.1:3000。API 偵測到 apps/web/dist/index.html 時同埠提供 SPA，前端更新後重啟後端。
 
@@ -94,7 +94,7 @@ const result = await fetch('/api/v1/bookings', {
 | 方法及路徑 | 回傳範圍 |
 |---|---|
 | GET /public/sessions | 已發布且未開課的有效場次。含場次 ID、時間、容量、剩餘席位、課程／教室／師資名稱、點數及適用的特別課和早鳥欄位 |
-| GET /public/card-plans | 啟用中的 GENERAL 方案。含名稱、價格、點數、分類、啟用方式、效期設定與 `first_time_only` |
+| GET /public/card-plans | 販售中的 GENERAL 方案。含名稱、價格、點數、分類、啟用方式、效期設定、`first_time_only`、`sale_starts_at` 及 `sale_ends_at` |
 | GET /public/teachers | 啟用師資的 `id,name,specialties` |
 | GET /public/cohorts | OPEN 且有未來已發布場次的期班。含簡介、課程／師資／教室、容量、報名截止、價格、剩餘席位及精簡 `sessions[]` |
 | GET /public/special-classes | 已發布且未開課的特別課。含簡介、客座師資、時間、課程／教室、點數、直購／早鳥價與剩餘席位 |
@@ -200,9 +200,24 @@ const result = await fetch('/api/v1/bookings', {
 |time-offs|A|teacher_id,starts_at,ends_at,reason，已排課需先改派|
 |price-rules|A|teacher_id,course_id,points_cost|
 |sessions|A|course_id,scheduled_teacher_id,room_id?,starts_at,ends_at,capacity,points_cost_override?,cancel_hours? 預設 12；可覆寫 min_attendees,auto_cancel_mode,auto_cancel_hours,auto_cancel_days_before,auto_cancel_minute（省略時繼承課程設定）。GET 另含 name,room_name,points_cost,booked_count,actual_teacher_id,auto_cancel_at,status。有預約或候補後不能直接改時段|
-|card-plans|F|name,price_minor（整元）,grant_points,category?,activation_mode,valid_days? 或 valid_months?,activation_days?（30）,fixed_from?,fixed_until?,first_time_only?（布林，建立預設 false，PATCH 省略時保留原值）。ON_PURCHASE / ON_FIRST_SESSION 須選天或月其中一種，FIXED_PERIOD 要給起訖時間|
+|card-plans|F|name,price_minor（整元）,grant_points,category?,activation_mode,valid_days? 或 valid_months?,activation_days?（30）,fixed_from?,fixed_until?,first_time_only?（布林，建立預設 false，PATCH 省略時保留原值）,sale_starts_at?,sale_ends_at?,active?。ON_PURCHASE / ON_FIRST_SESSION 須選天或月其中一種，FIXED_PERIOD 要給起訖時間|
 
 `GET /card-plans`、`GET /admin/card-plans` 與 `GET /public/card-plans` 均回 `first_time_only`。一般方案設為 `true` 時，會員或櫃檯預覽、建立訂單及現金開卡都會檢查學員資格。已有任何未取消訂單（含待付款）或任何未作廢課卡時，回 409 `FIRST_TIME_ONLY`。正式下單在交易內鎖定學員再檢查，避免併發下單重複取得資格。
+
+### 課卡方案預約上下架
+
+`POST /admin/card-plans` 與 `PATCH /admin/card-plans/:id` 接受選填的 `sale_starts_at`（上市時間）與 `sale_ends_at`（下架時間）。兩者使用含時區的 ISO 8601，或傳 `null` 表示該端無限制。兩端皆有值時，下架時間須晚於上市時間，否則回 400 `INVALID`。PATCH 使用完整表單，各時間欄位省略或傳 `null` 都會清空該端排程。布林欄位 `active` 在建立時預設為 `true`，PATCH 省略時沿用原值。
+
+`GET /admin/card-plans` 回傳一般方案及依 PostgreSQL `clock_timestamp()` 即時計算的 `sale_status`，判定順序如下。
+
+| `sale_status` | 條件 |
+|---|---|
+| `INACTIVE` | `active=false`，優先於排程時間 |
+| `SCHEDULED` | 已啟用，且尚未到上市時間 |
+| `ENDED` | 已啟用，且已到或超過下架時間 |
+| `ON_SALE` | 已啟用，且目前時間落在販售窗口內 |
+
+`GET /public/card-plans`、`GET /card-plans`、`GET /card-plans/:id` 均以 PostgreSQL `clock_timestamp()` 過濾，只回 `ON_SALE` 的一般方案，並回傳 `sale_starts_at`、`sale_ends_at`。上市時間包含端點，下架時間排除端點。單筆查詢找不到販售中的對應方案時回 404 `NOT_FOUND`。時間條件於查詢時計算，無須排程工作切換 `active`。
 
 POST /admin/sessions/:id/substitute（A）傳 actual_teacher_id,reason → 更新場次。POST /admin/sessions/:id/cancel（F）傳 reason → 停課場次，已確認預約全退，已有點名拒絕。POST /admin/sessions/auto-cancel（F）傳 {} → {cancelled,session_ids}，針對已過 auto_cancel_at 且人數不足 min_attendees 之場次執行自動停課與原路全額退點（每分鐘背景工作亦自動執行）。教師沒有設定任何固定排班時視為可排，仍會檢查請假及重疊。
 
@@ -234,7 +249,7 @@ POST /admin/sessions/:id/substitute（A）傳 actual_teacher_id,reason → 更�
 
 ### 期班系統（Cohorts）與特別課系統（Special Classes）
 
-公開 `GET /card-plans` 僅回傳 `plan_kind='GENERAL'` 之一般方案（自動隱藏期班／特別課內部方案）。`GET /sessions` 與 `GET /admin/sessions` 額外帶出 `session_kind`（`REGULAR`/`COHORT`/`SPECIAL`）、`cohort_id`、`cohort_name`、`pricing_mode`、`allow_drop_in`、`special_title`、`special_description`、`guest_teacher_name`、`direct_price_minor`、`early_bird_price_minor`、`early_bird_until`。一般 `POST /bookings` 對 `COHORT`（未開 `allow_drop_in`）回 409 `COHORT_ENROLL_ONLY`，對 `CASH_ONLY` 回 409 `CASH_ONLY_SESSION`。直購訂單於現金／銀行核帳同交易內原子開卡並自動完成期班或特別課預約。
+`GET /public/card-plans` 與登入後的 `GET /card-plans` 只顯示販售中的一般方案，期班與特別課使用各自的直購入口。`GET /sessions` 與 `GET /admin/sessions` 額外帶出 `session_kind`（`REGULAR`/`COHORT`/`SPECIAL`）、`cohort_id`、`cohort_name`、`pricing_mode`、`allow_drop_in`、`special_title`、`special_description`、`guest_teacher_name`、`direct_price_minor`、`early_bird_price_minor`、`early_bird_until`。一般 `POST /bookings` 對 `COHORT`（未開 `allow_drop_in`）回 409 `COHORT_ENROLL_ONLY`，對 `CASH_ONLY` 回 409 `CASH_ONLY_SESSION`。直購訂單於現金／銀行核帳同交易內原子開卡並自動完成期班或特別課預約。
 
 |方法及路徑|權限|輸入 → 回應|
 |---|---|---|
@@ -296,6 +311,15 @@ POST /admin/sessions/:id/substitute（A）傳 actual_teacher_id,reason → 更�
 |POST /admin/cards/:id/extend|F|expires_at,reason,restore?（預設 false）→ 新卡狀態。已過期要恢復剩餘點值需 restore=true|
 |POST /admin/cards/:id/adjustments|F|points（正負整數字串）,reason → 流水。補點為無額外收款的權益，扣點按當前價值分攤|
 |POST /admin/ledger/:id/reverse|F|reason → 沖正流水。只允許有效卡最後一筆人工調整|
+
+### 建單販售時間與既成訂單
+
+以下五個 POST 入口都會重新確認方案販售窗口。啟用中的方案若尚未到上市時間，回 409 `PLAN_NOT_YET_ON_SALE`。已到或超過下架時間時，回 409 `PLAN_SALE_ENDED`。
+
+- 會員預覽及建單 `/orders/preview`、`/orders`
+- 櫃檯預覽、建單及現金開卡 `/admin/orders/preview`、`/admin/orders`、`/admin/orders/cash-checkout`
+
+下架前已成立的訂單仍可按原流程進行現金或銀行核帳。核帳沿用訂單的應付金額及方案快照，方案後續下架、停用或改價均不會改變該訂單的核帳金額與發卡條件，已發放的課卡亦保留原有條件。
 
 ### 正式購卡與交易收據
 

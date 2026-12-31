@@ -10,7 +10,7 @@ import { money, points } from '../lib/format'
 import { allowed, useAction } from '../lib/state'
 
 const emit = defineEmits<{ close: []; saved: [] }>()
-const plans = ref<(CardPlan & { plan_kind?: string; active?: boolean })[]>([])
+const plans = ref<CardPlan[]>([])
 const students = ref<Row[]>([])
 const form = reactive({ student_id: '', plan_id: '', coupon_code: '', reference: '', reason: '' })
 const payment = ref<'transfer' | 'cash'>('transfer')

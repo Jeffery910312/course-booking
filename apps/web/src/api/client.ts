@@ -8,6 +8,8 @@ const messages: Record<string, string> = {
   REGISTRATION_DISABLED: '教室目前未開放自助註冊，請洽櫃檯。',
   EMAIL_EXISTS: '此 Email 已註冊，請登入或認領原帳號。',
   WAIVER_VERSION_MISMATCH: '切結書已有更新，請重新載入後閱讀最新版。',
+  PLAN_NOT_YET_ON_SALE: '此課卡方案尚未到達預約上市時間，暫無法購買。',
+  PLAN_SALE_ENDED: '此課卡方案已超過預約下架時間，請改選其他方案。',
   FIRST_TIME_ONLY: '此方案僅限首次購卡之新學員購買。',
   CHECKIN_TOKEN_EXPIRED: '報到碼已到期，請學員重新整理 QR。',
   SESSION_CONFLICT_REASSIGN_FIRST: '此時段您已有實際授課場次，請先聯繫管理員改派代課後再登記請假。',

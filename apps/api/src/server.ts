@@ -304,6 +304,8 @@ async function insertSession(
 
 // Only expose known business codes. Database diagnostics stay internal.
 const businessCodes = new Set([
+  "PLAN_NOT_YET_ON_SALE",
+  "PLAN_SALE_ENDED",
   "SESSION_CONFLICT_REASSIGN_FIRST",
   "CUSTOM_THEME_COLOR_REQUIRED",
   "ORDER_NOT_FULFILLED",

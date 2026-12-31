@@ -2,7 +2,7 @@
 import { computed, ref, watch } from 'vue'
 import Badge from './Badge.vue'
 import Empty from './Empty.vue'
-import { dateTime, money, points, statusLabel } from '../lib/format'
+import { dateTime, money, points, saleStatusLabel, statusLabel } from '../lib/format'
 
 const props = defineProps<{ rows: object[]; columns: Record<string, string>; empty?: string; searchable?: boolean }>()
 function read(row: object, key: string): unknown { return (row as Record<string, unknown>)[key] }
@@ -14,7 +14,7 @@ function printable(value: unknown, key: string) {
     if (key.endsWith('_minor')) return money(value)
     if (key.includes('points')) return points(value)
     if (key.endsWith('_at') || ['activate_by', 'valid_from', 'fixed_from', 'fixed_until', 'lease_until'].includes(key)) return dateTime(value)
-    return statusLabel(value)
+    return key === 'sale_status' ? saleStatusLabel(value) : statusLabel(value)
   }
   return String(value)
 }
@@ -46,7 +46,7 @@ watch(pages, count => { page.value = Math.min(page.value, count) })
     <thead><tr><th v-for="(name, key) in columns" :key="key">{{ name }}</th><th v-if="$slots.actions">操作</th></tr></thead>
     <tbody><tr v-for="(row, index) in visible" :key="String(read(row, 'id') ?? index) + '-' + index">
       <td v-for="(_, key) in columns" :key="key">
-        <Badge v-if="['status','result'].includes(key) && read(row, key)" :value="String(read(row, key))" />
+        <Badge v-if="['status','result','sale_status'].includes(key) && read(row, key)" :value="String(read(row, key))" :sale-status="key === 'sale_status'" />
         <details v-else-if="read(row, key) != null && typeof read(row, key) === 'object'"><summary>查看內容</summary><pre>{{ printable(read(row, key), key) }}</pre></details>
         <template v-else>{{ printable(read(row, key), key) }}</template>
       </td>
