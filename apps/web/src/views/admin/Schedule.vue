@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref, watch } from 'vue'
-import { useRoute } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
+import { savedStudio } from '../../lib/branding'
 import TeacherCourses from '../../components/TeacherCourses.vue'
 import CheckinScanner from '../../components/CheckinScanner.vue'
 import CounterBooking from '../../components/CounterBooking.vue'
@@ -26,7 +27,18 @@ const sections = [
 const weekdayNames = ['日', '一', '二', '三', '四', '五', '六']
 const pairingTab = { key: 'teacher-courses', label: '一對一師資' }
 const tab = ref('sessions')
-const overdueOnly = ref(useRoute().query.tab === 'overdue')
+const route = useRoute()
+const router = useRouter()
+const overdueOnly = ref(route.query.tab === 'overdue')
+const scanFromLink = ref(0)
+watch(() => route.query.action, action => {
+  if (action !== 'checkin' || !allowed('/admin/checkin/scan','POST')) return
+  tab.value = 'sessions'
+  scanFromLink.value++
+  const { action:_action, ...query } = route.query
+  void router.replace({ query })
+}, { immediate:true })
+watch(() => route.query.tab, value => { if (value === 'list') tab.value = 'sessions' })
 const cancelTarget = ref<Attendance>()
 const teachers = ref<Row[]>([])
 const courses = ref<Row[]>([])
@@ -189,7 +201,7 @@ const configs = computed<Record<string, { fields: Field[]; columns: Record<strin
       columns: { teacher_name: '老師', course_name: '課程', points_cost: '點數' },
     },
     sessions: {
-      fields: [select('course_id', '課程', options(courses.value)), select('scheduled_teacher_id', '原排課老師', options(teachers.value)), select('room_id', '教室', options(activeRooms.value), true), starts, ends, capacity, decimal('points_cost_override', '覆寫點數（點）', true), { ...integer('cancel_hours', '免費取消（課前小時）', 0, 720), optional: true, hint: '未填時預設 12 小時。' }, ...cancellationFields(true)],
+      fields: [select('course_id', '課程', options(courses.value)), select('scheduled_teacher_id', '原排課老師', options(teachers.value)), select('room_id', '教室', options(activeRooms.value), true), starts, ends, capacity, decimal('points_cost_override', '覆寫點數（點）', true), { ...integer('cancel_hours', '免費取消（課前小時）', 0, 720), optional: true, initial: String(savedStudio.value.booking_cancel_hours_default) }, ...cancellationFields(true)],
       columns: { name: '課程', starts_at: '開始', ends_at: '結束', room_name: '教室', scheduled_name: '原排老師', teacher_name: '實際老師', capacity: '容量', booked_count: '已預約', points_cost: '點數', status: '狀態' },
     },
   }
@@ -208,7 +220,7 @@ function openSeriesModal() {
   seriesForm.room_id = selectedRoom?.id ?? ''
   seriesForm.capacity = String(selectedRoom ? Math.min(courseCap, selectedRoom.capacity) : courseCap)
   seriesForm.points_cost_override = ''
-  seriesForm.cancel_hours = '12'
+  seriesForm.cancel_hours = String(savedStudio.value.booking_cancel_hours_default)
   seriesForm.weekdays = [1, 3]
   seriesForm.start_time = '19:00'
   seriesForm.duration_minutes = String(firstCourse?.duration_minutes ?? 60)
@@ -259,7 +271,7 @@ function buildSeriesPayload() {
   }
   const duration = Number(String(seriesForm.duration_minutes ?? '').trim())
   if (!Number.isInteger(duration) || duration < 1 || duration > 1440) throw new Error('課程時長須為 1 至 1440 分鐘。')
-  const cancelHours = String(seriesForm.cancel_hours ?? '').trim() === '' ? 12 : Number(String(seriesForm.cancel_hours ?? '').trim())
+  const cancelHours = String(seriesForm.cancel_hours ?? '').trim() === '' ? savedStudio.value.booking_cancel_hours_default : Number(String(seriesForm.cancel_hours ?? '').trim())
   if (!Number.isInteger(cancelHours) || cancelHours < 0 || cancelHours > 720) throw new Error('免費取消時數須為 0 至 720 小時。')
   const payload: Record<string, unknown> = {
     course_id: seriesForm.course_id,
@@ -390,8 +402,8 @@ function autoCancel() {
 <template>
   <div class="tabs"><button v-for="item in [...sections, ...(allowed('/admin/teacher-courses') ? [pairingTab] : [])]" :key="item.key" type="button" :class="{ active: tab === item.key }" @click="changeTab(item.key)">{{ item.label }}</button></div>
   <Feedback :busy="busy" :error="error" :notice="notice" />
-  <div v-if="tab === 'sessions' && allowed('/admin/checkin/scan', 'POST')" class="actions"><CheckinScanner endpoint="/admin/checkin/scan" @checked="detailId === $event.session_id && loadDetailStudents(detailId)" /></div>
-  <CalendarBoard v-if="tab === 'sessions'" :initial-view="overdueOnly ? 'list' : undefined" :items="overdueOnly ? visible.filter(item => item.status === 'PUBLISHED' && Date.parse(item.ends_at) <= Date.now()) : visible" :rooms="roomColumns" :leaves="timeOffs" :label-for="isSubstitute" :color-for="colorFor" creatable
+  <div v-if="tab === 'sessions' && allowed('/admin/checkin/scan', 'POST')" class="actions"><CheckinScanner :start-open="scanFromLink > 0" :key="String(scanFromLink)" endpoint="/admin/checkin/scan" @checked="detailId === $event.session_id && loadDetailStudents(detailId)" /></div>
+  <CalendarBoard v-if="tab === 'sessions'" :key="String(route.query.tab)" :initial-view="overdueOnly || route.query.tab === 'list' ? 'list' : undefined" :items="overdueOnly ? visible.filter(item => item.status === 'PUBLISHED' && Date.parse(item.ends_at) <= Date.now()) : visible" :rooms="roomColumns" :leaves="timeOffs" :label-for="isSubstitute" :color-for="colorFor" creatable
     @select="detailId = $event.id" @slot-click="editSession(undefined, $event)">
     <template #filters>
       <label class="calendar-filter"><span>篩選老師</span><select v-model="teacherFilter"><option value="">所有老師</option><option v-for="teacher in teachers" :key="teacher.id" :value="teacher.id">{{ teacher.name }}</option></select></label>

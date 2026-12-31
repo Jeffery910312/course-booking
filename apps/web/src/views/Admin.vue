@@ -19,6 +19,7 @@ const pages = {
   erp: { title: 'ERP 財務報表中心', view: defineAsyncComponent(() => import('./admin/ErpReports.vue')) },
   engagement: { title: '教室公告與 LINE 整合', view: defineAsyncComponent(() => import('./admin/Engagement.vue')) },
   migration: { title: 'Omcean CSV 轉移', view: defineAsyncComponent(() => import('./admin/Migration.vue')) },
+  settings: { title: '品牌與系統設定', view: defineAsyncComponent(() => import('./admin/Settings.vue')) },
   account: { title: '', view: Account },
 }
 const permitted = computed(() => canOpenAdmin(user.value?.roles ?? [], page.value))

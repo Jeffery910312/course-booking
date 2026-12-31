@@ -24,6 +24,13 @@ const actions = [
   { key: 'pending_claims', name: '待認領帳號', permission: '/admin/claims', to: '/admin/people?tab=claims' },
   { key: 'failed_notifications', name: 'LINE 推播失敗', permission: '/admin/notifications', to: '/admin/engagement?tab=line' },
 ]
+const quickActions = [
+  ['現場掃碼報到','/admin/schedule?action=checkin','/admin/checkin/scan','POST'],
+  ['代客預約','/admin/schedule?tab=list','/admin/bookings','POST'],
+  ['現場代建單','/admin/orders?action=counter','/admin/orders','POST'],
+  ['網銀對帳','/admin/orders?tab=matches','/admin/bank/matches','GET'],
+  ['品牌主題設定','/admin/settings','/admin/settings','GET'],
+]
 const rate = (n: number, total: number) => total > 0 ? new Intl.NumberFormat('zh-TW', { style: 'percent', maximumFractionDigits: 1 }).format(n / total) : '—'
 function refresh() {
   return run(async () => {
@@ -40,21 +47,22 @@ onMounted(refresh)
 </script>
 
 <template>
+  <section class="panel stack"><h2>快速操作</h2><div class="actions"><template v-for="[name,path,permission,method] in quickActions" :key="path"><RouterLink v-if="allowed(permission,method)" class="button secondary small" :to="path">{{ name }}</RouterLink></template></div></section>
   <div class="section-head"><h2>今日待辦行動清單</h2><button class="secondary small" :disabled="busy" @click="refresh">重新整理</button></div>
   <Feedback :busy="busy" :error="error" />
   <template v-if="summary">
     <div class="dashboard-grid">
-      <component :is="allowed(item.permission) ? RouterLink : 'div'" v-for="item in actions" :key="item.key" class="panel stat-card" v-bind="allowed(item.permission) ? { to: item.to } : {}">
-        <span>{{ item.name }}</span><strong>{{ summary.action_items[item.key] }}</strong><small v-if="item.key === 'pending_refunds_count' && summary.action_items.pending_refunds_minor !== undefined">{{ money(summary.action_items.pending_refunds_minor) }}</small>
+      <component :is="allowed(item.permission) ? RouterLink : 'div'" v-for="item in actions" :key="item.key" class="panel stat-card" :class="{ attention: summary.action_items[item.key] > 0 }" v-bind="allowed(item.permission) ? { to: item.to } : {}">
+        <span><i v-if="summary.action_items[item.key] > 0" class="task-dot" aria-hidden="true" /> {{ item.name }}</span><strong>{{ summary.action_items[item.key] }}</strong><small v-if="summary.action_items[item.key] === 0" class="badge good">已清零</small><small v-if="item.key === 'pending_refunds_count' && summary.action_items.pending_refunds_minor !== undefined">{{ money(summary.action_items.pending_refunds_minor) }}</small>
       </component>
     </div>
     <section class="panel stack">
       <h2>今日與當月 KPI</h2>
       <div class="metrics">
         <div><small>今日開課</small><strong>{{ summary.kpis.today_sessions }}</strong></div>
-        <div><small>今日滿班率</small><strong>{{ rate(summary.kpis.today_booked, summary.kpis.today_capacity) }}</strong></div>
-        <div><small>本月滿班率</small><strong>{{ rate(summary.kpis.month_booked, summary.kpis.month_capacity) }}</strong></div>
-        <div><small>本月實際出席率</small><strong>{{ rate(summary.kpis.month_attended, summary.kpis.month_attended + summary.kpis.month_no_show) }}</strong></div>
+        <div><small>今日滿班率</small><strong>{{ rate(summary.kpis.today_booked, summary.kpis.today_capacity) }}</strong><progress v-if="summary.kpis.today_capacity > 0" class="kpi-bar" aria-label="今日滿班率" :value="summary.kpis.today_booked" :max="summary.kpis.today_capacity" /></div>
+        <div><small>本月滿班率</small><strong>{{ rate(summary.kpis.month_booked, summary.kpis.month_capacity) }}</strong><progress v-if="summary.kpis.month_capacity > 0" class="kpi-bar" aria-label="本月滿班率" :value="summary.kpis.month_booked" :max="summary.kpis.month_capacity" /></div>
+        <div><small>本月實際出席率</small><strong>{{ rate(summary.kpis.month_attended, summary.kpis.month_attended + summary.kpis.month_no_show) }}</strong><progress v-if="summary.kpis.month_attended + summary.kpis.month_no_show > 0" class="kpi-bar" aria-label="本月實際出席率" :value="summary.kpis.month_attended" :max="summary.kpis.month_attended + summary.kpis.month_no_show" /></div>
         <div v-if="summary.kpis.month_cash_in_minor !== undefined"><small>本月實收</small><strong>{{ money(summary.kpis.month_cash_in_minor) }}</strong></div>
         <div v-if="summary.kpis.month_recognized_revenue_minor !== undefined"><small>本月認列收入</small><strong>{{ money(summary.kpis.month_recognized_revenue_minor) }}</strong></div>
       </div>

@@ -44,6 +44,7 @@ import { announcements } from "./announcements.ts";
 import { cohorts } from "./cohorts.ts";
 import { parallel } from "./parallel.ts";
 import { refunds } from "./refunds.ts";
+import { settings } from "./settings.ts";
 
 const LOGIN_WINDOW_MS = 15 * 60 * 1000;
 const LOGIN_MAX_FAILURES = 8;
@@ -92,6 +93,8 @@ const financialResources = new Set([
   "ledger",
 ]);
 const systemResources = new Set([
+  "settings",
+  "waiver-templates",
   "users",
   "notifications",
   "claims",
@@ -109,7 +112,10 @@ function canManage(
 ) {
   if (roles.includes("ADMIN")) return true;
   const resource = path.startsWith("/admin/") ? path.split("/")[2] : "";
-  if (path === "/admin/dashboard/summary")
+  if (
+    path === "/admin/dashboard/summary" ||
+    (!write && path === "/admin/settings")
+  )
     return management.some((r) => roles.includes(r));
   if (
     roles.includes("SYSTEM_ADMIN") &&
@@ -133,7 +139,9 @@ function canManage(
   return (
     roles.includes("OPS_ADMIN") &&
     (operations.has(resource) ||
-      (!write && path === "/admin/cards/:id/freezes") ||
+      (!write &&
+        (path === "/admin/cards/:id/freezes" ||
+          path === "/admin/waiver-templates")) ||
       path === "/admin/line/status" ||
       (write && ["/admin/orders", "/admin/orders/preview"].includes(path)))
   );
@@ -293,6 +301,8 @@ async function insertSession(
 
 // Only expose known business codes. Database diagnostics stay internal.
 const businessCodes = new Set([
+  "CUSTOM_THEME_COLOR_REQUIRED",
+  "ORDER_NOT_FULFILLED",
   "RESERVED_POINTS",
   "CARD_INACTIVE",
   "EMPTY_CARD",
@@ -1119,6 +1129,7 @@ export async function build() {
     },
   );
   for (const register of [
+    settings,
     catalog,
     sales,
     bookings,

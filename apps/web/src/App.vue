@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { loginDestination } from './router'
-import { computed, onMounted, onUnmounted, ref } from 'vue'
+import { computed, onMounted, onUnmounted, ref, watchEffect } from 'vue'
 import { RouterLink, RouterView, useRoute, useRouter } from 'vue-router'
 import { ChevronRight, Menu, WifiOff, X } from 'lucide-vue-next'
 import type { Role } from '@booking/shared'
@@ -8,6 +8,9 @@ import { get, maintenance, resetPreview } from './api/client'
 import { statusLabel } from './lib/format'
 import { managementRoles } from './lib/permissions'
 import { adminNavigation, navigation } from './lib/navigation'
+import { clearStudioPreview, isStudioPreview, loadStudioSettings, studio } from './lib/branding'
+import BrandMark from './components/BrandMark.vue'
+import QuickJump from './components/QuickJump.vue'
 import ReauthModal from './components/ReauthModal.vue'
 import ThemeCycle from './components/ThemeCycle.vue'
 import { defaultPath, initialize, sessionNotice, user } from './lib/state'
@@ -19,10 +22,13 @@ const links = computed(() => role.value === 'ADMIN' ? adminNavigation(user.value
 const active = computed(() => links.value.find(item => item.path === route.path) ?? links.value[0])
 const drawer = ref(false)
 const demo = import.meta.env.VITE_DEMO_MODE === 'true'
-const icon = import.meta.env.BASE_URL + 'icon.svg'
+const publicTitle: Record<string,string> = { '/login':'登入','/claim':'帳號認領','/register':'新會員註冊','/explore':'探索課程' }
+watchEffect(() => { document.title = studio.value.studio_name + '｜' + (publicTitle[route.path] ?? active.value?.name ?? '課程預約') })
 const resetDone = ref(false)
 async function reset() {
+  clearStudioPreview()
   await resetPreview()
+  await loadStudioSettings()
   drawer.value = false
   resetDone.value = true
 }
@@ -32,6 +38,7 @@ async function reconnect() {
   connectivity()
   await initialize()
   void checkWriter()
+  void loadStudioSettings()
   if (user.value && route.path === '/login') await router.replace(loginDestination(route.query.redirect))
 }
 let refresh: ReturnType<typeof setInterval>
@@ -46,6 +53,7 @@ async function checkWriter() {
   finally { checkingWriter = false }
 }
 onMounted(() => {
+  void loadStudioSettings()
   window.addEventListener('online', reconnect)
   window.addEventListener('offline', connectivity)
   void checkWriter()
@@ -67,7 +75,7 @@ onUnmounted(() => {
   <div v-if="role" class="workspace" :class="{ 'admin-workspace': role === 'ADMIN' }">
     <div v-if="drawer" class="drawer-shade" @click="drawer = false"></div>
     <aside v-if="role === 'ADMIN'" class="sidebar" :class="{ open: drawer }" aria-label="管理後台">
-      <div class="sidebar-brand"><RouterLink class="brand" to="/admin" @click="drawer = false"><img :src="icon" alt="" />日常教室</RouterLink><button class="icon-button drawer-close" aria-label="關閉選單" @click="drawer = false"><X /></button></div>
+      <div class="sidebar-brand"><RouterLink class="brand" to="/admin" @click="drawer = false"><BrandMark /></RouterLink><button class="icon-button drawer-close" aria-label="關閉選單" @click="drawer = false"><X /></button></div>
       <p class="sidebar-label">管理後台</p>
       <nav class="side-nav">
         <RouterLink v-for="item in links" :key="item.path" :to="item.path" :class="{ selected: active?.path === item.path }" :aria-current="active?.path === item.path ? 'page' : undefined" @click="drawer = false">
@@ -79,15 +87,17 @@ onUnmounted(() => {
       <header class="topbar">
         <div class="topbar-inner">
           <button v-if="role === 'ADMIN'" class="icon-button mobile-menu" :aria-expanded="drawer" aria-label="開啟管理選單" @click="drawer = !drawer"><Menu /></button>
-          <RouterLink v-if="role !== 'ADMIN'" class="brand" :to="links[0].path"><img :src="icon" alt="" />日常教室</RouterLink>
-          <span v-else class="top-location">管理後台 <ChevronRight :size="14" /> {{ active?.name }}</span>
+          <RouterLink v-if="role !== 'ADMIN'" class="brand" :to="links[0].path"><BrandMark /></RouterLink>
+          <div v-else class="top-location"><BrandMark /> <ChevronRight :size="14" /> <span>{{ active?.name }}</span></div>
           <div class="topbar-actions">
+            <QuickJump v-if="role === 'ADMIN'" />
             <ThemeCycle />
             <RouterLink class="role-pill" :to="role === 'ADMIN' ? '/admin/account' : links[4].path">{{ statusLabel(role === 'ADMIN' ? managementRoles.find(value => user?.roles.includes(value)) ?? role : role) }}視角</RouterLink>
           </div>
         </div>
       </header>
       <main class="content">
+        <p v-if="isStudioPreview" class="message warning" role="status">即時預覽中（尚未儲存）</p>
         <div v-if="sessionNotice" class="message success section-head" role="status">{{ sessionNotice }}<button type="button" class="secondary small" @click="sessionNotice = ''">關閉提示</button></div>
         <p v-if="offline" class="message warning connection" role="status"><WifiOff :size="18" />目前離線。請恢復網路後再查詢或送出操作。</p>
         <p v-if="maintenance" class="message warning connection" role="alert">系統正在唯讀維護。請在恢復寫入後，以相同資料重試未確認操作。</p>
@@ -100,7 +110,7 @@ onUnmounted(() => {
   </div>
   <main v-else class="auth-shell">
     <header class="auth-header">
-      <RouterLink class="brand" :to="defaultPath()"><img :src="icon" alt="" />日常教室</RouterLink>
+      <RouterLink class="brand" :to="defaultPath()"><BrandMark /></RouterLink>
       <ThemeCycle />
     </header>
     <p v-if="offline" class="message warning" role="status">目前離線，請恢復網路後再登入。</p>

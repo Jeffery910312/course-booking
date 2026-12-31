@@ -1,3 +1,4 @@
+import { studio } from './branding'
 import { dateTime } from './format'
 
 export interface CalendarEvent {
@@ -15,6 +16,8 @@ function escapeText(value: string) {
 }
 const utc = (value: string) => new Date(value).toISOString().replace(/[-:]/g, '').replace(/\.\d{3}Z$/, 'Z')
 const description = (event: CalendarEvent) => [
+  studio.value.studio_name,
+  studio.value.contact_address,
   event.teacher ? '授課老師：' + event.teacher : '',
   '免費取消截止（台北時間）：' + dateTime(event.freeCancelUntil),
 ].filter(Boolean).join('\n')

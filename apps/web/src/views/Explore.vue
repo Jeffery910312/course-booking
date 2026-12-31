@@ -3,6 +3,8 @@ import { computed, onMounted, ref } from 'vue'
 import { RouterLink, useRoute } from 'vue-router'
 import { get } from '../api/client'
 import Appointments from '../components/Appointments.vue'
+import BrandMark from '../components/BrandMark.vue'
+import { studio } from '../lib/branding'
 import CalendarBoard from '../components/CalendarBoard.vue'
 import Empty from '../components/Empty.vue'
 import Feedback from '../components/Feedback.vue'
@@ -46,7 +48,12 @@ onMounted(refresh)
 
 <template>
   <main class="public-shell stack">
-    <header class="section-head"><div><span class="eyebrow">日常教室</span><h1>課程、方案與師資</h1></div><RouterLink class="button secondary" :to="user ? '/' : '/login'">{{ user ? '回我的工作區' : '登入' }}</RouterLink></header>
+    <p v-if="studio.announcement_banner" class="message warning" role="status">{{ studio.announcement_banner }}</p>
+    <header class="hero">
+      <BrandMark icon-only />
+      <div><h1>{{ studio.studio_name }}</h1><p v-if="studio.studio_subtitle">{{ studio.studio_subtitle }}</p></div>
+      <div class="actions"><RouterLink v-if="!user" class="button secondary" to="/register">免費註冊會員</RouterLink><RouterLink class="button secondary" :to="user ? '/' : '/login'">{{ user ? '回我的工作區' : '登入' }}</RouterLink></div>
+    </header>
     <Feedback :busy="action.busy.value" :error="action.error.value" />
     <button v-if="action.error.value" class="secondary small" @click="refresh">重新載入</button>
     <div class="tabs"><button v-for="item in tabs" :key="item.id" type="button" :class="{ active: tab === item.id }" @click="tab = item.id">{{ item.label }}</button></div>
@@ -77,6 +84,10 @@ onMounted(refresh)
       <section class="stack"><h2>課卡方案</h2><div class="card-grid"><article v-for="item in plans" :key="item.id" class="panel stack"><h3>{{ item.name }}</h3><span v-if="item.first_time_only" class="badge warning">新客體驗限定</span><p><strong>{{ money(item.price_minor) }}</strong> · {{ points(item.grant_points) }}</p><p v-if="item.valid_days || item.valid_months || item.fixed_until" class="quiet">{{ item.fixed_until ? '效期至 ' + item.fixed_until : item.valid_months ? item.valid_months + ' 個月' : item.valid_days + ' 天' }}</p><div><RouterLink class="button primary" :to="destination">購買</RouterLink></div></article></div><Empty v-if="!plans.length && !action.busy.value" text="目前沒有可購買的方案" /></section>
       <section class="stack"><h2>師資陣容</h2><div class="card-grid"><article v-for="item in teachers" :key="item.id" class="panel stack"><h3>{{ item.name }}</h3><p v-if="item.specialties">{{ item.specialties }}</p></article></div><Empty v-if="!teachers.length && !action.busy.value" text="目前沒有公開師資" /></section>
     </template>
+    <footer v-if="studio.contact_phone || studio.contact_address || studio.business_hours" class="panel stack">
+      <h2>{{ studio.studio_name }}</h2>
+      <p v-if="studio.contact_phone">{{ studio.contact_phone }}</p><p v-if="studio.contact_address">{{ studio.contact_address }}</p><p v-if="studio.business_hours">{{ studio.business_hours }}</p>
+    </footer>
     <Modal v-if="selected" :title="selected.special_title || selected.name" @close="selected = undefined">
       <p>{{ dateTime(selected.starts_at) }} · {{ selected.teacher_name }} · {{ selected.room_name || '未指定教室' }}</p>
       <p v-if="selected.teacher_specialties">老師專長 · {{ selected.teacher_specialties }}</p>

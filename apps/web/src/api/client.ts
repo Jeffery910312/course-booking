@@ -3,6 +3,8 @@ import type { SessionDTO } from '@booking/shared'
 import { needsReauth } from './financeRoutes'
 
 const messages: Record<string, string> = {
+  ORDER_NOT_FULFILLED: '訂單完成核帳後即可查看收據。',
+  CUSTOM_THEME_COLOR_REQUIRED: '自訂主題需要有效的主色。',
   REGISTRATION_DISABLED: '教室目前未開放自助註冊，請洽櫃檯。',
   EMAIL_EXISTS: '此 Email 已註冊，請登入或認領原帳號。',
   WAIVER_VERSION_MISMATCH: '切結書已有更新，請重新載入後閱讀最新版。',

@@ -6,6 +6,7 @@ import { ArrowRight } from 'lucide-vue-next'
 import { get, write } from '../api/client'
 import type { LineConfig } from '../api/types'
 import RegistrationForm from '../components/RegistrationForm.vue'
+import { studio } from '../lib/branding'
 import Feedback from '../components/Feedback.vue'
 import { authIssue, login, loginWithLine, useAction } from '../lib/state'
 
@@ -122,7 +123,7 @@ function submit() {
       <RouterLink class="button secondary small" :to="{ path: '/claim', query: { redirect: route.query.redirect } }">帳號認領</RouterLink>
     </nav>
     <template v-if="route.path === '/login'">
-      <h1>歡迎回到日常教室</h1>
+      <h1>歡迎回到 {{ studio.studio_name }}</h1>
       <p class="quiet">登入以查看課程、預約與教室營運資訊。</p>
       <RouterLink class="button secondary" to="/explore">免登入瀏覽課表與方案價格</RouterLink>
       <p v-if="route.query.claimed === '1'" class="message success">已完成帳號認領，請使用新密碼登入。</p>

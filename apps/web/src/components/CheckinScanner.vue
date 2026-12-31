@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { nextTick, onUnmounted, ref } from 'vue'
+import { nextTick, onUnmounted, ref, watch } from 'vue'
 import { demoCheckinToken, RequestError, write } from '../api/client'
 import type { CheckinResult } from '../api/types'
 import { dateTime } from '../lib/format'
@@ -7,14 +7,15 @@ import { useAction } from '../lib/state'
 import Feedback from './Feedback.vue'
 import Modal from './Modal.vue'
 
-const props = defineProps<{ endpoint: '/admin/checkin/scan' | '/teachers/me/checkin/scan' }>()
+const props = defineProps<{ startOpen?: boolean; endpoint: '/admin/checkin/scan' | '/teachers/me/checkin/scan' }>()
 const emit = defineEmits<{ checked: [result: CheckinResult] }>()
 type Detector = { detect(video: HTMLVideoElement): Promise<{ rawValue: string }[]> }
 const Detector = (window as Window & { BarcodeDetector?: new (options: { formats: string[] }) => Detector }).BarcodeDetector
 const policy = (document as Document & { permissionsPolicy?: { allowsFeature(name: string): boolean }; featurePolicy?: { allowsFeature(name: string): boolean } })
 const canCamera = Boolean(Detector && typeof navigator.mediaDevices?.getUserMedia === 'function' && (policy.permissionsPolicy ?? policy.featurePolicy)?.allowsFeature('camera') !== false)
 const demo = import.meta.env.VITE_DEMO_MODE === 'true'
-const open = ref(false)
+const open = ref(Boolean(props.startOpen))
+watch(() => props.startOpen, value => { if (value) open.value = true })
 const token = ref('')
 const result = ref<CheckinResult>()
 const video = ref<HTMLVideoElement>()

@@ -1,6 +1,6 @@
 import {
   Activity, Bell, BookOpen, Calendar, CalendarCheck, CircleUserRound, ClipboardCheck,
-  CreditCard, FileSpreadsheet, FileUp, LayoutDashboard, ListChecks, Search, Sparkles, Users, Wallet,
+  CreditCard, FileSpreadsheet, FileUp, LayoutDashboard, ListChecks, Palette, Search, Sparkles, Users, Wallet,
 } from 'lucide-vue-next'
 import { canManage, canOpenAdmin } from './permissions'
 
@@ -31,6 +31,7 @@ export const navigation = {
     { key: 'erp', path: '/admin/erp', name: 'ERP 報表', icon: FileSpreadsheet },
     { key: 'engagement', path: '/admin/engagement', name: '公告與 LINE', icon: Bell },
     { key: 'migration', path: '/admin/migration', name: 'Omcean 轉移', icon: FileUp },
+    { key: 'settings', path: '/admin/settings', name: '品牌與設定', icon: Palette },
     { key: 'account', path: '/admin/account', name: '我的帳戶', icon: CircleUserRound },
   ],
 }

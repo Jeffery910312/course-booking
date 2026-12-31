@@ -1,4 +1,5 @@
 import { allocate, calculateCouponDiscount, formatUnits, twqr, units, type OrderPreviewDTO, type Principal, type Role } from '@booking/shared'
+import { studioDefaults, validHex } from '../lib/branding.ts'
 import Papa from 'papaparse'
 import { canManage, managementRoles, roleCodes } from '../lib/permissions.ts'
 import { needsReauth } from './financeRoutes.ts'
@@ -66,6 +67,7 @@ function person(entity: 'students' | 'teachers', name: string, email: string, ac
 
 export function resetDemo() {
   tables = {}
+  insert('studio-settings', { ...studioDefaults, id:1, studio_subtitle:'瑜珈、肌力與日常練習', contact_phone:'02-5550-0199', contact_address:'台北市中山區示範路 88 號', business_hours:'週二至週日 09:00–21:00', announcement_banner:'歡迎探索本週課程與一對一時段。', updated_at:clock() })
   loginId = undefined
   csrf = undefined
   replay = new Map()
@@ -166,6 +168,9 @@ export function resetDemo() {
       ...orderAmounts(purchased, null), status: 'PENDING_REVIEW', bank_account_id: 'demo-012', last5, transfer_at: clock() })
   }
   insert('orders', { student_id: s.id, plan_id: plan.id, plan_snapshot: structuredClone(plan), ...orderAmounts(plan, null), status: 'PENDING_PAYMENT', bank_account_id: null })
+  const paidExample = insert('orders', { student_id:s.id, plan_id:plan.id, plan_snapshot:structuredClone(plan), ...orderAmounts(plan,null), status:'PENDING_PAYMENT', bank_account_id:null })
+  fulfill(paidExample,'cash:DEMO-RCP-018')
+  signDemoWaiver(s.id,1)
   createCoupon({ code: 'WELCOME15', name: '首次購卡 85 折', discount_type: 'PERCENT_OFF', discount_bps: 1500, max_discount_minor: '100000' })
   const reviewCoupon = createCoupon({ code: 'SAVE500', name: '限量折抵 NT$500', discount_type: 'FIXED_AMOUNT', discount_minor: '50000', max_redemptions: 10 })
   const reviewPlan = table('card-plans')[0]
@@ -990,7 +995,7 @@ function fulfill(order: Row, reference: string, entry?: Row) {
   assert(reference.trim(), '請填寫收據或交易流水號。')
   if (!entry && table('payments').some(item => item.reference === reference && !item.bank_entry_id)) conflict('此現金收據號已使用。')
   const card = newCard(order.student_id, order.plan_snapshot ?? row('card-plans', order.plan_id), order.total_minor)
-  const payment = insert('payments', { order_id: order.id, reference, bank_entry_id: entry?.id, amount_minor: order.total_minor })
+  const payment = insert('payments', { order_id: order.id, reference, bank_entry_id: entry?.id, method:entry ? 'BANK' : 'CASH', amount_minor: order.total_minor })
   card.root_payment_id = payment.id
   card.order_item_id = order.id
   order.status = 'FULFILLED'
@@ -2877,7 +2882,7 @@ post('/special-classes/:id/order', st, ctx => {
 })
 
 
-const waiverTemplate = () => table('waiver-templates')[0]!
+const waiverTemplate = () => table('waiver-templates').find(item => item.active) ?? missing()
 function waiverStatus(studentId: string) {
   const current = waiverTemplate()
   const signed = only('waiver-signatures', 'student_id', studentId)[0] ?? null
@@ -3069,6 +3074,61 @@ post('/admin/cards/:id/unfreeze', admin, ({ args, body, actor }) => {
   requireReason(body)
   return resumeDemoCard(row('cards', args[0]), text(body.reason), actor!.id)
 })
+
+function publicStudio() {
+  const value = table('studio-settings')[0]
+  return publicFields(value, [...Object.keys(studioDefaults), 'updated_at'])
+}
+read('/public/settings','PUBLIC',publicStudio)
+read('/admin/settings',admin,() => table('studio-settings')[0])
+on('PATCH','/admin/settings',admin,({ body, actor }) => {
+  const current = table('studio-settings')[0]
+  const changes = Object.fromEntries(Object.keys(studioDefaults).filter(key => key in body).map(key => [key, typeof body[key] === 'string' ? body[key].trim() : body[key]]))
+  const next = { ...current,...changes }
+  const limits = { studio_subtitle:120, logo_text:8, contact_phone:60, contact_address:200, business_hours:200, announcement_banner:240 }
+  for (const [key,limit] of Object.entries(limits)) assert(typeof next[key] === 'string' && next[key].length <= limit, '設定文字長度超過上限。')
+  assert(['FOREST','TERRACOTTA','OCEAN','PLUM','SLATE','ESPRESSO','CUSTOM'].includes(next.theme_preset), '主題代碼無效。')
+  assert(['BRAND','LOTUS','SPARK','STUDIO','MONOGRAM'].includes(next.logo_style), '標誌樣式無效。')
+  assert(['AUTO','LIGHT','DARK'].includes(next.default_color_mode), '預設色彩模式無效。')
+  assert(['ROUNDED','BALANCED','SHARP'].includes(next.border_radius_style), '圓角風格無效。')
+  if (next.theme_preset === 'CUSTOM' && !validHex(next.custom_primary_hex)) throw new DemoError(400,'INVALID','CUSTOM_THEME_COLOR_REQUIRED')
+  assert(text(next.studio_name).length >= 1 && text(next.studio_name).length <= 60, '教室名稱長度需為 1–60 字。')
+  assert(Number.isInteger(next.booking_cancel_hours_default) && next.booking_cancel_hours_default >= 0 && next.booking_cancel_hours_default <= 720, '免費取消時間需為 0–720 小時。')
+  for (const key of ['custom_primary_hex','custom_accent_hex']) {
+    if (next[key] !== null) { assert(validHex(next[key]), '請輸入合法的 Hex 色碼。'); next[key] = text(next[key]).toUpperCase() }
+  }
+  return Object.assign(current,next,{ updated_at:clock(),updated_by:actor!.id })
+})
+read('/admin/waiver-templates',admin,() => table('waiver-templates').map(item => ({
+  ...item, signed_count:only('waiver-signatures','template_id',item.id).length,
+})).sort((a,b) => Number((b as Row).version) - Number((a as Row).version)))
+post('/admin/waiver-templates',admin,({ body }) => {
+  const title = text(body.title).trim(), content = text(body.content).trim()
+  assert(title.length > 0 && title.length <= 120 && content.length >= 10 && content.length <= 20000, '請檢查標題與切結書全文。')
+  const version = Math.max(0,...table('waiver-templates').map(item => Number(item.version))) + 1
+  for (const item of table('waiver-templates')) item.active = false
+  return { ...insert('waiver-templates',{ title,content,version,active:true }),signed_count:0 }
+})
+function demoReceipt(order: Row) {
+  if (order.status !== 'FULFILLED') throw new DemoError(409,'CONFLICT','ORDER_NOT_FULFILLED')
+  const paid = only('payments','order_id',order.id)[0] ?? missing()
+  const card = row('cards',order.card_id)
+  const pupil = row('students',order.student_id)
+  const refunds = only('refund-requests','payment_id',paid.id)
+  const amount = (status:string) => refunds.filter(item => item.status === status).reduce((sum,item) => sum+minor(item.amount_minor),0n)
+  const approved = amount('APPROVED'), sent = amount('PAID'), total = approved+sent
+  return {
+    receipt_no:'RCP-'+paid.id.slice(0,8).toUpperCase(),issued_at:paid.created_at,
+    studio:publicFields(publicStudio(),['studio_name','studio_subtitle','contact_phone','contact_address','business_hours']),
+    order:{ ...publicFields(order,['id','created_at','status','subtotal_minor','discount_minor','total_minor','coupon_code','cohort_id','special_session_id']),plan_name:order.plan_snapshot?.name ?? '',plan_kind:order.plan_snapshot?.plan_kind ?? 'GENERAL' },
+    student:{ ...publicFields(pupil,['id','name','email','phone']),member_no:pupil.member_no ?? null },
+    payment:{ ...publicFields(paid,['id','method','amount_minor','reference']),paid_at:paid.created_at,last5:order.last5 ?? null },
+    card:publicFields(card,['id','status','original_points','balance_points','valid_from','expires_at','activate_by']),
+    refund_summary:{ approved_refund_minor:approved.toString(),paid_refund_minor:sent.toString(),total_refunded_minor:total.toString(),net_paid_minor:(minor(paid.amount_minor)-total).toString() },
+  }
+}
+read('/me/orders/:id/receipt',st,ctx => demoReceipt(table('orders').find(item => item.id === ctx.args[0] && item.student_id === student(ctx)) ?? missing()))
+read('/admin/orders/:id/receipt',admin,({ args }) => demoReceipt(row('orders',args[0])))
 
 export function demoRequest(path: string, method: string, headers: Headers, payload?: string): Response {
   const [pathname, search = ''] = path.split('?', 2)

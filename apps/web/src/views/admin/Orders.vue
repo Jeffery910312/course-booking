@@ -1,6 +1,7 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
-import { useRoute } from 'vue-router'
+import { computed, onMounted, ref, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
+import OrderReceipt from '../../components/OrderReceipt.vue'
 import CounterOrder from '../../components/CounterOrder.vue'
 import { get, previewCsv, write } from '../../api/client'
 import type { Row, Match, Order, RefundRequest } from '../../api/types'
@@ -16,10 +17,20 @@ import { dateTime, money, points, shortId, statusLabel } from '../../lib/format'
 import { option, reason, select, textField } from '../../lib/forms'
 import { allowed, useAction } from '../../lib/state'
 
-const initialTab = String(useRoute().query.tab ?? '')
+const route = useRoute()
+const router = useRouter()
+const initialTab = String(route.query.tab ?? '')
 const tab = ref(['matches', 'refunds'].includes(initialTab) ? initialTab : 'orders')
 const orderFilter = ref(['review', 'refund-review'].includes(initialTab) ? initialTab : '')
 const counter = ref(false)
+const receiptId = ref('')
+watch(() => route.query.action, action => {
+  if (action !== 'counter' || !allowed('/admin/orders','POST')) return
+  counter.value = true
+  const { action: _action, ...query } = route.query
+  void router.replace({ query })
+}, { immediate:true })
+watch(() => route.query.tab, value => { if (value === 'matches' || value === 'refunds') tab.value = value })
 const orders = ref<Order[]>([])
 const matches = ref<Match[]>([])
 const students = ref<Row[]>([])
@@ -172,6 +183,7 @@ function manual(match: Match) {
     <label>訂單篩選<select v-model="orderFilter"><option value="">全部</option><option value="review">待審轉帳單</option><option value="refund-review">待退費審查</option></select></label>
     <DataTable searchable :rows="orderRows" :columns="{ plan_name: '方案名稱', student_name: '學員', member_no: '會員編號', status: '狀態', subtotal_minor: '原價', discount_minor: '折抵', coupon_code: '優惠碼', total_minor: '實付', last5: '末五碼', transfer_at: '轉帳時間', created_at: '建立時間' }">
       <template #actions="{ row }">
+        <button v-if="(row as Order).status === 'FULFILLED' && allowed('/admin/orders/' + (row as Order).id + '/receipt')" class="secondary small" @click="receiptId = (row as Order).id">收據</button>
         <button v-if="(row as Order).status === 'PENDING_PAYMENT'" class="primary small" @click="cash(row as Order)">收據核帳開卡</button>
         <button v-if="['PENDING_PAYMENT', 'PENDING_REVIEW'].includes((row as Order).status)" class="danger small" @click="cancelOrder(row as Order)">取消訂單</button>
         <span v-else-if="(row as Order).bank_account_id" class="quiet">銀行轉帳</span><span v-else class="quiet">現金</span>
@@ -218,6 +230,7 @@ function manual(match: Match) {
       </section>
     </div>
   </template>
+  <OrderReceipt v-if="receiptId" :key="receiptId" :id="receiptId" admin @close="receiptId = ''" />
   <CounterOrder v-if="counter" @close="counter = false" @saved="refresh" />
   <Command v-if="command" v-bind="command" @close="command = undefined" />
 </template>

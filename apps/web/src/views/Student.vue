@@ -6,6 +6,8 @@ import QRCode from 'qrcode'
 import type { OrderPreviewDTO } from '@booking/shared'
 import { get, RequestError, write } from '../api/client'
 import type { Booking, Card, CardPlan, Cohort, CohortEnrollPreview, LedgerEntry, MyCohortEnrollment, Order, Preview, Room, Session, SpecialClass, Waitlist } from '../api/types'
+import OrderReceipt from '../components/OrderReceipt.vue'
+import BrandMark from '../components/BrandMark.vue'
 import Appointments from '../components/Appointments.vue'
 import CheckinCode from '../components/CheckinCode.vue'
 import WaiverCard from '../components/WaiverCard.vue'
@@ -57,6 +59,7 @@ const specialClasses = ref<SpecialClass[]>([])
 const cancelOrderTarget = ref<Order>()
 const findTab = ref<'regular' | 'programs' | 'appointments'>(route.query.tab === 'appointments' ? 'appointments' : 'regular')
 const checkinBooking = ref<Booking>()
+const receiptId = ref('')
 const weekdayNames = ['日', '一', '二', '三', '四', '五', '六']
 const cohortPreview = ref<CohortEnrollPreview>()
 const selectedCohort = ref<Cohort>()
@@ -364,14 +367,16 @@ function cancelMyOrder(order: Order) {
     <template v-if="page === 'home'">
       <WaiverCard />
       <section class="hero">
+        <div><BrandMark /><h2>我的學習</h2></div>
         <div><span>可用點數</span><strong>{{ points(balance) }}</strong></div>
-        <div class="hero-meta"><div><span>待核銷點數</span><b>{{ points(reserved) }}</b></div><div><span>最早到期</span><b>{{ dateTime(expiry) }}</b></div></div>
+        <div class="hero-meta"><div><span>待核銷點數</span><b>{{ points(reserved) }}</b></div><div><span>最早到期</span><b>{{ dateTime(expiry) }}</b><small v-if="dueSoon.length">{{ dueSoon.length }} 張即將到期</small></div></div>
         <CreditCard class="hero-icon" :size="160" :stroke-width="0.65" />
       </section>
       <p v-if="dueSoon.length" class="message warning"><Clock3 :size="18" /> {{ dueSoon.length }} 張課卡將於 30 天內到期，尚有 {{ points(sum(dueSoon, card => card.balance_points)) }} 可用。</p>
       <section class="panel stack">
         <div class="section-head"><h2>下一堂預約</h2><RouterLink to="/student/bookings">全部預約 <ArrowRight :size="15" /></RouterLink></div>
         <article v-if="next" class="session-row"><CalendarDays :size="25" /><div><h3>{{ sessionName(next.session_id, next) }}</h3><p>{{ dateTime(next.starts_at) }}<template v-if="next.room_name"> · {{ next.room_name }}</template></p><small>免費取消至 {{ dateTime(next.free_cancel_until) }}</small></div><Badge :value="next.status" /></article>
+        <div v-if="next" class="actions"><button class="primary small" @click="checkinBooking = next">出示報到 QR</button><CalendarExport :event="eventFor(next)" /></div>
         <Empty v-else-if="!load.busy.value" text="目前沒有即將開始的課程"><RouterLink class="button primary" to="/student/find">探索可預約場次 <ArrowRight :size="17" /></RouterLink></Empty>
       </section>
       <div class="quick-links"><RouterLink to="/student/find" class="panel"><Search />找課程 <ArrowRight :size="16" /></RouterLink><RouterLink to="/student/cards" class="panel"><Ticket />查看課卡 <ArrowRight :size="16" /></RouterLink></div>
@@ -538,6 +543,7 @@ function cancelMyOrder(order: Order) {
             <CreditCard :size="21" /><div><h3>{{ order.plan_name || ('訂單 #' + shortId(order.id)) }}</h3><p>實付 {{ money(order.total_minor) }} · {{ dateTime(order.created_at) }}</p><p v-if="order.coupon_code">原價 {{ money(order.subtotal_minor) }} · 折抵 {{ money(-BigInt(order.discount_minor)) }} · {{ order.coupon_code }}</p><small v-if="order.last5">末五碼 {{ order.last5 }} · {{ dateTime(order.transfer_at) }}</small><small v-else-if="!order.bank_account_id">現金付款</small></div>
             <div class="row-end"><Badge :value="order.status" />
               <div class="actions">
+                <button v-if="order.status === 'FULFILLED'" class="secondary small" @click="receiptId = order.id">收據</button>
                 <button v-if="order.status === 'PENDING_PAYMENT' && order.bank_account_id" class="secondary small" @click="order.twqr ? showCheckout(order) : report(order)">{{ order.twqr ? '查看付款資訊' : '回報轉帳' }}</button>
                 <button v-if="order.status === 'PENDING_PAYMENT'" class="danger small" :disabled="busy" @click="cancelOrderTarget = order; error = ''">取消未付訂單</button>
               </div>
@@ -554,6 +560,7 @@ function cancelMyOrder(order: Order) {
       <Feedback :busy="busy" :error="error" />
       <div class="actions end"><button class="secondary" :disabled="busy" @click="full = false; error = ''">返回</button><button class="primary" :disabled="busy" @click="join(selectedSession)">加入候補</button></div>
     </Modal>
+    <OrderReceipt v-if="receiptId" :key="receiptId" :id="receiptId" @close="receiptId = ''" />
     <CheckinCode v-if="checkinBooking" :key="checkinBooking.id" :id="checkinBooking.id" :title="sessionName(checkinBooking.session_id, checkinBooking)" @close="checkinBooking = undefined" />
   <Modal v-if="preview" title="確認課程預約" :locked="busy" @close="preview = undefined">
       <p><strong>{{ sessionName(preview.session_id) }}</strong> · {{ dateTime(preview.starts_at) }}</p>

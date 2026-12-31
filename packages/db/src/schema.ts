@@ -10,6 +10,7 @@ import {
   jsonb,
   date,
   timestamp,
+  smallint,
   integer,
   bigint,
   boolean,
@@ -948,3 +949,24 @@ export const student_waivers = pgTable("student_waivers", {
     .defaultNow(),
   ip: text("ip").notNull(),
 }, (t) => [unique().on(t.student_id, t.version)]);
+export const studio_settings = pgTable("studio_settings", {
+  id: smallint("id").primaryKey().default(1),
+  studio_name: text("studio_name").notNull().default("日常教室"),
+  studio_subtitle: text("studio_subtitle").notNull().default("課程預約與教室營運"),
+  logo_style: text("logo_style").notNull().default("BRAND"),
+  logo_text: text("logo_text").notNull().default(""),
+  theme_preset: text("theme_preset").notNull().default("FOREST"),
+  custom_primary_hex: text("custom_primary_hex"),
+  custom_accent_hex: text("custom_accent_hex"),
+  default_color_mode: text("default_color_mode").notNull().default("AUTO"),
+  border_radius_style: text("border_radius_style").notNull().default("ROUNDED"),
+  contact_phone: text("contact_phone").notNull().default(""),
+  contact_address: text("contact_address").notNull().default(""),
+  business_hours: text("business_hours").notNull().default(""),
+  announcement_banner: text("announcement_banner").notNull().default(""),
+  booking_cancel_hours_default: integer("booking_cancel_hours_default").notNull().default(12),
+  updated_at: timestamp("updated_at", { withTimezone: true, precision: 3 })
+    .notNull()
+    .defaultNow(),
+  updated_by: uuid("updated_by").references(() => users.id),
+});

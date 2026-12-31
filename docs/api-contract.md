@@ -1,4 +1,4 @@
-# Course Booking v0.5.0 後端 API 合約
+# Course Booking v0.6.0 後端 API 合約
 
 本版單一營運組織，單筆訂單一張卡。所有路徑以 `/api/v1` 開頭，健康檢查除外。前端部署使用同源相對路徑。Vite 開發時將 /api 與 /health proxy 到 http://127.0.0.1:3000。API 偵測到 apps/web/dist/index.html 時同埠提供 SPA，前端更新後重啟後端。
 
@@ -45,6 +45,7 @@ Node.js 24.22.1。未設定 DATABASE_URL 時以本機一般使用者啟動 Postg
 * 角色授權與重驗密碼是兩道獨立檢查。F 標示端點需要重驗密碼，實際可操作角色由路徑及資料範圍決定。若同時帶兩種密碼標頭，以 `X-Reauth-Password-B64` 為準。格式錯誤或密碼不符回 403 `REAUTH`。
 * 錯誤格式 {error,message?}。400 INVALID / IDEMPOTENCY_REQUIRED，401 UNAUTHORIZED，403 FORBIDDEN / REAUTH / CSRF，404 NOT_FOUND（也可能是對象狀態不可操作），409 CONFLICT / FULL / INSUFFICIENT_POINTS / IDEMPOTENCY_CONFLICT / PERIOD_CLOSED，429 RATE_LIMIT，503 FENCED，500 INTERNAL。503 不得離線承諾成功。未知提交結果先用原 Key 查回，授權及 CSRF 仍會重驗。
 * 所有業務資料表列通常含 id、created_at。以下列出 UI 需要的欄位，? 表示可省略，可空外鍵回 null。除特別標示外，建立或修改回單筆，列表回陣列。
+* 伺服器回傳 `Permissions-Policy: camera=(self), microphone=(), geolocation=()`。同源報到頁可向瀏覽器請求相機權限，仍須符合瀏覽器的安全內容條件並由使用者授權。
 
 ```ts
 const login = await fetch('/api/v1/auth/login', {
@@ -66,6 +67,10 @@ const result = await fetch('/api/v1/bookings', {
 | 作業 | 可用角色 | 重驗密碼 |
 |---|---|---|
 | 營運儀表板 | ADMIN、OPS_ADMIN、FINANCE_ADMIN、SYSTEM_ADMIN。金額由 ADMIN／FINANCE_ADMIN 查看 | 無 |
+| 查閱教室設定 | ADMIN、OPS_ADMIN、FINANCE_ADMIN、SYSTEM_ADMIN | 無 |
+| 修改教室設定、發布電子切結書新版本 | ADMIN、SYSTEM_ADMIN | 無 |
+| 查閱電子切結書歷史版本與簽署數 | ADMIN、SYSTEM_ADMIN、OPS_ADMIN | 無 |
+| 查閱後台交易收據 | ADMIN、FINANCE_ADMIN | 無 |
 | 排課、名冊、眷屬、代點名與代完課、一般代客預約／取消／候補 | ADMIN、OPS_ADMIN；名冊的指定財務查閱亦開放 FINANCE_ADMIN | 一般作業無；停課退點、期班／特別課等標 F 作業須重驗 |
 | 代取消並免收遲取消費 | ADMIN、FINANCE_ADMIN | 有，僅 `waive_late_fee=true` |
 | 櫃檯 QR 報到、師資可授課程配對（`checkin`、`teacher-courses`） | ADMIN、OPS_ADMIN | 無 |
@@ -93,7 +98,48 @@ const result = await fetch('/api/v1/bookings', {
 | GET /public/cohorts | OPEN 且有未來已發布場次的期班。含簡介、課程／師資／教室、容量、報名截止、價格、剩餘席位及精簡 `sessions[]` |
 | GET /public/special-classes | 已發布且未開課的特別課。含簡介、客座師資、時間、課程／教室、點數、直購／早鳥價與剩餘席位 |
 | GET /public/waiver | 目前啟用的電子切結書 `{id,version,title,content,created_at}` |
+| GET /public/settings | 教室品牌、主題與營運設定。回傳 14 個設定欄位與 `updated_at`，不含 `id` 或 `updated_by` |
 | GET /public/appointments/slots | 指定台北日期的一對一私教可預約時段，參數與回傳見[一對一私教自助預約](#一對一私教自助預約) |
+
+## 教室品牌與主題設定
+
+| 方法及路徑 | 權限 | 輸入與回應 |
+|---|---|---|
+| GET /public/settings | 公開 | 無 query。每來源 IP 120 次／分鐘。回傳下列 14 個欄位與 `updated_at` |
+| GET /admin/settings | ADMIN、SYSTEM_ADMIN、OPS_ADMIN、FINANCE_ADMIN | 無 query。回傳完整設定，包含 `id=1`、`updated_at`、`updated_by`。尚無操作人時 `updated_by=null` |
+| PATCH /admin/settings | ADMIN、SYSTEM_ADMIN | 嚴格 JSON，至少提供一個白名單欄位。只更新送出的欄位，回傳完整設定 |
+
+| 欄位 | 格式與限制 | 預設 |
+|---|---|---|
+| `studio_name` | 字串，1–60 字元 | 日常教室 |
+| `studio_subtitle` | 字串，最多 120 字元 | 課程預約與教室營運 |
+| `logo_style` | `BRAND`、`LOTUS`、`SPARK`、`STUDIO`、`MONOGRAM` | `BRAND` |
+| `logo_text` | 字串，最多 8 字元 | 空字串 |
+| `theme_preset` | `FOREST`、`TERRACOTTA`、`OCEAN`、`PLUM`、`SLATE`、`ESPRESSO`、`CUSTOM` | `FOREST` |
+| `custom_primary_hex` | `#RRGGBB` 或 `null` | `null` |
+| `custom_accent_hex` | `#RRGGBB` 或 `null` | `null` |
+| `default_color_mode` | `AUTO`、`LIGHT`、`DARK` | `AUTO` |
+| `border_radius_style` | `ROUNDED`、`BALANCED`、`SHARP` | `ROUNDED` |
+| `contact_phone` | 字串，最多 60 字元 | 空字串 |
+| `contact_address` | 字串，最多 200 字元 | 空字串 |
+| `business_hours` | 字串，最多 200 字元 | 空字串 |
+| `announcement_banner` | 字串，最多 240 字元 | 空字串 |
+| `booking_cancel_hours_default` | 整數，0–720 小時 | 12 |
+
+文字欄位會去除首尾空白。色碼須有 `#` 加六位十六進位字元，儲存前轉大寫。傳 `null` 可清除色碼。合併既有設定與本次修改後，若主題為 `CUSTOM`，必須有 `custom_primary_hex`。切換至自訂主題時可沿用已儲存的主色，輔色可為 `null`。若缺主色，回 400 `CUSTOM_THEME_COLOR_REQUIRED`。空物件、未知欄位或不符格式的值回 400 `INVALID`。
+
+寫入須帶 `X-CSRF-Token` 與 `Idempotency-Key`。伺服器在交易內鎖定設定列、更新 `updated_at` 與 `updated_by`，並將操作人與修改前的設定寫入稽核紀錄。
+
+切換自訂主題的 PATCH 範例
+
+```json
+{
+  "theme_preset": "CUSTOM",
+  "custom_primary_hex": "#3a6052",
+  "custom_accent_hex": "#d6a358",
+  "border_radius_style": "BALANCED"
+}
+```
 
 ## 認證、名冊與排課
 
@@ -132,12 +178,16 @@ const result = await fetch('/api/v1/bookings', {
 | POST /auth/register | 公開 | 嚴格 JSON `{email,password,name,phone?,health_note?,emergency_contact_name?,emergency_contact_phone?,waiver_accepted,waiver_version?}`。成功建立帳號、學員、簽署與登入工作階段，設定 `sid` Cookie，回 `{user,student,waiver,waiver_version,csrf,csrfToken}` |
 | GET /me/waiver | S | 回 `{current,signed,needs_signing}`。`current` 為目前模板，`signed` 為最近一次簽署紀錄或 `null`。最近一次版本與目前版本不同或尚未簽署時，`needs_signing=true` |
 | POST /me/waiver/sign | S | 嚴格 JSON `{version}`，正整數且須等於目前模板版本。帶 CSRF 與冪等鍵。回簽署紀錄，同一學員同一版本重簽會沿用原紀錄 |
+| GET /admin/waiver-templates | ADMIN、SYSTEM_ADMIN、OPS_ADMIN | 無 query。依版本由新到舊回傳 `[{id,created_at,version,title,content,active,signed_count}]`，`signed_count` 為該模板的簽署紀錄數（JSON 整數） |
+| POST /admin/waiver-templates | ADMIN、SYSTEM_ADMIN | 嚴格 JSON `{title,content}`。去除首尾空白後，標題須為 1–120 字元、內容 10–20,000 字元。帶 CSRF 與冪等鍵，回新模板，含 `active=true` 與 `signed_count=0` |
 
 自助註冊每個來源 IP 每分鐘最多 10 次，超過回 429。設定 `ALLOW_SELF_REGISTRATION=false` 時回 403 `REGISTRATION_DISABLED`，未設定時開放。註冊只授予 `STUDENT` 角色，無需既有登入、CSRF 或冪等鍵。Email 轉小寫，重複回 409 `EMAIL_EXISTS`。密碼 12–256 字元，姓名去除首尾空白後為 1–240 字元。電話與兩個緊急聯絡欄可省略或為 `null`，字串去除首尾空白後最多 240 字元。傷病備註可省略，字串去除首尾空白後最多 4,000 字元。
 
 `waiver_accepted` 必須是布林 `true`。`waiver_version` 省略時簽署交易當下的啟用版本，應送出使用者實際閱讀的版本。註冊或補簽若遇版本變更，回 409 `WAIVER_VERSION_MISMATCH`，重新載入切結書並請會員確認。簽署紀錄含 `id,created_at,student_id,template_id,version,content_digest,agreed_at,ip`，保存模板內容摘要、簽署時間與來源 IP。
 
 360° 檔案的 `waiver` 固定含 `{current_version,signed,signed_version,agreed_at}`。無啟用模板時 `current_version=null`。沒有簽署時 `signed_version` 與 `agreed_at` 為 `null`。只有最近一次簽署與啟用模板版本相同時 `signed=true`。
+
+發布模板時在同一交易內鎖定 `waiver_templates`，以歷史最大版本加一，停用舊版後建立唯一啟用的新版本，並留下稽核紀錄。管理 API 以新增版本更新內容，舊版標題、內容與版號保留，既有 `student_waivers` 維持不可變並繼續指向簽署當時的版本。下次查詢時，已簽舊版的學員會看到 `needs_signing=true`。
 
 以下資源都有 GET /admin/{資源}（A）、POST /admin/{資源}、PATCH /admin/{資源}/:id。PATCH 使用完整表單，未提供的選填值會清空。除 sessions 外支援 DELETE /admin/{資源}/:id，回 {id}。價目規則刪除，其餘停用。courses、rooms、sessions、card-plans 同時支援 U 的 GET /{資源} 與 GET /{資源}/:id，僅列有效、未來開放資料。
 
@@ -197,6 +247,8 @@ POST /admin/sessions/:id/substitute（A）傳 actual_teacher_id,reason → 更�
 |POST /orders/preview|S|plan_id,coupon_code? → {plan_id,subtotal_minor,discount_minor,total_minor,coupon}（依整數基點向下取整元計算折後實付）|
 |POST /orders|S|plan_id,coupon_code? → {id,student_id,subtotal_minor,discount_minor,total_minor,coupon_id,coupon_code,coupon_snapshot,status,bank_account_id,twqr}，TWQR 與核銷對應折後實付 total_minor；未配置銀行時 twqr=null|
 |GET /me/orders、GET /admin/orders|S / A|訂單列含 last5,transfer_at，PENDING_PAYMENT → PENDING_REVIEW → FULFILLED|
+|GET /me/orders/:id/receipt|S|本人已核帳訂單收據，見下方[正式購卡與交易收據](#正式購卡與交易收據)|
+|GET /admin/orders/:id/receipt|ADMIN、FINANCE_ADMIN|已核帳訂單收據，相同結構|
 |POST /admin/orders/preview|A|`{student_id,plan_id,coupon_code?}` → 代客預覽一般方案價格|
 |POST /admin/orders|A|`{student_id,plan_id,coupon_code?,reason}` → 代客建立訂單|
 |POST /admin/orders/cash-checkout|F|`{student_id,plan_id,coupon_code?,reason,reference}` → 同交易完成現金建單、收款核帳及開卡|
@@ -226,6 +278,23 @@ POST /admin/sessions/:id/substitute（A）傳 actual_teacher_id,reason → 更�
 |POST /admin/cards/:id/extend|F|expires_at,reason,restore?（預設 false）→ 新卡狀態。已過期要恢復剩餘點值需 restore=true|
 |POST /admin/cards/:id/adjustments|F|points（正負整數字串）,reason → 流水。補點為無額外收款的權益，扣點按當前價值分攤|
 |POST /admin/ledger/:id/reverse|F|reason → 沖正流水。只允許有效卡最後一筆人工調整|
+
+### 正式購卡與交易收據
+
+兩支 GET 都以訂單 UUID 為 `:id`，無 query 參數。訂單不存在，或會員端的訂單不屬於本人，回 404 `NOT_FOUND`。僅 `FULFILLED` 訂單可開立收據，`PENDING_PAYMENT`、`PENDING_REVIEW`、`CANCELLED` 回 409 `ORDER_NOT_FULFILLED`。成功回傳 JSON，可供前端顯示、列印或另存 PDF。
+
+| 欄位 | 定義 |
+|---|---|
+| `receipt_no` | `RCP-` 加付款 UUID 前 8 字元的大寫值 |
+| `issued_at` | 付款建立時間，與 `payment.paid_at` 相同 |
+| `studio` | 目前教室設定的 `studio_name,studio_subtitle,contact_phone,contact_address,business_hours` |
+| `order` | `id,created_at,status,plan_name,plan_kind,subtotal_minor,discount_minor,total_minor,coupon_code,cohort_id,special_session_id`。方案名稱與類型取訂單快照，缺值時分別為空字串與 `GENERAL`。折價券、期班與特別課欄位缺值時為 `null` |
+| `student` | `id,name,member_no,email,phone`。無會員編號或電話時為 `null` |
+| `payment` | `id,method,amount_minor,reference,paid_at,last5`。`method` 為 `CASH` 或 `BANK`，`last5` 取訂單申報資料，缺值時為 `null` |
+| `card` | 原訂單項目所發課卡的 `id,status,original_points,balance_points,valid_from,expires_at,activate_by`。餘額及狀態為查詢當下值，效期欄位可為 `null` |
+| `refund_summary` | `approved_refund_minor,paid_refund_minor,total_refunded_minor,net_paid_minor`，均為十進位分字串 |
+
+退款以同一筆付款為範圍。`approved_refund_minor` 加總目前為 `APPROVED` 的退款，`paid_refund_minor` 加總目前為 `PAID` 的退款，兩者之和為 `total_refunded_minor`。退款登記打款後由核准欄移至已支付欄，同一筆只計一次。`net_paid_minor` 以 BigInt 計算原付款金額減兩類退款合計，包含已核准但尚未打款的退款。
 
 ### 課卡凍結與展延
 

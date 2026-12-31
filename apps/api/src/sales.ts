@@ -338,7 +338,107 @@ async function forStudent(c: Ctx, student: string) {
   return { ...c, u: { ...c.u, student_id: target.id } };
 }
 
+async function loadReceipt(s: Sql, orderId: string, studentId?: string) {
+  const order = await s.one(
+    `select o.*, i.id item_id, i.plan_snapshot, st.name student_name,
+            st.member_no, u.email student_email, u.phone student_phone
+       from orders o
+       join order_items i on i.order_id=o.id
+       join students st on st.id=o.student_id
+       join users u on u.id=st.user_id
+      where o.id=$1 and ($2::uuid is null or o.student_id=$2)`,
+    orderId,
+    studentId ?? null,
+  );
+  if (order.status !== "FULFILLED") {
+    const code = "ORDER_NOT_FULFILLED";
+    throw Object.assign(new Failure(409, "CONFLICT", code), { code });
+  }
+
+  const row = await s.one(
+    `select p.id payment_id, p.method, p.amount_minor, p.reference,
+            p.created_at paid_at, c.id card_id, c.status card_status,
+            c.original_points, c.balance_points, c.valid_from, c.expires_at,
+            c.activate_by, st.studio_name, st.studio_subtitle, st.contact_phone,
+            st.contact_address, st.business_hours, refunds.approved, refunds.paid
+       from payments p
+       join student_cards c on c.order_item_id=$2
+       join studio_settings st on st.id=1
+       cross join lateral (
+         select coalesce(sum(amount_minor) filter (where status='APPROVED'), 0)::text approved,
+                coalesce(sum(amount_minor) filter (where status='PAID'), 0)::text paid
+           from refund_requests
+          where payment_id=p.id and status in ('APPROVED','PAID')
+       ) refunds
+      where p.order_id=$1`,
+    order.id,
+    order.item_id,
+  );
+  const totalRefunded = BigInt(row.approved) + BigInt(row.paid);
+  return {
+    receipt_no: "RCP-" + row.payment_id.slice(0, 8).toUpperCase(),
+    issued_at: row.paid_at,
+    studio: {
+      studio_name: row.studio_name,
+      studio_subtitle: row.studio_subtitle,
+      contact_phone: row.contact_phone,
+      contact_address: row.contact_address,
+      business_hours: row.business_hours,
+    },
+    order: {
+      id: order.id,
+      created_at: order.created_at,
+      status: order.status,
+      plan_name: order.plan_snapshot?.name ?? "",
+      plan_kind: order.plan_snapshot?.plan_kind ?? "GENERAL",
+      subtotal_minor: order.subtotal_minor,
+      discount_minor: order.discount_minor,
+      total_minor: order.total_minor,
+      coupon_code: order.coupon_code ?? null,
+      cohort_id: order.cohort_id ?? null,
+      special_session_id: order.special_session_id ?? null,
+    },
+    student: {
+      id: order.student_id,
+      name: order.student_name,
+      member_no: order.member_no ?? null,
+      email: order.student_email,
+      phone: order.student_phone ?? null,
+    },
+    payment: {
+      id: row.payment_id,
+      method: row.method,
+      amount_minor: row.amount_minor,
+      reference: row.reference,
+      paid_at: row.paid_at,
+      last5: order.last5 ?? null,
+    },
+    card: {
+      id: row.card_id,
+      status: row.card_status,
+      original_points: row.original_points,
+      balance_points: row.balance_points,
+      valid_from: row.valid_from,
+      expires_at: row.expires_at,
+      activate_by: row.activate_by,
+    },
+    refund_summary: {
+      approved_refund_minor: row.approved,
+      paid_refund_minor: row.paid,
+      total_refunded_minor: totalRefunded.toString(),
+      net_paid_minor: (BigInt(row.amount_minor) - totalRefunded).toString(),
+    },
+  };
+}
+
 export function sales(route: Route) {
+  route("GET", "/me/orders/:id/receipt", "STUDENT", empty, ({ s, u, ref }) => {
+    if (!u.student_id) fail("NOT_FOUND", 404);
+    return loadReceipt(s, ref, u.student_id);
+  });
+  route("GET", "/admin/orders/:id/receipt", "ADMIN", empty, ({ s, ref }) =>
+    loadReceipt(s, ref),
+  );
   // Keep the existing coupon admin routes. Preview and all three checkout paths
   // use the release-aware quote until the coupon module can be consolidated.
   coupons((method, path, access, schema, fn) => {
