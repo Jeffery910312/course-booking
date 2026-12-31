@@ -1,6 +1,6 @@
-import { beforeAll, afterAll, it, expect } from "vitest";
+import { beforeAll, afterAll, it, expect, vi } from "vitest";
 import { randomUUID } from "node:crypto";
-import { pool } from "@booking/db";
+import { Client } from "pg";
 import {
   allocate,
   units,
@@ -8,10 +8,24 @@ import {
   twqr,
   calculateCouponDiscount,
 } from "@booking/shared";
-import { build } from "../apps/api/src/server.ts";
-import { renew, Sql } from "../apps/api/src/core.ts";
-import { check, nightly } from "../apps/api/src/accounting.ts";
 if (process.env.ISOLATED_TEST !== "1") throw Error("Use npm.cmd test");
+const dbUrl = new URL(process.env.DATABASE_URL!);
+if (dbUrl.hostname !== "127.0.0.1" || dbUrl.pathname !== "/postgres")
+  throw Error("Expected temporary PG");
+const bootstrap = new Client({ connectionString: dbUrl.href });
+await bootstrap.connect();
+try {
+  await bootstrap.query("create database wave_p0");
+} finally {
+  await bootstrap.end();
+}
+vi.stubEnv("DATABASE_URL", new URL("/wave_p0", dbUrl).href);
+const { pool, migrate } = await import("@booking/db");
+const { build } = await import("../apps/api/src/server.ts");
+const { renew, Sql } = await import("../apps/api/src/core.ts");
+const { check, nightly } = await import("../apps/api/src/accounting.ts");
+// @ts-expect-error untyped mjs seed script
+const { seed } = await import("../scripts/seed.mjs");
 const app = await build(),
   pw = "Test-local-5678";
 type H = Record<string, string>;
@@ -60,6 +74,8 @@ async function login(name: string) {
   } as H;
 }
 beforeAll(async () => {
+  await migrate();
+  await seed();
   await renew();
   beat = setInterval(() => void renew(), 9000);
   admin = await login("admin");

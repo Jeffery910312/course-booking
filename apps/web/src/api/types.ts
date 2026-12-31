@@ -673,12 +673,16 @@ export interface MyCohortEnrollment {
 export interface WaiverTemplate { id: string; version: number; title: string; content: string }
 export interface WaiverSignature { version: number; agreed_at: string }
 export interface WaiverStatus { current: WaiverTemplate; signed: WaiverSignature | null; needs_signing: boolean }
-export interface CheckinCode { token: string; starts_at: string; ends_at: string; expires_at: string; ttl_seconds: number }
+export interface CheckinCode { token: string; compact_token?: string; starts_at: string; ends_at: string; expires_at: string; ttl_seconds: number }
 export interface CheckinResult {
   checked_in: boolean
+  masked_name: string
+  room_name: string | null
+  teacher_name: string
+  kiosk?: boolean
   already_checked_in: boolean
   student_name: string
-  member_no: string | null
+  member_no?: string | null
   health_note: string | null
   is_first_visit: boolean
   course_name: string
@@ -707,3 +711,9 @@ export interface AppointmentSlot {
   available_rooms: Room[]
 }
 export interface AppointmentSlots { course: { id: string; name: string }; date: string; room_required: boolean; slots: AppointmentSlot[] }
+
+export interface CheckinBoard {
+  taipei_date: string
+  sessions: { id:string; course_name:string; special_title:string|null; teacher_name:string; room_name:string|null; starts_at:string; ends_at:string; booked_count:number; checked_in_count:number; window_open:boolean }[]
+  recent_checkins: { booking_id:string; course_name:string; room_name:string|null; student_name:string; member_no:string|null; checked_at:string }[]
+}

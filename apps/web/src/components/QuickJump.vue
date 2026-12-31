@@ -16,7 +16,7 @@ const shortcuts = [
 ]
 const list = computed(() => [
   ...shortcuts.filter(item => allowed(item.permission,item.write ? 'POST' : 'GET')),
-  ...adminNavigation(user.value?.roles ?? []).map(item => ({ ...item,terms:keywords[item.key] ?? '' })),
+  ...adminNavigation(user.value?.roles ?? []).map(item => ({ ...item, name:item.key === 'checkin' ? '報到看板（NS010 掃碼站）' : item.name, terms:item.key === 'checkin' ? 'kiosk checkin usb' : keywords[item.key] ?? '' })),
 ])
 const open = ref(false)
 const query = ref('')
@@ -43,7 +43,7 @@ function move(delta:number) {
 function keydown(event:KeyboardEvent) {
   if (!(event.ctrlKey || event.metaKey) || event.altKey || event.key.toLowerCase() !== 'k' || event.repeat) return
   if (event.target instanceof Element && event.target.closest('input,textarea,select,[contenteditable]:not([contenteditable="false"])')) return
-  if (document.querySelector('dialog[open]')) return
+  if (document.querySelector('dialog[open], #app[inert]')) return
   event.preventDefault()
   void show()
 }

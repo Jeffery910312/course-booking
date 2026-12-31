@@ -1,4 +1,4 @@
-# Course Booking v0.6.0 後端 API 合約
+# Course Booking v0.6.1 後端 API 合約
 
 本版單一營運組織，單筆訂單一張卡。所有路徑以 `/api/v1` 開頭，健康檢查除外。前端部署使用同源相對路徑。Vite 開發時將 /api 與 /health proxy 到 http://127.0.0.1:3000。API 偵測到 apps/web/dist/index.html 時同埠提供 SPA，前端更新後重啟後端。
 
@@ -73,7 +73,7 @@ const result = await fetch('/api/v1/bookings', {
 | 查閱後台交易收據 | ADMIN、FINANCE_ADMIN | 無 |
 | 排課、名冊、眷屬、代點名與代完課、一般代客預約／取消／候補 | ADMIN、OPS_ADMIN；名冊的指定財務查閱亦開放 FINANCE_ADMIN | 一般作業無；停課退點、期班／特別課等標 F 作業須重驗 |
 | 代取消並免收遲取消費 | ADMIN、FINANCE_ADMIN | 有，僅 `waive_late_fee=true` |
-| 櫃檯 QR 報到、師資可授課程配對（`checkin`、`teacher-courses`） | ADMIN、OPS_ADMIN | 無 |
+| 櫃檯 QR 報到、今日報到進度、師資可授課程配對（`checkin`、`teacher-courses`） | ADMIN、OPS_ADMIN | 無 |
 | 老師 QR 報到 | TEACHER，限實際授課老師 | 無 |
 | 課卡凍結歷史（`GET /admin/cards/:id/freezes`） | ADMIN、OPS_ADMIN、FINANCE_ADMIN | 無 |
 | 課卡凍結及手動解凍 | ADMIN、FINANCE_ADMIN | 有 |
@@ -370,15 +370,34 @@ allocations[] 含 card_id,points,amount_minor,remaining_points,activate,valid_fr
 
 | 方法及路徑 | 權限 | 輸入與回應 |
 |---|---|---|
-| GET /me/bookings/:id/checkin-qr | S | 僅可取得本人 CONFIRMED 預約的權杖，場次須為 PUBLISHED 且尚未結束。回 `{token,booking_id,session_id,starts_at,ends_at,expires_at,ttl_seconds}`，`ttl_seconds=300` |
-| POST /admin/checkin/scan | ADMIN、OPS_ADMIN | 嚴格 JSON `{token}`，帶 CSRF 與冪等鍵。成功回報到結果 |
-| POST /teachers/me/checkin/scan | T | 請求及回應同管理端。場次的 `actual_teacher_id` 必須等於登入老師，否則回 403 FORBIDDEN |
+| GET /me/bookings/:id/checkin-qr | S | 僅可取得本人 CONFIRMED 預約的權杖，場次須為 PUBLISHED 且尚未結束。回 `{token,compact_token,booking_id,session_id,starts_at,ends_at,expires_at,ttl_seconds}`，`ttl_seconds=300` |
+| POST /admin/checkin/scan | ADMIN、OPS_ADMIN | 嚴格 JSON `{token,kiosk?}`，接受 `cb1.` 或 `cb2.`。帶 CSRF 與冪等鍵，`kiosk: true` 啟用伺服器端遮罩 |
+| POST /teachers/me/checkin/scan | T | 接受相同 JSON 及兩種權杖。只回傳一般報到結果。場次的 `actual_teacher_id` 必須等於登入老師，否則回 403 FORBIDDEN |
+| GET /admin/checkin/today | ADMIN、OPS_ADMIN | 無 query，回 `{taipei_date,sessions,recent_checkins}` |
 
-權杖格式為 `cb1.<Base64URL 載荷>.<Base64URL 簽章>`。載荷含 `{v,bid,sid,uid,exp}`，分別代表版本（目前為 1）、預約、場次、學員帳號及 Unix 秒級到期時間。以 HMAC-SHA256 簽署並以固定時間比較驗章，有效期 5 分鐘。正式環境應設定專用的 `CHECKIN_SIGNING_SECRET`，簽發及驗證節點須使用相同設定。未設定時依序使用 `SESSION_SECRET`、由 `DATABASE_URL` 衍生的值或行程內隨機金鑰。學生端在權杖到期後重新向 API 取得，勿將權杖寫入公開 URL 或日誌。
+兩種權杖共用到期時間，有效期為 5 分鐘。請由權杖欄位原樣產生 QR，並在到期後重新取碼。
+
+- `token` 保留舊版 `cb1.<Base64URL 載荷>.<Base64URL 簽章>`。JSON 載荷為 `{v,bid,sid,uid,exp}`，版本為 1，`exp` 為 Unix 秒，簽章使用完整 HMAC-SHA256。
+- `compact_token` 為 97 字元的 `cb2.<70 字元載荷>.<22 字元簽章>`，適合產生供桌面掃碼盒讀取的低密度 QR。52 位元組載荷依序封裝預約、場次及學員帳號 UUID（各 16 位元組），以及 4 位元組無號大端序 Unix 秒到期時間。對 `cb2.` 與 Base64URL 載荷串接後的字串計算 HMAC-SHA256，取前 16 位元組（128 bit）並轉為 Base64URL。
+
+兩版均檢查 Base64URL 的標準編碼並以固定時間比較簽章。正式環境採用專用的 `CHECKIN_SIGNING_SECRET`，簽發及驗證節點須使用相同設定。未設定時依序使用 `SESSION_SECRET`、由 `DATABASE_URL` 衍生的值或行程內隨機金鑰。勿將權杖寫入公開 URL 或日誌。
 
 掃碼會鎖定並核對已確認預約、已發布場次與學員帳號。只能在開課前 45 分鐘起至下課時間（含）報到。格式或簽章無效回 400 `INVALID_CHECKIN_TOKEN`，過期回 400 `CHECKIN_TOKEN_EXPIRED`，太早或下課後分別回 409 `CHECKIN_TOO_EARLY`／`SESSION_ENDED`。首次報到寫入 ATTENDED 並記錄點名者，既有 NO_SHOW 可更正為 ATTENDED。重掃已為 ATTENDED 的紀錄會回 `already_checked_in=true`。
 
-成功回 `{checked_in,already_checked_in,booking_id,session_id,student_id,student_name,member_no,health_note,is_first_visit,course_name,starts_at,ends_at}`。`checked_in=true`，`is_first_visit` 口徑與場次名單相同。回傳包含傷病備註，僅供具該場次報到權限的人員使用。
+一般報到成功回 `{checked_in,already_checked_in,booking_id,session_id,student_id,student_name,masked_name,member_no,health_note,is_first_visit,course_name,room_name,teacher_name,starts_at,ends_at}`。`checked_in=true`，`is_first_visit` 口徑與場次名單相同，`teacher_name` 為實際授課老師，未指定教室時 `room_name=null`。姓名遮罩先去除首尾空白，單字保留，雙字只保留首字，三字以上保留首尾字，其餘以「○」取代。
+
+管理端送 `kiosk: true` 時，伺服器回 `kiosk: true`，將 `student_name` 設為與 `masked_name` 相同的遮罩姓名，固定回 `health_note: null` 與 `is_first_visit: false`，並省略 `student_id`、`member_no`。報到狀態、預約及場次 ID、課程、教室、老師與起訖時間保留。櫃檯省略 `kiosk` 或傳 `false` 時，回一般報到結果。
+
+今日進度以伺服器的台北日曆日期 `taipei_date`（YYYY-MM-DD）為準。
+
+| 回應欄位 | 內容 |
+|---|---|
+| `sessions` | 台北今日開始且未取消的場次，依 `starts_at,id` 升序。各列含 `id,course_name,special_title,teacher_name,room_name,starts_at,ends_at,status,capacity,booked_count,checked_in_count,window_open` |
+| `sessions[].checked_in_count` | 該場次狀態為 `CONFIRMED` 或 `ATTENDED`、且點名紀錄為 `ATTENDED` 的預約數，JSON 整數 |
+| `sessions[].window_open` | 僅 `PUBLISHED` 場次在課前 45 分鐘至下課時間（兩端皆含）為 `true` |
+| `recent_checkins` | 台北今日建立、目前為 `ATTENDED` 的最近 15 筆點名紀錄，限有效預約與未取消場次。依 `checked_at,booking_id` 降序，欄位為 `booking_id,session_id,course_name,room_name,student_name,masked_name,member_no,checked_at` |
+
+`checked_at` 取點名紀錄的建立時間，後續更正點名狀態時沿用原時間。今日進度 API 仍回傳真實姓名與會員編號，學員可見看板只顯示 `masked_name`，並將原始最近報到清單限制在櫃檯介面。設備設定見[現場 QR 掃碼報到設備與自助看板](operations.md#現場-qr-掃碼報到設備與自助看板)。
 
 ### 一對一私教自助預約
 

@@ -23,6 +23,7 @@ import { snapshot } from "./payroll.ts";
 import { enqueueNotification } from "./line.ts";
 
 const checkinTtl = 300;
+const checkinLeadMinutes = 45;
 const checkinFallback = randomBytes(32);
 const checkinPayload = z.strictObject({
   v: z.literal(1), bid: id, sid: id, uid: id, exp: z.int().positive(),
@@ -41,7 +42,42 @@ function checkinFailure(code: string, status = 400): never {
   throw Object.assign(new Failure(status, status === 400 ? "INVALID" : "CONFLICT", code), { code });
 }
 
-function verifyCheckin(token: string) {
+function compactCheckin(bid: string, sid: string, uid: string, exp: number) {
+  const raw = Buffer.concat(
+    [bid, sid, uid].map((uuid) => Buffer.from(uuid.replaceAll("-", ""), "hex"))
+      .concat(Buffer.alloc(4)),
+  );
+  raw.writeUInt32BE(exp, 48);
+  const body = "cb2." + raw.toString("base64url");
+  return body + "." + checkinMac(body).subarray(0, 16).toString("base64url");
+}
+
+function unpackCheckinUuid(raw: Buffer, offset: number) {
+  const hex = raw.toString("hex", offset, offset + 16);
+  return [hex.slice(0, 8), hex.slice(8, 12), hex.slice(12, 16),
+    hex.slice(16, 20), hex.slice(20)].join("-");
+}
+
+function decodeCompactCheckin(token: string) {
+  const parts = /^cb2\.([A-Za-z0-9_-]{70})\.([A-Za-z0-9_-]{22})$/.exec(token);
+  if (!parts || parts[0] !== token) checkinFailure("INVALID_CHECKIN_TOKEN");
+  const raw = Buffer.from(parts[1], "base64url");
+  const sig = Buffer.from(parts[2], "base64url");
+  const expected = checkinMac("cb2." + parts[1]).subarray(0, 16);
+  if (raw.length !== 52 || sig.length !== 16 ||
+      raw.toString("base64url") !== parts[1] || sig.toString("base64url") !== parts[2] ||
+      !timingSafeEqual(sig, expected)) {
+    checkinFailure("INVALID_CHECKIN_TOKEN");
+  }
+  return {
+    bid: unpackCheckinUuid(raw, 0),
+    sid: unpackCheckinUuid(raw, 16),
+    uid: unpackCheckinUuid(raw, 32),
+    exp: raw.readUInt32BE(48),
+  };
+}
+
+function decodeLegacyCheckin(token: string) {
   const parts = token.length <= 512 && /^cb1\.([A-Za-z0-9_-]+)\.([A-Za-z0-9_-]{43})$/.exec(token);
   if (!parts || parts[0] !== token) checkinFailure("INVALID_CHECKIN_TOKEN");
   const raw = Buffer.from(parts[1], "base64url");
@@ -59,8 +95,20 @@ function verifyCheckin(token: string) {
   }
   const payload = checkinPayload.safeParse(parsed);
   if (!payload.success) checkinFailure("INVALID_CHECKIN_TOKEN");
-  if (payload.data.exp <= Math.floor(Date.now() / 1000)) checkinFailure("CHECKIN_TOKEN_EXPIRED");
   return payload.data;
+}
+
+function verifyCheckin(token: string) {
+  const payload = token.startsWith("cb2.") ? decodeCompactCheckin(token) : decodeLegacyCheckin(token);
+  if (payload.exp <= Math.floor(Date.now() / 1000)) checkinFailure("CHECKIN_TOKEN_EXPIRED");
+  return payload;
+}
+
+function maskStudentName(name: string) {
+  const chars = [...name.trim()];
+  if (chars.length <= 1) return chars.join("");
+  if (chars.length === 2) return chars[0] + "○";
+  return chars[0] + "○".repeat(chars.length - 2) + chars.at(-1);
 }
 
 function checkinRoutes(route: Route) {
@@ -79,6 +127,7 @@ function checkinRoutes(route: Route) {
     })).toString("base64url");
     return {
       token: value + "." + checkinMac(value).toString("base64url"),
+      compact_token: compactCheckin(row.id, row.session_id, row.user_id, exp),
       booking_id: row.id, session_id: row.session_id, starts_at: row.starts_at,
       ends_at: row.ends_at, expires_at: new Date(exp * 1000).toISOString(), ttl_seconds: checkinTtl,
     };
@@ -87,12 +136,18 @@ function checkinRoutes(route: Route) {
   for (const role of ["ADMIN", "TEACHER"] as const) {
     const path = role === "ADMIN" ? "/admin/checkin/scan" : "/teachers/me/checkin/scan";
     // The signed QR is longer than the shared 240-character text field.
-    route("POST", path, role, z.strictObject({ token: z.string().trim() }), async ({ s, u }, b) => {
+    route("POST", path, role, z.strictObject({
+      token: z.string().trim(),
+      kiosk: z.boolean().optional(),
+    }), async ({ s, u }, b) => {
       const payload = verifyCheckin(b.token);
       // Match the lock order used by cancellation and manual attendance.
       const session = await s.one(
-        `select a.id, a.actual_teacher_id, a.starts_at, a.ends_at, k.name as course_name
+        `select a.id, a.actual_teacher_id, a.starts_at, a.ends_at,
+                k.name as course_name, r.name as room_name, t.name as teacher_name
          from class_sessions a join courses k on k.id=a.course_id
+         join teachers t on t.id=a.actual_teacher_id
+         left join rooms r on r.id=a.room_id
          where a.id=$1 and a.status='PUBLISHED' for update of a`,
         payload.sid,
       );
@@ -108,7 +163,7 @@ function checkinRoutes(route: Route) {
       );
       const now = Date.now();
       if (payload.exp <= Math.floor(now / 1000)) checkinFailure("CHECKIN_TOKEN_EXPIRED");
-      if (now < session.starts_at.getTime() - 45 * 60000) checkinFailure("CHECKIN_TOO_EARLY", 409);
+      if (now < session.starts_at.getTime() - checkinLeadMinutes * 60000) checkinFailure("CHECKIN_TOO_EARLY", 409);
       if (now > session.ends_at.getTime()) checkinFailure("SESSION_ENDED", 409);
       const attendance = await s.maybe("select status from attendance_records where booking_id=$1", payload.bid);
       const already_checked_in = attendance?.status === "ATTENDED";
@@ -120,13 +175,62 @@ function checkinRoutes(route: Route) {
           payload.bid, u.id,
         );
       }
-      return {
+      const masked_name = maskStudentName(student.student_name);
+      const result = {
         checked_in: true, already_checked_in, booking_id: payload.bid, session_id: session.id,
-        ...student, course_name: session.course_name, starts_at: session.starts_at,
-        ends_at: session.ends_at,
+        course_name: session.course_name, room_name: session.room_name ?? null,
+        teacher_name: session.teacher_name, starts_at: session.starts_at,
+        ends_at: session.ends_at, masked_name,
       };
+      if (role === "ADMIN" && b.kiosk === true) {
+        return { ...result, kiosk: true, student_name: masked_name, health_note: null, is_first_visit: false };
+      }
+      return { ...result, ...student };
     });
   }
+
+  route("GET", "/admin/checkin/today", "ADMIN", empty, async ({ s }) => {
+    const board = await s.one(`with checkin_clock as (
+      select clock_timestamp() as now
+    ), today as (
+      select now,(now at time zone 'Asia/Taipei')::date as taipei_date from checkin_clock
+    ), bounds as (
+      select *,taipei_date::timestamp at time zone 'Asia/Taipei' as day_start,
+        (taipei_date+1)::timestamp at time zone 'Asia/Taipei' as day_end
+      from today
+    ), sessions as (
+      select a.id,c.name as course_name,a.special_title,t.name as teacher_name,
+        r.name as room_name,a.starts_at,a.ends_at,a.status,a.capacity,a.booked_count,
+        (select count(*)::int from bookings b
+         join attendance_records ar on ar.booking_id=b.id and ar.status='ATTENDED'
+         where b.session_id=a.id and b.status in ('CONFIRMED','ATTENDED')) as checked_in_count,
+        a.status='PUBLISHED' and d.now between a.starts_at-make_interval(mins => $1) and a.ends_at as window_open
+      from bounds d cross join class_sessions a
+      join courses c on c.id=a.course_id join teachers t on t.id=a.actual_teacher_id
+      left join rooms r on r.id=a.room_id
+      where a.status<>'CANCELLED' and a.starts_at>=d.day_start and a.starts_at<d.day_end
+    ), recent as (
+      select b.id as booking_id,a.id as session_id,c.name as course_name,
+        r.name as room_name,st.name as student_name,st.member_no,ar.created_at as checked_at
+      from bounds d cross join attendance_records ar
+      join bookings b on b.id=ar.booking_id join class_sessions a on a.id=b.session_id
+      join courses c on c.id=a.course_id join students st on st.id=b.student_id
+      left join rooms r on r.id=a.room_id
+      where ar.status='ATTENDED' and b.status in ('CONFIRMED','ATTENDED')
+        and a.status<>'CANCELLED' and ar.created_at>=d.day_start and ar.created_at<d.day_end
+      order by ar.created_at desc,b.id desc limit 15
+    )
+    select taipei_date,
+      coalesce((select json_agg(s order by s.starts_at,s.id) from sessions s),'[]'::json) as sessions,
+      coalesce((select json_agg(r order by r.checked_at desc,r.booking_id desc) from recent r),'[]'::json) as recent_checkins
+    from bounds`, checkinLeadMinutes);
+    return {
+      ...board,
+      recent_checkins: board.recent_checkins.map((row: { student_name: string }) => ({
+        ...row, masked_name: maskStudentName(row.student_name),
+      })),
+    };
+  });
 }
 function taipeiTime(date: Date) {
   return new Intl.DateTimeFormat("sv-SE", {

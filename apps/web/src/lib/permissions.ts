@@ -21,7 +21,7 @@ export function canManage(roles: readonly string[], path: string, write = false,
 }
 
 const pageRoutes: Record<string, string[]> = {
-  settings: ['/admin/settings'], overview: ['/admin/dashboard/summary'], schedule: ['/admin/sessions'], programs: ['/admin/cohorts'],
+  checkin: ['/admin/checkin/today'], settings: ['/admin/settings'], overview: ['/admin/dashboard/summary'], schedule: ['/admin/sessions'], programs: ['/admin/cohorts'],
   people: ['/admin/students', '/admin/users', '/admin/claims'], cards: ['/admin/cards'], orders: ['/admin/orders'],
   payroll: ['/admin/pay-rules'], accounting: ['/admin/accounting', '/admin/audit-logs'],
   erp: ['/admin/erp'], engagement: ['/admin/announcements', '/admin/line/status', '/admin/notifications'], migration: ['/admin/parallel'],

@@ -25,6 +25,7 @@ const actions = [
   { key: 'failed_notifications', name: 'LINE 推播失敗', permission: '/admin/notifications', to: '/admin/engagement?tab=line' },
 ]
 const quickActions = [
+  ['報到看板','/admin/checkin','/admin/checkin/today','GET'],
   ['現場掃碼報到','/admin/schedule?action=checkin','/admin/checkin/scan','POST'],
   ['代客預約','/admin/schedule?tab=list','/admin/bookings','POST'],
   ['現場代建單','/admin/orders?action=counter','/admin/orders','POST'],

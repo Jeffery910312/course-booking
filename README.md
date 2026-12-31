@@ -1,4 +1,4 @@
-# 課程預約與教室營運管理系統（Course Booking v0.6.0）
+# 課程預約與教室營運管理系統（Course Booking v0.6.1）
 
 以 **帳務安全（P0）** 為核心設計的本地優先課程預約系統，整合：
 - **點數制課程、效期課卡、結轉與學員轉讓**（整數 100 單位制支援 0.5 半點、FEFO 跨卡扣點、餘數精準分攤零誤差、三種效期起算與上課日檢核、課卡結轉 `ROLLOVER` 與學員轉讓 `TRANSFER` 全程預收款價值守恆且不重複認列收入）
@@ -14,6 +14,14 @@
 - **Mobile-first Vue 3 PWA + 自動深色模式 + 本地常駐運維包**（跟隨系統／淺色／深色切換、Safari 完整相容、WinSW 開機常駐 XML、Cloudflare Tunnel 腳本、AES-256-GCM 加密備份與隔離還原驗證腳本）
 
 ---
+
+## v0.6.1 現場報到
+
+- **SUNMI NS010 精簡報到 QR**。新版 `cb2.` 權杖縮短為 97 字元，降低桌面掃碼盒讀取的 QR 密度，原有 `cb1.` 權杖仍可使用。
+- **櫃檯連掃與全螢幕自助報到**。櫃檯連掃保留輸入焦點。門口看板提供報到音效、遮罩姓名與今日場次進度，伺服器遮蔽傷病備註。
+- 設備選型、Enter 後綴與擺放動線見[現場 QR 掃碼報到設備與自助看板](docs/operations.md#現場-qr-掃碼報到設備與自助看板)。
+
+v0.6.1 發版驗證使用 PostgreSQL **18.7**，**16 檔、79 項實庫測試全數通過**。
 
 ## v0.6.0 商用功能
 
@@ -84,7 +92,7 @@ npm.cmd run dev
 |---|---|
 | `npm.cmd run dev` | 啟動內嵌 PostgreSQL + Migration + 初次 Seed + API（含已建置前端） |
 | `npm.cmd run start` | 啟動 API（不執行 Seed） |
-| `npm.cmd run test` | 啟動獨立臨時 PostgreSQL，執行 15 檔、76 項實庫整合測試 |
+| `npm.cmd run test` | 啟動獨立臨時 PostgreSQL 並執行實庫整合測試 |
 | `npm.cmd run typecheck` | 檢查後端、共享套件與測試的嚴格 TypeScript 型別 |
 | `npm.cmd run web:dev` | 啟動前端 Vite 開發伺服器（自動 Proxy `/api`、`/health` 至 `127.0.0.1:3000`） |
 | `npm.cmd run web:typecheck` | 前端 `vue-tsc --noEmit` 嚴格型別檢查 |

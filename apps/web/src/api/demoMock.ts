@@ -126,7 +126,7 @@ export function resetDemo() {
   full.cancel_hours = 0
   insert('teacher-courses', { teacher_id: t3.id, course_id: full.course_id })
   for (let weekday = 0; weekday < 7; weekday++) insert('availability', { teacher_id: t3.id, weekday, start_minute: 540, end_minute: 1200, active: true })
-  const forCheckin = createSession('現場報到示範課', 'GROUP', '100', new Date(Date.now() + 5 * 60000).toISOString(), 8, room, t.id)
+  const forCheckin = createSession('現場報到示範課', 'GROUP', '100', new Date(Date.now() + (day(offset(5 / 1440)) === day() ? 5 : -1) * 60000).toISOString(), 8, room, t.id)
   confirmBooking(s.id, forCheckin, [fresh], false).demo_checkin = true
   const dormant = newCard(s2.id, { ...plan, name: '凍結展延示範課卡', grant_points: '600', price_minor: '240000' })
   freezeDemoCard(dormant, 14, '示範休課期間', adminAcc.id)
@@ -2921,19 +2921,24 @@ function newDemoCheckin(booking: Row) {
   const expires = Date.now() + 300000
   const codes = table('checkin-codes')
   tables['checkin-codes'] = codes.filter(item => item.expires > Date.now() - DAY)
-  const entry = insert('checkin-codes', { booking_id: booking.id, expires, token: 'demo.' + uuid() })
-  return { token: entry.token, booking_id: booking.id, session_id: session.id, starts_at: session.starts_at,
+  // Opaque, randomly generated demo codes are checked only against the in-memory table.
+  const sample = (length: number) => btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(length))))
+    .replaceAll('+','-').replaceAll('/','_').replace(/=+$/,'')
+  const entry = insert('checkin-codes', { booking_id: booking.id, expires, token: 'cb1.' + sample(145) + '.' + sample(32),
+    compact_token: 'cb2.' + sample(52) + '.' + sample(16) })
+  return { token: entry.token, compact_token:entry.compact_token, booking_id: booking.id, session_id: session.id, starts_at: session.starts_at,
     ends_at: session.ends_at, expires_at: new Date(expires).toISOString(), ttl_seconds: 300 }
 }
 export function demoCheckinToken(): string {
   const account = table('accounts').find(item => item.id === loginId)
   if (!account || !(account.roles.includes('TEACHER') || canManage(account.roles, '/admin/checkin/scan', true))) return forbidden()
   const booking = table('bookings').find(item => item.demo_checkin === true)
-  return booking ? newDemoCheckin(booking).token : missing()
+  return booking ? newDemoCheckin(booking).compact_token : missing()
 }
 read('/me/bookings/:id/checkin-qr', st, ctx => newDemoCheckin(belongs(row('bookings', ctx.args[0]), 'student_id', student(ctx))))
 function scanDemoCheckin(ctx: Context, teacherOnly: boolean) {
-  const token = table('checkin-codes').find(item => item.token === text(ctx.body.token).trim())
+  const code = text(ctx.body.token).trim()
+  const token = table('checkin-codes').find(item => item.token === code || item.compact_token === code)
   if (!token) throw new DemoError(400, 'INVALID_CHECKIN_TOKEN')
   if (token.expires <= Date.now()) throw new DemoError(400, 'CHECKIN_TOKEN_EXPIRED')
   const booking = row('bookings', token.booking_id)
@@ -2944,12 +2949,40 @@ function scanDemoCheckin(ctx: Context, teacherOnly: boolean) {
   if (Date.now() > date(session.ends_at)) throw new DemoError(409, 'SESSION_ENDED')
   const pupil = row('students', booking.student_id)
   const already_checked_in = booking.attendance_status === 'ATTENDED'
+  if (!already_checked_in) booking.checked_at = clock()
   booking.attendance_status = 'ATTENDED'
   const is_first_visit = !only('bookings', 'student_id', pupil.id).some(item => item.status === 'ATTENDED' && date(item.starts_at) < date(booking.starts_at))
-  return { checked_in: true, already_checked_in, booking_id: booking.id, session_id: session.id, student_id: pupil.id,
-    student_name: pupil.name, member_no: pupil.member_no ?? null, health_note: pupil.health_note ?? '', is_first_visit,
-    course_name: sessionInfo(session).name, starts_at: session.starts_at, ends_at: session.ends_at }
+  const info = sessionInfo(session)
+  const masked_name = demoMaskName(pupil.name)
+  const result = { checked_in:true, already_checked_in, booking_id:booking.id, session_id:session.id,
+    course_name:info.name, room_name:info.room_name, teacher_name:info.teacher_name, masked_name, starts_at:session.starts_at, ends_at:session.ends_at }
+  if (!teacherOnly && ctx.body.kiosk === true) return { ...result, kiosk:true, student_name:masked_name, health_note:null, is_first_visit:false }
+  return { ...result, student_id:pupil.id, student_name:pupil.name, member_no:pupil.member_no ?? null, health_note:pupil.health_note ?? '', is_first_visit }
 }
+function demoMaskName(value: string) {
+  const chars = [...value.trim()]
+  if (chars.length < 2) return chars.join('')
+  return chars.length === 2 ? chars[0] + '○' : chars[0] + '○'.repeat(chars.length - 2) + chars.at(-1)
+}
+read('/admin/checkin/today', admin, () => {
+  const today = day()
+  const attended = table('bookings').filter(item => ['CONFIRMED','ATTENDED'].includes(item.status) && (item.attendance_status === 'ATTENDED' || item.status === 'ATTENDED'))
+  const sessions = table('sessions').filter(item => item.status !== 'CANCELLED' && day(item.starts_at) === today).sort((a,b) => date(a.starts_at) - date(b.starts_at)).map(item => {
+    const info = sessionInfo(item)
+    return { id:item.id, course_name:info.name, special_title:item.special_title ?? null, teacher_name:info.teacher_name, room_name:info.room_name,
+      starts_at:item.starts_at, ends_at:item.ends_at, status:item.status, capacity:info.capacity, booked_count:info.booked_count,
+      checked_in_count:attended.filter(booking => booking.session_id === item.id).length,
+      window_open:item.status === 'PUBLISHED' && Date.now() >= date(item.starts_at) - 45*60000 && Date.now() <= date(item.ends_at) }
+  })
+  const recent_checkins = attended.filter(item => item.checked_at && day(item.checked_at) === today && row('sessions', item.session_id).status !== 'CANCELLED')
+    .sort((a,b) => date(b.checked_at) - date(a.checked_at)).slice(0,15).map(item => {
+      const info = sessionInfo(row('sessions',item.session_id))
+      const pupil = row('students',item.student_id)
+      return { booking_id:item.id, session_id:item.session_id, course_name:info.name, room_name:info.room_name, student_name:pupil.name,
+        member_no:pupil.member_no ?? null, masked_name:demoMaskName(pupil.name), checked_at:item.checked_at }
+    })
+  return { taipei_date:today, sessions, recent_checkins }
+})
 post('/admin/checkin/scan', admin, ctx => scanDemoCheckin(ctx, false))
 post('/teachers/me/checkin/scan', te, ctx => scanDemoCheckin(ctx, true))
 

@@ -24,14 +24,14 @@ function refresh() {
   copied.value = false
   return run(async () => {
     const fresh = await get<CheckinCode>('/me/bookings/' + props.id + '/checkin-qr')
-    qr.value = await QRCode.toDataURL(fresh.token, { width: 276, margin: 4, color: { dark: '#000000', light: '#ffffff' } })
+    qr.value = await QRCode.toDataURL(fresh.compact_token || fresh.token, { errorCorrectionLevel: 'M', width: 276, margin: 4, color: { dark: '#000000', light: '#ffffff' } })
     now.value = Date.now()
     data.value = fresh
   })
 }
 async function copy() {
   if (!data.value || !remaining.value) return
-  try { await navigator.clipboard.writeText(data.value.token); copied.value = true }
+  try { await navigator.clipboard.writeText(data.value.compact_token || data.value.token); copied.value = true }
   catch { error.value = '無法使用剪貼簿，請選取下方報到碼複製。' }
 }
 onMounted(refresh)
@@ -45,7 +45,7 @@ onMounted(refresh)
       <template v-if="remaining">
         <img class="qr-code" :src="qr" alt="現場報到 QR Code" width="276" height="276" />
         <p>有效倒數 {{ Math.floor(remaining / 60) }}:{{ String(remaining % 60).padStart(2, '0') }}</p>
-        <details><summary>顯示報到碼字串</summary><label>報到碼<input :value="data.token" readonly @focus="($event.target as HTMLInputElement).select()" /></label></details>
+        <details><summary>顯示報到碼字串</summary><label>報到碼<input :value="data.compact_token || data.token" readonly @focus="($event.target as HTMLInputElement).select()" /></label></details>
       </template>
       <p v-else class="message warning">報到碼已到期，請重新整理 QR。</p>
     </template>
