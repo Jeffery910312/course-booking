@@ -1,6 +1,6 @@
 export const managementRoles = ['ADMIN','OPS_ADMIN','FINANCE_ADMIN','SYSTEM_ADMIN'] as const
 export const roleCodes = [...managementRoles, 'TEACHER', 'STUDENT'] as const
-export type WebRole = typeof roleCodes[number]
+export type WebRole = typeof roleCodes[number] | 'KIOSK'
 
 export const isAdmin = (roles: readonly string[] = []) => managementRoles.some(role => roles.includes(role))
 const operations = new Set('courses analytics checkin teacher-courses bookings waitlist dependents rooms sessions session-series cohorts special-classes students teachers availability time-offs price-rules announcements claims notifications'.split(' '))

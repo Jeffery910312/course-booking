@@ -7,6 +7,8 @@
 3. 在 Cloudflare 加入自有網域並確認 DNS 已生效。從 Cloudflare Dashboard 的 **Networking → Tunnels** 建立 remotely managed Tunnel，選 Windows 取得 token。到該 Tunnel 的 **Routes → Add route → Published application**，填入 `booking.example.com`，服務網址填 `http://127.0.0.1:3000`。此路由由 Cloudflare 管理。[Cloudflare Dashboard 設定](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/get-started/create-remote-tunnel/)
 4. 安裝 `cloudflared.exe`。先用手機行動網路測試固定 HTTPS 網址、登入和預約，再把 Tunnel 裝成服務。光世代浮動 IP 由主機出站連線處理，路由器保留零 Port Forwarding，Windows 防火牆保留既有入站限制。若有出站限制，依官方清單放行 Cloudflare TCP／UDP 7844 與必要 DNS 查詢。[Cloudflare Tunnel 設定](https://developers.cloudflare.com/tunnel/get-started/) · [防火牆需求](https://developers.cloudflare.com/tunnel/configuration/)
 
+正式站由同機 `cloudflared` 反向代理時，API 預設僅於直接連線來自 loopback（`127.0.0.1`／`::1`）時採信 `CF-Connecting-IP` 與 `X-Forwarded-For`，可明確設 `TRUST_PROXY=true` 後重啟 API 並從外網登入核對稽核來源 IP。非同機反代或直接對外提供服務時，務必明確設 `TRUST_PROXY=false`（完全停用代理標頭採信，包含 loopback）並限制原站存取。
+
 暫時試用時，請用測試資料啟動本機網站，再從 PowerShell 執行下列指令。手機開啟終端機列出的 `https://*.trycloudflare.com`，結束測試按 Ctrl+C。[Cloudflare Quick Tunnels](https://developers.cloudflare.com/tunnel/get-started/quick-tunnels/)
 
 ```powershell
@@ -65,9 +67,11 @@ powercfg.exe /hibernate off
 | 模式 | 擺放與操作 |
 |---|---|
 | 櫃檯朝內連掃 | 將螢幕朝向工作人員。確認一筆報到完成後仍可直接掃下一筆。姓名、會員編號、首訪及傷病備註僅供工作人員使用。 |
-| 門口朝外全螢幕自助看板 | 由工作人員登入後選擇自助模式，全螢幕面向排隊動線。掃碼送出 `kiosk: true` 時，伺服器只回遮罩姓名，傷病備註為 `null`，且省略會員編號與學員 ID。以報到結果及音效引導學員離開掃碼區，遇到失敗或需人工協助時轉往櫃檯。 |
+| 門口朝外全螢幕自助看板 | 工作人員按「啟動自助報到看板」，確認鎖定後再將螢幕朝外。以遮罩姓名和音效提示結果，失敗時轉往櫃檯。 |
 
-門口裝置建議使用專用的 `OPS_ADMIN` 帳號，搭配裝置的應用程式鎖定功能，避免學員退出全螢幕後操作後台。今日進度端點的最近報到資料含真實姓名及會員編號，上線前應確認朝外畫面只顯示遮罩姓名與場次進度，且無法切回顯示敏感欄位的櫃檯畫面。閉店後鎖定裝置或登出。報到時間窗與回應欄位見[API 合約](api-contract.md#現場-qr-code-安全報到)。
+1. **開店**。使用專用瀏覽器設定檔和 OPS_ADMIN 帳號，關閉其他後台分頁及自動填入密碼，開啟裝置的應用程式鎖定。啟動看板會作廢本次管理員 Cookie，換發有效 24 小時的獨立 `KIOSK` 工作階段。單純進入全螢幕或掃碼帶 `kiosk:true` 都無法鎖住後台。
+2. **朝外前驗收**。重新整理仍應維持鎖定，離開全螢幕也不能存取名冊。掃測試碼確認只有遮罩姓名，無健康備註、頭像或會員編號。最近報到清單也只含遮罩姓名和報到資訊。若見真名，立即將螢幕轉向櫃檯並停止自助服務。
+3. **交班與閉店**。螢幕轉回朝內再退出。輸入啟動者密碼，或由另一位有效的 ADMIN／OPS_ADMIN 填入自己的 Email 與密碼。驗證失敗維持鎖定，成功後以驗證者身分恢復後台。閉店可直接登出並鎖定裝置。逾期或登出後須重新登入並啟動看板。詳見 [Kiosk API 合約](api-contract.md#kiosk-獨立限權工作階段)。
 
 ## 每日備份與每月還原演練
 
@@ -109,6 +113,14 @@ node --env-file=C:\ProgramData\CourseBooking\backup.env scripts/restore-verify.m
 2. 維護時暫停對外流量，依下節凍結來源寫入。現有資料庫使用停寫後的最後一致快照，確認備份和列數，再由 DBA 使用相容 PostgreSQL 工具，把資料匯入空的目標資料庫。演練腳本的 `--restore` 會還原到臨時庫，正式移轉由 DBA 使用已核對的匯出檔操作。若使用未加密的移轉匯出檔，僅存於受限、加密磁碟並於移轉完成後清理。來源是內嵌庫時可先維持 API／PostgreSQL 運行直到匯出完成，再停 API。
 3. 核對關鍵表列數及帳務健檢。用移轉管理帳號連到目標執行 `npm.cmd run migrate`，完成權限配置後，在 API 的 `.env` 設定目標 `DATABASE_URL`，例如 `postgresql://booking_app:<密碼>@db.example.com:5432/booking?sslmode=verify-full&sslrootcert=C%3A%2FDatabase%2Froot.crt`。密碼有保留字元時須做 URL 編碼。正式使用 `NODE_ENV=production`，並同步調整備份排程的連線與權限。
 4. 在目標資料庫升級租約 epoch、啟動 API 並驗證 `/health/ready` 與 `/health/writer`，再恢復 Tunnel、以授權帳號做功能驗證。保留來源停寫。如果新庫已接受寫入，回切前須先同步新增資料並重新核對。
+
+## 寫入租約監控
+
+將 API 標準錯誤日誌接入監控，依 JSON 欄位 `event=write_lease_renew_zero_rows` 告警並附上 `node`、`epoch`。事件表示本次續租未更新任何資料列，服務本身只寫日誌，須另設通知。計畫交接時舊站可能出現此事件，正式寫入站出現時立即處理。
+
+1. 從站內檢查 `/health/writer` 及 `/health/ready` 的 `writer` 值。僅有 ready HTTP 200 無法證明可寫。若不可寫，暫停收款與寫入操作，先核對已送出交易的結果。
+2. 以授權帳號讀取 `GET /api/v1/ops/status`，核對 `NODE_ID`、`LEASE_EPOCH` 與租約的 `holder_node_id`、`epoch`、`state`、`lease_until`。未確認唯一寫入站前，勿強制搶回租約。
+3. 依下節程序確認交接或恢復寫入，待 writer 回 200 且租期持續延長才解除告警。
 
 ## 雙站 Write Lease 交接
 

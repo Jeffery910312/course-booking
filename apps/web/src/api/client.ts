@@ -3,6 +3,18 @@ import type { WebSession } from './types'
 import { needsReauth } from './financeRoutes'
 
 const messages: Record<string, string> = {
+  MIXED_REFUND_SOURCE: '兩張課卡的付款來源不一致，無法結轉。請由財務人員核對退款來源。',
+  PRICE_CHANGED: '方案價格或折扣已變動，請重新試算確認金額後再收款',
+  ATTENDANCE_CHANGED: '點名名單已被其他人更新，請重新載入並核對後再完課。',
+  KIOSK_LOCKED: '目前為自助報到模式，請先驗證工作人員身分。',
+  INVALID_KIOSK_CREDENTIALS: '工作人員信箱或密碼不正確，請重新輸入。',
+  CARD_EXPIRED: '課卡已過期，請先確認課卡效期。',
+  REFUND_REVIEW_REQUIRED: '訂單待退費審查，請先確認是否已入帳。',
+  ORDER_NOT_IN_REFUND_REVIEW: '訂單已不在待退費審查中，請更新清單。',
+  RESERVED_POINTS: '課卡仍有預約保留點數，請先處理相關預約。',
+  CARD_INACTIVE: '課卡目前未生效或已停用。',
+  EMPTY_CARD: '課卡已無剩餘點數。',
+  CARD_NOT_FROZEN: '課卡目前未凍結，請重新整理。',
   ORDER_NOT_FULFILLED: '訂單完成核帳後即可查看收據。',
   CUSTOM_THEME_COLOR_REQUIRED: '自訂主題需要有效的主色。',
   REGISTRATION_DISABLED: '教室目前未開放自助註冊，請洽櫃檯。',
@@ -77,7 +89,11 @@ type WriteMethod = Exclude<Method, 'GET'>
 type Prompt = (message?: string) => Promise<string | null>
 export const maintenance = ref(false)
 let csrfToken: string | undefined
-let sessionUserId: string | undefined
+let sessionIdentity = ''
+let revision = 0
+export function identityKey(user?: WebSession['user']) {
+  return user ? JSON.stringify([user.id, !!user.kiosk_mode, [...user.roles].sort()]) : ''
+}
 let prompt: Prompt | undefined
 let sessionLost: (() => void) | undefined
 let sessionChanged: ((session: WebSession) => void) | undefined
@@ -89,10 +105,14 @@ export function configureClient(options: { reauth: Prompt; onUnauthorized: () =>
   sessionLost = options.onUnauthorized
   sessionChanged = options.onSessionChanged
 }
-export function setSession(token?: string, userId?: string) {
+export function setSession(token?: string, user?: WebSession['user']) {
+  const next = identityKey(user)
+  if (next !== sessionIdentity || !user) {
+    revision++
+    operations.clear()
+  }
   csrfToken = token
-  sessionUserId = userId
-  operations.clear()
+  sessionIdentity = next
 }
 
 function operationKey() {
@@ -105,7 +125,8 @@ function operationKey() {
   return [hex.slice(0, 8), hex.slice(8, 12), hex.slice(12, 16), hex.slice(16, 20), hex.slice(20)].join('-')
 }
 
-async function request<T>(path: string, method: Method, body?: string, key?: string, password?: string): Promise<T> {
+async function request<T>(path: string, method: Method, body?: string, key?: string, password?: string, receive?: (headers: Headers) => void): Promise<T> {
+  const started = revision
   const url = path.startsWith('/health/') ? path : '/api/v1' + path
   const headers = new Headers({ Accept: 'application/json' })
   if (method !== 'GET') {
@@ -122,7 +143,7 @@ async function request<T>(path: string, method: Method, body?: string, key?: str
   let response: Response
   try {
     response = import.meta.env.VITE_DEMO_MODE === 'true'
-      ? (await import('./demoMock')).demoRequest(path, method, headers, body)
+      ? await (await import('./demoMock')).demoRequest(path, method, headers, body)
       : await fetch(url, {
       method, headers, body, credentials: 'include', cache: 'no-store',
       signal: AbortSignal.timeout(45_000),
@@ -130,8 +151,10 @@ async function request<T>(path: string, method: Method, body?: string, key?: str
   } catch {
     throw new RequestError('NETWORK', 0)
   }
+  if (started !== revision && !path.startsWith('/public/')) throw new RequestError('CANCELLED', 0)
   if (path.startsWith('/health/') && response.status === 503) return await response.json() as T
   if (response.ok) {
+    receive?.(response.headers)
     try {
       return await response.json() as T
     } catch {
@@ -143,11 +166,22 @@ async function request<T>(path: string, method: Method, body?: string, key?: str
     throw new RequestError('INVALID_PASSWORD', 401)
   }
   if (error.error === 'FENCED') maintenance.value = true
-  if (response.status === 401 && path !== '/me' && !path.startsWith('/auth/')) sessionLost?.()
+  if (error.error === 'INVALID_KIOSK_CREDENTIALS' || error.message === 'INVALID_KIOSK_CREDENTIALS') throw new RequestError('INVALID_KIOSK_CREDENTIALS', response.status)
+  if (error.error === 'KIOSK_LOCKED' && path !== '/me') {
+    const fresh = await get<WebSession>('/me')
+    if (started === revision) sessionChanged?.(fresh)
+  }
+  if (response.status === 401 && path !== '/me' && !path.endsWith('/kiosk/exit') && !path.startsWith('/auth/')) sessionLost?.()
   throw new RequestError(error.error ?? 'INTERNAL', response.status, error.message)
 }
 
 export const get = <T>(path: string) => request<T>(path, 'GET')
+
+export async function getWithHeaders<T>(path: string) {
+  let headers = new Headers()
+  const data = await request<T>(path, 'GET', undefined, undefined, undefined, value => { headers = value })
+  return { data, headers }
+}
 
 export async function resetPreview() {
   if (import.meta.env.VITE_DEMO_MODE === 'true') {
@@ -164,6 +198,7 @@ export async function previewCsv(kind: string) {
 }
 
 async function execute<T>(path: string, method: WriteMethod, body: string, key?: string): Promise<T> {
+  const started = revision
   const requiresPassword = needsReauth(method, path, JSON.parse(body))
   let passwordMessage: string | undefined
   let csrfRefreshed = false
@@ -175,6 +210,7 @@ async function execute<T>(path: string, method: WriteMethod, body: string, key?:
       password = entered
     }
     try {
+      if (started !== revision) throw new RequestError('CANCELLED', 0)
       return await request<T>(path, method, body, key, password)
     } catch (error) {
       if (error instanceof RequestError && error.code === 'REAUTH' && requiresPassword) {
@@ -183,12 +219,12 @@ async function execute<T>(path: string, method: WriteMethod, body: string, key?:
       }
       if (error instanceof RequestError && error.code === 'CSRF' && !csrfRefreshed) {
         const fresh = await get<WebSession>('/me')
-        if (sessionUserId && fresh.user.id !== sessionUserId) {
+        if (started !== revision) throw new RequestError('CANCELLED', 0)
+        if (sessionIdentity !== identityKey(fresh.user)) {
           sessionChanged?.(fresh)
           throw new RequestError('CONFLICT', 409, '登入帳號已變更，請重新確認操作。')
         }
         csrfToken = fresh.csrfToken
-        sessionUserId = fresh.user.id
         csrfRefreshed = true
         continue
       }
@@ -201,6 +237,7 @@ async function execute<T>(path: string, method: WriteMethod, body: string, key?:
 
 export function write<T = unknown>(path: string, body: object = {}, method: WriteMethod = 'POST'): Promise<T> {
   const payload = JSON.stringify(body)
+  if (path.startsWith('/admin/checkin/kiosk/')) return execute<T>(path, method, payload, operationKey())
   if (path.startsWith('/auth/')) return execute<T>(path, method, payload)
   const fingerprint = JSON.stringify([method, path, payload])
   const operation: Operation = operations.get(fingerprint) ?? { key: operationKey() }

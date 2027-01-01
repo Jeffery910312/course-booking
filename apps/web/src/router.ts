@@ -18,14 +18,17 @@ export const router = createRouter({
     { path: '/:pathMatch(.*)*', redirect: '/' },
   ],
 })
+export function canView(role: unknown, page: unknown) {
+  if (!role) return true
+  if (!user.value) return false
+  if (role === 'ADMIN') return canOpenAdmin(user.value.roles, String(page || 'overview'))
+  return (role === 'STUDENT' || role === 'TEACHER') && user.value.roles.includes(role)
+}
 export function loginDestination(value: unknown) {
   if (typeof value !== 'string' || !value.startsWith('/') || /^[\\/]{2}/.test(value) || value.includes('\\')) return defaultPath()
   const route = router.resolve(value)
   const role = route.meta.role
-  const roles = user.value?.roles ?? []
-  if (role === 'ADMIN' && canOpenAdmin(roles, String(route.params.page || 'overview'))) return route.fullPath
-  if ((role === 'STUDENT' || role === 'TEACHER') && roles.includes(role)) return route.fullPath
-  return defaultPath()
+  return role && canView(role, route.params.page) ? route.fullPath : defaultPath()
 }
 
 // OAuth leaves the document; keep only the validated return route for the callback.
@@ -48,10 +51,10 @@ connectAuth(() => {
 })
 router.beforeEach(async to => {
   await initialize()
+  if (user.value?.kiosk_mode) return to.fullPath === '/admin/checkin' || '/admin/checkin'
   const role = to.meta.role as Role | undefined
   if (role && !user.value) return { path: '/login', query: { redirect: to.fullPath } }
-  if (role === 'ADMIN' && !canOpenAdmin(user.value?.roles ?? [], String(to.params.page || 'overview'))) return defaultPath()
-  if (role && role !== 'ADMIN' && !user.value?.roles.includes(role)) return defaultPath()
+  if (!canView(role, to.params.page)) return defaultPath()
   if (to.path === '/login' && user.value?.roles.length) {
     const line = typeof to.query.line === 'string' ? to.query.line : new URLSearchParams(window.location.search).get('line')
     if (line === 'login_ok') { sessionNotice.value = '已完成 LINE 登入驗證。'; return loginDestination(consumeLineReturn()) }

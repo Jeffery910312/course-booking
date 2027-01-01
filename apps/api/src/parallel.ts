@@ -361,6 +361,9 @@ export function parallel(route: Route) {
        card_stat as (
          select
            count(*) filter (where status in ('ACTIVE', 'PENDING_ACTIVATION'))::bigint as active_cards_count,
+           count(*) filter (where status='FROZEN') as frozen_cards_count,
+           coalesce(sum(balance_points + reserved_points) filter (where status='FROZEN'), 0) as frozen_points,
+           coalesce(sum(available_value_minor + reserved_value_minor) filter (where status='FROZEN'), 0) as frozen_value_minor,
            coalesce(sum(balance_points), 0) as total_available_points,
            coalesce(sum(reserved_points), 0) as total_reserved_points,
            coalesce(sum(available_value_minor + reserved_value_minor), 0) as total_deferred_minor
@@ -377,6 +380,7 @@ export function parallel(route: Route) {
          (current_timestamp at time zone 'Asia/Taipei')::date as taipei_today,
          student_stat.active_students_count,
          card_stat.active_cards_count,
+         card_stat.frozen_cards_count, card_stat.frozen_points, card_stat.frozen_value_minor,
          card_stat.total_available_points,
          card_stat.total_reserved_points,
          card_stat.total_deferred_minor,
@@ -405,6 +409,9 @@ export function parallel(route: Route) {
       live_summary: {
         active_students_count: toCount(live.active_students_count),
         active_cards_count: toCount(live.active_cards_count),
+        frozen_cards_count: toCount(live.frozen_cards_count),
+        frozen_points: toBigInt(live.frozen_points).toString(),
+        frozen_value_minor: toBigInt(live.frozen_value_minor).toString(),
         total_available_points: totalAvailablePoints.toString(),
         total_reserved_points: totalReservedPoints.toString(),
         total_points: totalPoints.toString(),
@@ -438,7 +445,11 @@ export function parallel(route: Route) {
              sum(available_value_minor) as available_value_minor,
              sum(reserved_value_minor) as reserved_value_minor
            from student_cards
-           where status in ('ACTIVE', 'PENDING_ACTIVATION')
+           where status <> 'VOIDED' and (
+             status in ('ACTIVE', 'PENDING_ACTIVATION', 'FROZEN')
+             or balance_points > 0 or reserved_points > 0
+             or available_value_minor > 0 or reserved_value_minor > 0
+           )
            group by student_id
          ),
          ext as (

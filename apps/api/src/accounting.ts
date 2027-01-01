@@ -79,12 +79,20 @@ union select cp.id from coupons cp where cp.redeemed_count<>(select count(*) fro
 union select cr.id from coupon_redemptions cr join orders o on o.id=cr.order_id left join coupon_releases l on l.redemption_id=cr.id
  where (o.status='CANCELLED')<>(l.id is not null) or l.order_id<>o.id or l.coupon_id<>cr.coupon_id or l.student_id<>cr.student_id
 union select p.id from payments p join refund_requests r on r.payment_id=p.id where r.status<>'CANCELLED' group by p.id having sum(r.amount_minor)>p.amount_minor
+union select r.card_id from refund_requests r
+ where r.kind='CARD_REFUND' and r.status<>'CANCELLED'
+ group by r.card_id,r.payment_id
+ having sum(r.amount_minor)>(select coalesce(sum(cps.amount_cap_minor),0)
+   from card_payment_sources cps where cps.card_id=r.card_id and cps.payment_id=r.payment_id)
 union select r.id from refund_requests r join payments p on p.id=r.payment_id join student_cards c on c.id=r.card_id
  left join order_items i on i.id=c.order_item_id left join card_ledger d on d.id=r.id left join refunds f on f.id=r.refund_id
  join orders original on original.id=p.order_id
- where r.order_id is distinct from p.order_id or coalesce(i.order_id,c.root_order_id) is distinct from p.order_id
+ where r.order_id is distinct from p.order_id
  or r.student_id<>c.student_id or original.student_id<>c.student_id
- or (c.origin_transfer_id is not null and (c.root_payment_id is distinct from p.id or c.root_order_id is distinct from p.order_id))
+ or (i.order_id is distinct from p.order_id
+   and (c.root_payment_id is distinct from p.id or c.root_order_id is distinct from p.order_id)
+   and not exists(select from card_payment_sources cps
+     where cps.card_id=c.id and cps.payment_id=p.id and cps.order_id=p.order_id))
  or d.id is null or d.event_type<>'REFUND_DEBIT' or d.card_id<>r.card_id or d.available_points_delta<>-r.points or d.available_value_delta_minor<>-r.amount_minor
  or (r.status='PAID')<>(f.id is not null) or f.payment_id<>p.id or f.amount_minor<>r.amount_minor
 union select id from card_ledger d where event_type='REFUND_DEBIT' and not exists(select from refund_requests where id=d.id and kind='CARD_REFUND')
@@ -185,6 +193,8 @@ async function precheck(s: Sql, ref: string) {
     "uncompleted_sessions",
     "unsettled_bookings",
     "missing_pay_snapshots",
+    "unmatched_bank_entries",
+    "needs_refund_review_orders",
     "unconfirmed_payroll_runs",
     "pending_refunds",
   ].filter((key) => row[key] > 0);

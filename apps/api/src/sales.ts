@@ -110,12 +110,18 @@ async function cancelOrder(c: Ctx, admin: boolean, reason: string) {
     admin,
     u.student_id,
   );
+  ensure(!old.needs_refund_review, "REFUND_REVIEW_REQUIRED");
   ensure(
     old.status === "PENDING_PAYMENT" ||
       (admin && old.status === "PENDING_REVIEW"),
     "ORDER_NOT_CANCELLABLE",
   );
   c.before = old;
+  return finishCancellation(s, ref, reason);
+}
+
+// Caller has locked the order and validated the requested disposition.
+async function finishCancellation(s: Sql, ref: string, reason: string) {
   const o = await s.one(
     "update orders set status='CANCELLED',needs_refund_review=false,cancelled_at=clock_timestamp(),cancel_reason=$2 where id=$1 returning *",
     ref,
@@ -126,9 +132,9 @@ async function cancelOrder(c: Ctx, admin: boolean, reason: string) {
     ref,
   );
   if (o.coupon_id)
-    await s.one(
+    await s.rows(
       `insert into coupon_releases(redemption_id,order_id,coupon_id,student_id,reason)
- select id,order_id,coupon_id,student_id,$2 from coupon_redemptions where order_id=$1 returning id`,
+ select id,order_id,coupon_id,student_id,$2 from active_coupon_redemptions where order_id=$1`,
       ref,
       reason,
     );
@@ -510,6 +516,28 @@ export function sales(route: Route) {
     z.strictObject({ reason: str }),
     (c, b) => cancelOrder(c, true, b.reason),
   );
+  route(
+    "POST",
+    "/admin/orders/:id/resolve-refund-review",
+    "FINANCE",
+    z.strictObject({ resolution: z.enum(["CONFIRMED_UNPAID"]), reason: str }),
+    async (c, b) => {
+      const old = await c.s.one(
+        "select * from orders where id=$1 for update",
+        c.ref,
+      );
+      ensure(
+        old.status === "PENDING_REVIEW" && old.needs_refund_review,
+        "ORDER_NOT_IN_REFUND_REVIEW",
+      );
+      c.before = old;
+      return finishCancellation(
+        c.s,
+        c.ref,
+        "REFUND_REVIEW_" + b.resolution + ": " + b.reason,
+      );
+    },
+  );
   route("POST", "/orders", "STUDENT", orderInput, createOrder);
   const counterInput = orderInput.extend({ student_id: id });
   const counterOrder = counterInput.extend({ reason: str });
@@ -534,22 +562,38 @@ export function sales(route: Route) {
     "POST",
     "/admin/orders/cash-checkout",
     "FINANCE",
-    counterOrder.extend({ reference: str }),
+    counterOrder.extend({
+      reference: str,
+      expected_total_minor: pos.optional(),
+    }),
     async (c, b) => {
       await lockBank(c.s);
       const o = await createOrder(await forStudent(c, b.student_id), b);
-      return settle(c, o.id, "cash:" + b.reference);
+      if (b.expected_total_minor !== undefined)
+        ensure(
+          BigInt(o.total_minor) === BigInt(b.expected_total_minor),
+          "PRICE_CHANGED",
+        );
+      return {
+        ...(await settle(c, o.id, "cash:" + b.reference)),
+        total_minor: o.total_minor,
+      };
     },
   );
   route("GET", "/me/orders", "STUDENT", empty, async ({ s, u }) =>
     s.rows(
-      "select o.*,i.plan_snapshot->>'name' plan_name from orders o join order_items i on i.order_id=o.id where o.student_id=$1 order by o.created_at desc",
+      `select o.*,i.plan_snapshot->>'name' plan_name,pay.method payment_method,pay.amount_minor paid_amount_minor
+       from orders o join order_items i on i.order_id=o.id left join payments pay on pay.order_id=o.id
+       where o.student_id=$1 order by o.created_at desc`,
       u.student_id,
     ),
   );
   route("GET", "/admin/orders", "ADMIN", empty, async ({ s }) =>
     s.rows(
-      "select o.*,i.plan_snapshot->>'name' plan_name,st.name student_name,st.member_no,u.email student_email from orders o join order_items i on i.order_id=o.id join students st on st.id=o.student_id join users u on u.id=st.user_id order by o.created_at desc",
+      `select o.*,i.plan_snapshot->>'name' plan_name,st.name student_name,st.member_no,u.email student_email,
+       pay.method payment_method,pay.amount_minor paid_amount_minor
+       from orders o join order_items i on i.order_id=o.id join students st on st.id=o.student_id
+       join users u on u.id=st.user_id left join payments pay on pay.order_id=o.id order by o.created_at desc`,
     ),
   );
   route(
@@ -583,6 +627,8 @@ export function sales(route: Route) {
     const a = bank() ?? fail("INVALID", 400, "Bank not configured");
     await lockBank(s);
     const rows = read(b);
+    await s.rows("select pg_advisory_xact_lock_shared(47111)");
+    const checkedDates = new Set<string>();
     let inserted = 0;
     for (const raw of rows) {
       const r = z
@@ -593,6 +639,16 @@ export function sales(route: Route) {
           last5: z.union([last, z.literal("")]).optional(),
         })
         .parse(raw);
+      if (!checkedDates.has(r.tx_date)) {
+        ensure(
+          !(await s.maybe(
+            "select 1 from accounting_periods where status='CLOSED' and $1::date>=period_start and $1::date<period_end",
+            r.tx_date,
+          )),
+          "PERIOD_CLOSED",
+        );
+        checkedDates.add(r.tx_date);
+      }
       const fp = digest(r.reference);
       const x = await s.maybe(
         "insert into bank_statement_entries(bank_account_id,tx_date,tx_fingerprint,amount_minor,last5,reference) values($1,$2,$3,$4,$5,$6) on conflict do nothing returning id",

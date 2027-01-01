@@ -7,7 +7,7 @@ const financeRoutes: [string, RegExp][] = [
   ['POST', /^\/admin\/cohorts(?:\/[^/]+\/(?:withdraw|cancel))?$/],
   ['POST', /^\/admin\/special-classes$/],
   ['POST', /^\/admin\/orders\/cash-checkout$/],
-  ['POST', /^\/admin\/orders\/[^/]+\/(?:confirm-payment|cancel)$/],
+  ['POST', /^\/admin\/orders\/[^/]+\/(?:confirm-payment|cancel|resolve-refund-review)$/],
   ['POST', /^\/admin\/bank\/(?:import|settle-green|[^/]+\/(?:match|unallocated-refund))$/],
   ['POST', /^\/admin\/cards\/(?:expire|rollover|transfer|[^/]+\/(?:extend|freeze|unfreeze|adjustments|refund|convert-to-general))$/],
   ['POST', /^\/admin\/refunds\/[^/]+\/pay$/],

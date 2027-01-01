@@ -8,6 +8,7 @@ export interface PersonIdentity {
 }
 export interface Instructor extends PersonIdentity { id: string; name: string; specialties?: string }
 export interface User extends Omit<Principal, 'roles'> {
+  kiosk_mode?: boolean
   roles: WebRole[]
   real_name: string
   nickname: string
@@ -146,6 +147,8 @@ export interface Order extends Partial<Pick<OrderDTO, 'twqr'>>, Omit<OrderDTO, '
   plan_name?: string | null
   student_name?: string | null
   member_no?: string | null
+  payment_method?: 'CASH' | 'BANK' | null
+  paid_amount_minor?: string | null
   needs_refund_review?: boolean
   bank_account_id: string | null
   last5: string | null
@@ -537,6 +540,9 @@ export interface ParallelStatus {
   live_summary: {
     active_students_count: number
     active_cards_count: number
+    frozen_cards_count?: number
+    frozen_points?: string
+    frozen_value_minor?: string
     total_available_points: string
     total_reserved_points: string
     total_points: string

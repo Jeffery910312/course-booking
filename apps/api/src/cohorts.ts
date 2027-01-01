@@ -12,6 +12,7 @@ import {
   ensure,
   fail,
   lockTeacher,
+  canSeeFinance,
   type Ctx,
   type Route,
   type Sql,
@@ -789,9 +790,9 @@ export function cohorts(route: Route) {
     "/admin/cohorts/:id/enrollments",
     "ADMIN",
     empty,
-    async ({ s, ref }) => {
+    async ({ s, ref, u }) => {
       await s.one("select id from cohorts where id=$1", ref);
-      return s.rows(
+      const rows = await s.rows(
         `select
            ce.*,
            st.name student_name,
@@ -803,6 +804,9 @@ export function cohorts(route: Route) {
          order by ce.created_at asc`,
         ref,
       );
+      return canSeeFinance(u.roles)
+        ? rows
+        : rows.map(({ value_charged_minor, ...rest }) => rest);
     },
   );
 
@@ -1161,7 +1165,7 @@ export function cohorts(route: Route) {
         student_id: b.student_id,
         cancelled_sessions,
         refunded_points: refunded_points.toString(),
-        refunded_value_minor: refunded_value_minor.toString(),
+        ...(canSeeFinance(c.u.roles) && { refunded_value_minor: refunded_value_minor.toString() }),
       };
     },
   );

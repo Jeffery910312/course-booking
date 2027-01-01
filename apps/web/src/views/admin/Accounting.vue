@@ -10,7 +10,7 @@ import Feedback from '../../components/Feedback.vue'
 import Modal from '../../components/Modal.vue'
 import { useCommand } from '../../lib/commands'
 import { dateTime, today } from '../../lib/format'
-import { allowed, useAction } from '../../lib/state'
+import { allowed, useAction, useLatestRequest } from '../../lib/state'
 
 const sections = [
   { key: 'checks', label: '帳務健檢' }, { key: 'deferred', label: '預收款' }, { key: 'journals', label: '會計分錄' },
@@ -35,7 +35,12 @@ const rows = ref<Record<string, Row[]>>({})
 const month = ref(today().slice(0, 7))
 const precheckPeriod = ref<Row>()
 const precheckData = ref<PeriodPrecheck>()
-const precheckAction = useAction()
+const precheckAction = useLatestRequest<PeriodPrecheck>()
+function dismissPrecheck() {
+  precheckAction.reset()
+  precheckPeriod.value = undefined
+  precheckData.value = undefined
+}
 const historyOperation = useAction()
 const { busy, error, notice, run } = useAction()
 const { command, post, confirm } = useCommand()
@@ -86,12 +91,11 @@ function createPeriod() {
 function openPrecheck(row: Row) {
   precheckPeriod.value = row
   precheckData.value = undefined
-  return precheckAction.run(async () => {
-    precheckData.value = await get<PeriodPrecheck>('/admin/accounting-periods/' + row.id + '/precheck')
-  })
+  return precheckAction.load(() => get<PeriodPrecheck>('/admin/accounting-periods/' + row.id + '/precheck'),
+    data => { precheckData.value = data })
 }
 function closePeriod(row: Row) {
-  precheckPeriod.value = undefined
+  dismissPrecheck()
   post('/admin/accounting-periods/' + row.id + '/close', {
     title: '會計月結關帳', description: '將鎖定 ' + row.period_start + ' 起的會計月份。月份須已結束並通過全部關帳預檢。',
     destructive: true, button: '確認關帳',
@@ -127,17 +131,15 @@ function closePeriod(row: Row) {
     <DataTable v-if="tab === 'periods'" :rows="rows[tab] ?? []" :columns="configs[tab].columns"><template #actions="{ row }"><button v-if="(row as Row).status === 'OPEN'" class="primary small" @click="openPrecheck(row as Row)">關帳預檢</button></template></DataTable>
     <DataTable v-else :rows="rows[tab] ?? []" :columns="configs[tab].columns" />
   </section>
-  <Modal v-if="precheckPeriod" :title="'月結關帳前置檢查 — ' + precheckPeriod.period_start" @close="precheckPeriod = undefined">
+  <Modal v-if="precheckPeriod" :title="'月結關帳前置檢查 — ' + precheckPeriod.period_start" @close="dismissPrecheck">
     <Feedback :busy="precheckAction.busy.value" :error="precheckAction.error.value" />
     <template v-if="precheckData">
-        <div v-if="precheckData.unmatched_bank_entries || precheckData.needs_refund_review_orders" class="message warning">
-          <p v-if="precheckData.unmatched_bank_entries">本期尚有 {{ precheckData.unmatched_bank_entries }} 筆未配對銀行入帳。</p>
-          <p v-if="precheckData.needs_refund_review_orders">本期尚有 {{ precheckData.needs_refund_review_orders }} 筆訂單待退費審查。</p>
-        </div>
       <div class="message" :class="precheckData.can_close ? 'success' : 'error'">
-        <strong>{{ precheckData.can_close ? '全部 6 項關帳預檢皆已通過，可執行月結關帳。' : '尚有未完成項目阻擋關帳，請先處理以下紅字項目：' }}</strong>
+        <strong>{{ precheckData.can_close ? '全部 8 項關帳預檢皆已通過，可執行月結關帳。' : '尚有未完成項目阻擋關帳，請先處理以下紅字項目：' }}</strong>
       </div>
       <div class="dashboard-grid">
+        <div class="check-card" :class="{ flagged: precheckData.unmatched_bank_entries > 0 }"><span>未核銷銀行入帳（阻擋關帳）</span><strong>{{ precheckData.unmatched_bank_entries }}</strong></div>
+        <div class="check-card" :class="{ flagged: precheckData.needs_refund_review_orders > 0 }"><span>待退費審查訂單（阻擋關帳）</span><strong>{{ precheckData.needs_refund_review_orders }}</strong></div>
         <div class="check-card" :class="{ flagged: precheckData.uncompleted_sessions > 0 }"><span>未完課場次</span><strong>{{ precheckData.uncompleted_sessions }}</strong></div>
         <div class="check-card" :class="{ flagged: precheckData.unsettled_bookings > 0 }"><span>未結算預約</span><strong>{{ precheckData.unsettled_bookings }}</strong></div>
         <div class="check-card" :class="{ flagged: precheckData.missing_pay_snapshots > 0 }"><span>缺薪資快照</span><strong>{{ precheckData.missing_pay_snapshots }}</strong></div>
@@ -147,7 +149,7 @@ function closePeriod(row: Row) {
       </div>
       <p v-if="!precheckData.elapsed" class="message warning">此會計月份尚未結束（須待次月 1 日後才可關帳）。</p>
       <div class="actions end">
-        <button type="button" class="secondary" @click="precheckPeriod = undefined">返回</button>
+        <button type="button" class="secondary" @click="dismissPrecheck">返回</button>
         <button type="button" class="danger" :disabled="!precheckData.can_close" @click="closePeriod(precheckPeriod)">確認關帳</button>
       </div>
     </template>

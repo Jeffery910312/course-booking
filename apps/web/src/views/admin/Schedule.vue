@@ -20,7 +20,8 @@ import { useCommand } from '../../lib/commands'
 import { matchesRoom, minuteLabel, roomName, roomOptions, type CalendarSlot } from '../../lib/calendar'
 import { dateTime, decimalToMinor, localInput, points, statusLabel, today } from '../../lib/format'
 import { dateTimeField, decimal, formBody, integer, option, options, reason, select, textField, type Field, type FormState } from '../../lib/forms'
-import { allowed, useAction, useLatestRequest } from '../../lib/state'
+import { useAttendance } from '../../lib/attendance'
+import { allowed, useAction } from '../../lib/state'
 
 const sections = [
   { key: 'sessions', label: '開課場次' }, { key: 'series', label: '週期排程' }, { key: 'courses', label: '課程' }, { key: 'rooms', label: '教室' },
@@ -51,23 +52,14 @@ const leaves = ref<(Row & { teacher_id: string; starts_at: string; ends_at: stri
 const teacherFilter = ref('')
 const roomFilter = ref('')
 const detailId = ref('')
-const detailStudents = ref<Attendance[]>([])
-const detailChoices = ref<Record<string, string>>({})
 const detailRosterAction = useAction()
-const detailRosterLoad = useLatestRequest<Attendance[]>()
+const { students: detailStudents, choices: detailChoices, roster: detailRosterLoad,
+  confirming: completeConfirm, records: detailRecords, blocked, summary,
+  load: loadRoster, complete: submitCompletion } = useAttendance('/admin')
 const rosterBusy = computed(() => detailRosterAction.busy.value || detailRosterLoad.busy.value)
-const detailPending = computed(() => detailStudents.value.filter(item => !item.status || item.status === 'CONFIRMED'))
-const detailRecords = computed(() => detailStudents.value.flatMap(item => {
-  const status = detailChoices.value[item.booking_id]
-  return status !== item.status && (status === 'ATTENDED' || status === 'NO_SHOW') ? [{ booking_id: item.booking_id, status }] : []
-}))
 function loadDetailStudents(id: string) {
-  detailStudents.value = []
   cancelTarget.value = undefined
-  detailChoices.value = {}
-  detailRosterLoad.reset()
-  if (!id) return
-  return detailRosterLoad.load(() => get<Attendance[]>('/admin/sessions/' + id + '/students'), value => { detailStudents.value = value; detailChoices.value = Object.fromEntries(value.map(item => [item.booking_id, item.status ?? ''])) })
+  return loadRoster(id)
 }
 watch(detailId, id => { void loadDetailStudents(id) }, { flush: 'sync' })
 function adminSaveAttendance() {
@@ -84,7 +76,7 @@ function adminCompleteSession() {
   if (!detail.value) return
   const id = detail.value.id
   return detailRosterAction.run(async () => {
-    await write('/admin/sessions/' + id + '/complete')
+    if (!await submitCompletion(id)) return
     if (detailId.value === id) detailRosterAction.notice.value = '已完成管理員代完課並鎖定計薪快照。'
     await reloadOptions()
     if (detailId.value === id) await loadDetailStudents(id)
@@ -531,6 +523,15 @@ function autoCancel() {
       </div>
     </form>
   </Modal>
+  <Modal v-if="completeConfirm && detail" title="確認完課" :locked="rosterBusy" @close="completeConfirm = false">
+    <p><strong>{{ summary }}</strong></p>
+    <p>確認後將核銷課程點數，並鎖定這堂課的計薪快照。</p>
+    <Feedback :error="detailRosterAction.error.value" />
+    <div class="actions end">
+      <button class="secondary" :disabled="rosterBusy" @click="completeConfirm = false">返回</button>
+      <button class="primary" :disabled="rosterBusy || blocked" @click="adminCompleteSession">確認完課</button>
+    </div>
+  </Modal>
   <Modal v-if="detail" title="場次詳情" @close="detailId = ''">
     <div class="section-head"><h3>{{ detail.name }}</h3><Badge :value="detail.status" /></div>
     <dl class="details">
@@ -554,7 +555,8 @@ function autoCancel() {
     <section v-if="detail.status !== 'CANCELLED'" class="stack" style="border-top: 1px solid var(--line); padding-top: 12px;">
       <div class="section-head"><h3>學員名單與代點名／完課</h3><button type="button" class="secondary small" :disabled="rosterBusy" @click="loadDetailStudents(detail.id)">重整名單</button></div>
       <Feedback :busy="rosterBusy" :error="detailRosterLoad.error.value || detailRosterAction.error.value" :notice="detailRosterAction.notice.value" />
-      <p v-if="!detailStudents.length && !rosterBusy" class="quiet">此場次尚無預約學員。</p>
+      <p v-if="detailRecords.length" role="alert" class="message warning">尚有未儲存的點名修改，請先儲存點名再完課</p>
+      <p v-if="!detailStudents.length && !rosterBusy && !detailRosterLoad.error.value" class="quiet">此場次尚無預約學員。</p>
       <div v-for="item in detailStudents" :key="item.booking_id" class="section-head">
         <div><PersonLabel :person="item" :name="item.name" /> <small v-if="item.member_no">{{ item.member_no }}</small><span v-if="item.is_first_visit" class="badge good">🌟 初次到訪</span><p v-if="item.health_note" class="message warning wrap">⚠️ {{ item.health_note }}</p></div>
         <button v-if="detail.status === 'PUBLISHED' && Date.parse(detail.starts_at) > Date.now() && (!item.status || item.status === 'CONFIRMED') && allowed('/admin/bookings/' + item.booking_id + '/cancel', 'POST')" class="secondary small" @click="cancelTarget = item">代取消</button>
@@ -567,7 +569,7 @@ function autoCancel() {
       </div>
       <div v-if="detail.status === 'PUBLISHED'" class="actions end">
         <button type="button" class="secondary small" :disabled="rosterBusy || !detailRecords.length || Date.now() < Date.parse(detail.starts_at)" @click="adminSaveAttendance">代送點名（{{ detailRecords.length }}）</button>
-        <button type="button" class="primary small" :disabled="rosterBusy || !!detailPending.length || Date.now() < Date.parse(detail.ends_at)" @click="adminCompleteSession">管理員代完課</button>
+        <button type="button" class="primary small" :disabled="rosterBusy || blocked || Date.now() < Date.parse(detail.ends_at)" @click="completeConfirm = true">管理員代完課</button>
       </div>
     </section>
   </Modal>

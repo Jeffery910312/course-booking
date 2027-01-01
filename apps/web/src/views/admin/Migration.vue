@@ -252,7 +252,10 @@ function step(operation: 'dry-run' | 'commit' | 'rollback') {
       <div class="metrics">
         <div><small class="quiet">啟用學員數</small><strong>{{ parallelStatus.live_summary.active_students_count }} 人</strong></div>
         <div><small class="quiet">有效課卡數</small><strong>{{ parallelStatus.live_summary.active_cards_count }} 張</strong></div>
-        <div><small class="quiet">系統總可用點數</small><strong>{{ points(parallelStatus.live_summary.total_available_points) }}</strong></div>
+        <div><small class="quiet">凍結課卡</small><strong>{{ parallelStatus.live_summary.frozen_cards_count ?? 0 }} 張</strong></div>
+        <div><small class="quiet">凍結點數（已含於總額）</small><strong>{{ points(parallelStatus.live_summary.frozen_points ?? '0') }}</strong></div>
+        <div><small class="quiet">凍結預收價值（已含於總額）</small><strong>{{ money(parallelStatus.live_summary.frozen_value_minor ?? '0') }}</strong></div>
+        <div><small class="quiet">課卡餘額（含凍結）</small><strong>{{ points(parallelStatus.live_summary.total_available_points) }}</strong></div>
         <div><small class="quiet">預約保留點數</small><strong>{{ points(parallelStatus.live_summary.total_reserved_points) }}</strong></div>
         <div><small class="quiet">系統預收總金額</small><strong>{{ money(parallelStatus.live_summary.total_deferred_minor) }}</strong></div>
         <div><small class="quiet">未來預約數</small><strong>{{ parallelStatus.live_summary.upcoming_bookings_count }} 筆</strong></div>

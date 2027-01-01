@@ -82,6 +82,7 @@ const teacher = (ctx: Context) => ctx.actor?.teacher_id ?? forbidden()
 let tables: Tables
 let loginId: string | undefined
 let csrf: string | undefined
+let kiosk = false
 let replay: Map<string, { request: string; response: unknown }>
 let signingSequence: number
 
@@ -94,6 +95,7 @@ function person(entity: 'students' | 'teachers', name: string, email: string, ac
 }
 
 export function resetDemo() {
+  kiosk = false
   tables = {}
   insert('studio-settings', { ...studioDefaults, id:1, studio_subtitle:'瑜珈、肌力與日常練習', contact_phone:'02-5550-0199', contact_address:'台北市中山區示範路 88 號', business_hours:'週二至週日 09:00–21:00', announcement_banner:'歡迎探索本週課程與一對一時段。', updated_at:clock() })
   loginId = undefined
@@ -194,8 +196,7 @@ export function resetDemo() {
   }
   insert('pay-rules', { teacher_id: t.id, course_id: null, rule_type: 'PER_SESSION', rate_minor: '80000', min_guarantee_minor: '80000', guarantee_mode: 'ALWAYS_IF_COMPLETED', active: true, tiers: [] })
   insert('pay-rules', { teacher_id: t2.id, course_id: null, rule_type: 'ATTENDANCE_TIER', min_guarantee_minor: '50000', guarantee_mode: 'IF_ATTENDED', active: true, tiers: [{ min_people: 1, min_points: '0', amount_minor: '50000' }, { min_people: 4, min_points: '0', amount_minor: '80000' }] })
-  const start = new Date(clock())
-  start.setUTCDate(1)
+  const start = new Date(period() + '-01T00:00:00Z')
   start.setUTCMonth(start.getUTCMonth() - 1)
   const last = start.toISOString().slice(0, 7) + '-01'
   const run = insert('payroll-runs', { period_start: last, period_end: nextMonth(last), status: 'PAID', revision: 1 })
@@ -208,6 +209,7 @@ export function resetDemo() {
   insert('pay-rules', { teacher_id: t2.id, rule_type: 'BASE_SALARY', rate_minor: '120000', active: true, tiers: [] })
   insert('payroll-runs', { period_start: draftMonth, period_end: last, status: 'DRAFT', revision: 0 })
   insert('accounting-periods', { period_start: last, period_end: nextMonth(last), status: 'OPEN' })
+  insert('accounting-periods', { period_start: nextMonth(last), period_end: nextMonth(nextMonth(last)), status: 'OPEN' })
   for (const card of [old, fresh]) {
     journal('OPENING', card.id, 'OPENING', 'AVAILABLE', minor(card.available_value_minor))
     if (minor(card.reserved_value_minor) > 0n) journal('OPENING', card.id, 'OPENING', 'RESERVED', minor(card.reserved_value_minor))
@@ -588,7 +590,33 @@ const only = (entity: string, key: string, id: unknown) => table(entity).filter(
 const isSessionOpen = (status: unknown) => status === 'PUBLISHED' || status === 'OPEN'
 const sessionOpen = (session: Row) => isSessionOpen(session.status) && date(session.starts_at) > Date.now()
 const ok = { ok: true }
-const auth = () => ({ user: principal(row('accounts', loginId)), csrfToken: csrf })
+const auth = () => ({
+  user: kiosk ? {
+    id: loginId, roles: ['KIOSK'], email: '', real_name: '自助報到站', nickname: '', display_name: '自助報到站',
+    avatar_mode: 'DEFAULT', avatar_url: null, line_linked: false, line_picture_url: null, kiosk_mode: true,
+  } : { ...principal(row('accounts', loginId)), kiosk_mode: false },
+  csrfToken: csrf,
+})
+const kioskRoutes = new Set(['GET /me', 'GET /public/settings', 'GET /admin/checkin/today',
+  'POST /admin/checkin/scan', 'POST /admin/checkin/kiosk/exit', 'POST /auth/logout'])
+post('/admin/checkin/kiosk/enter', admin, () => {
+  kiosk = true
+  csrf = uuid()
+  replay.clear()
+  return { kiosk_mode: true, csrfToken: csrf }
+})
+post('/admin/checkin/kiosk/exit', 'USER', ({ body }) => {
+  if (!kiosk) return forbidden()
+  const email = text(body.email).trim().toLowerCase()
+  const operator = table('accounts').find(item => email ? item.email === email : item.id === loginId)
+  if (!operator || operator.status !== 'ACTIVE' || !body.password || operator.password !== body.password ||
+    !canManage(operator.roles, '/admin/checkin/scan', true)) throw new DemoError(403, 'INVALID_KIOSK_CREDENTIALS')
+  loginId = operator.id
+  kiosk = false
+  csrf = uuid()
+  replay.clear()
+  return { kiosk_mode: false, ...auth() }
+})
 
 for (const key of ['live','writer']) read('/health/' + key, 'PUBLIC', () => ok)
 read('/health/ready', 'PUBLIC', () => ({ ok: true, writer: true, state: 'ACTIVE' }))
@@ -620,7 +648,7 @@ post('/auth/login', 'PUBLIC', ({ body }) => {
   csrf = uuid()
   return auth()
 })
-post('/auth/logout', 'USER', () => { loginId = undefined; csrf = undefined; return ok })
+post('/auth/logout', 'USER', () => { kiosk = false; loginId = undefined; csrf = undefined; return ok })
 post('/auth/logout-all', 'USER', () => { loginId = undefined; csrf = undefined; return { ok: true, revoked_sessions: 1 } })
 post('/me/password', 'USER', ({ actor, body }) => {
   const account = row('accounts', actor!.id)
@@ -1143,7 +1171,11 @@ post('/admin/orders/cash-checkout', admin, ctx => {
   requireReason(ctx.body)
   const reference = text(ctx.body.reference).trim()
   assert(reference.length > 0 && reference.length <= 240, '請填寫有效的現金收據號。')
-  return fulfill(createDemoOrder(counterOrderContext(ctx)), 'cash:' + reference)
+  const order = createDemoOrder(counterOrderContext(ctx))
+  if (ctx.body.expected_total_minor !== undefined && minor(ctx.body.expected_total_minor) !== minor(order.total_minor)) {
+    throw new DemoError(409, 'PRICE_CHANGED')
+  }
+  return { ...fulfill(order, 'cash:' + reference), total_minor: order.total_minor }
 })
 post('/orders/:id/payment-proof', st, ctx => {
   const order = belongs(row('orders', ctx.args[0]), 'student_id', student(ctx))
@@ -1152,13 +1184,15 @@ post('/orders/:id/payment-proof', st, ctx => {
   return Object.assign(order, { status: 'PENDING_REVIEW', last5: ctx.body.last5, transfer_at: ctx.body.transfer_at })
 })
 function fulfill(order: Row, reference: string, entry?: Row) {
-  if (order.needs_refund_review) conflict('此筆訂單需先完成退款審查。')
+  if (order.needs_refund_review) throw new DemoError(409, 'REFUND_REVIEW_REQUIRED')
   assert(reference.trim(), '請填寫收據或交易流水號。')
   if (!entry && table('payments').some(item => item.reference === reference && !item.bank_entry_id)) conflict('此現金收據號已使用。')
   const card = newCard(order.student_id, order.plan_snapshot ?? row('card-plans', order.plan_id), order.total_minor)
   const payment = insert('payments', { order_id: order.id, reference, bank_entry_id: entry?.id, method:entry ? 'BANK' : 'CASH', amount_minor: order.total_minor })
   card.root_payment_id = payment.id
   card.order_item_id = order.id
+  order.payment_method = payment.method
+  order.paid_amount_minor = payment.amount_minor
   order.status = 'FULFILLED'
   order.card_id = card.id
   if (entry) entry.matched_order_id = order.id
@@ -1176,7 +1210,15 @@ read('/admin/orders', admin, () => table('orders').map(o => {
   const pupil = row('students', o.student_id)
   return { ...o, plan_name: o.plan_snapshot?.name ?? null, student_name: pupil.name, member_no: pupil.member_no ?? null }
 }))
-function cancelDemoOrder(order: Row, isAdmin: boolean) {
+post('/admin/orders/:id/resolve-refund-review', admin, ({ args, body }) => {
+  requireReason(body)
+  assert(body.resolution === 'CONFIRMED_UNPAID', '請確認此筆未入帳。')
+  const order = row('orders', args[0])
+  if (!order.needs_refund_review || order.status !== 'PENDING_REVIEW') throw new DemoError(409, 'ORDER_NOT_IN_REFUND_REVIEW')
+  return cancelDemoOrder(order, true, true)
+})
+function cancelDemoOrder(order: Row, isAdmin: boolean, resolved = false) {
+  if (order.needs_refund_review && !resolved) throw new DemoError(409, 'REFUND_REVIEW_REQUIRED')
   if (isAdmin ? !['PENDING_PAYMENT', 'PENDING_REVIEW'].includes(order.status) : order.status !== 'PENDING_PAYMENT') {
     conflict('此訂單目前狀態無法取消。')
   }
@@ -1254,7 +1296,8 @@ function bankMatches() {
   return entries.map(entry => {
     const list = candidates(entry)
     const strong = list.filter(order => exact(entry, order))
-    const green = strong.length === 1 && entries.filter(other => other.amount_minor === strong[0].total_minor && exact(other, strong[0])).length === 1
+    const green = strong.length === 1 && !strong[0].needs_refund_review &&
+      entries.filter(other => other.amount_minor === entry.amount_minor && other.last5 === entry.last5).length === 1
     return { ...entry, reference: text(entry.reference), classification: green ? 'GREEN_EXACT' : list.length ? 'YELLOW_AMBIGUOUS' : 'RED_UNMATCHED',
       candidate_ids: (green ? strong : list).map(order => order.id) }
   })
@@ -1630,7 +1673,7 @@ post('/admin/bank/:id/unallocated-refund', admin, ({ args, body, actor }) => {
   if (!['CANCEL_ORDER_AND_REFUND', 'REFUND_EXCESS_ONLY', 'UNRELATED_RECEIPT'].includes(text(disposition)) || (disposition === 'UNRELATED_RECEIPT') !== !order) conflict('退款處置模式與關聯訂單不符。')
   if (disposition === 'CANCEL_ORDER_AND_REFUND') {
     if (!order || !pending) return conflict('訂單已無法取消。')
-    cancelDemoOrder(order, true)
+    cancelDemoOrder(order, true, true)
     order.needs_refund_review = false
   }
   const req = insert('refund-requests', { kind: 'UNALLOCATED_BANK', bank_entry_id: entry.id, bank_reference: entry.reference,
@@ -1725,6 +1768,8 @@ post('/admin/cards/rollover', admin, ({ actor, body }) => {
   if (minor(fromCard.reserved_points) !== 0n) conflict('尚有待核銷預約無法整卡結轉。')
   const pts = minor(fromCard.balance_points)
   if (pts <= 0n) conflict('來源課卡無可用點數。')
+  const funded = (card: Row) => !!(card.root_payment_id || card.order_item_id || card.has_payment_source)
+  if (funded(fromCard) !== funded(toCard)) throw new DemoError(409, 'MIXED_REFUND_SOURCE')
   const val = minor(fromCard.available_value_minor)
   const transferId = uuid()
   ledger(fromCard, 'ROLLOVER_OUT', -pts, 0n, -val, 0n, reason, undefined, transferId)
@@ -1756,6 +1801,7 @@ post('/admin/cards/transfer', admin, ({ actor, body }) => {
     student_id: toStudent.id,
     order_item_id: null,
     origin_transfer_id: transferId,
+    has_payment_source: !!(fromCard.root_payment_id || fromCard.order_item_id || fromCard.has_payment_source),
     plan_snapshot: { ...structuredClone(fromCard.plan_snapshot), transferred_from: fromCard.id },
     status: 'ACTIVE',
     balance_points: '0', reserved_points: '0', available_value_minor: '0', reserved_value_minor: '0',
@@ -2051,8 +2097,8 @@ post('/admin/accounting-periods', admin, ({ body }) => {
   if (table('accounting-periods').some(item => item.period_start === start)) conflict('這個會計期間已存在。')
   return insert('accounting-periods', { period_start: start, period_end: nextMonth(start), status: 'OPEN' })
 })
-read('/admin/accounting-periods/:id/precheck', admin, ({ args }) => {
-  const p = row('accounting-periods', args[0])
+read('/admin/accounting-periods/:id/precheck', admin, ({ args }) => demoPrecheck(row('accounting-periods', args[0])))
+function demoPrecheck(p: Row) {
   const inPeriod = (iso: string) => { const d = day(iso); return d >= p.period_start && d < p.period_end }
   const elapsed = p.period_end <= day()
   const uncompleted_sessions = table('sessions').filter(s => inPeriod(s.starts_at) && date(s.starts_at) <= Date.now() && isSessionOpen(s.status)).length
@@ -2064,6 +2110,10 @@ read('/admin/accounting-periods/:id/precheck', admin, ({ args }) => {
   const latestRec = table('reconciliation-runs')[0]
   const result = latestRec?.result === 'PASS' ? 'PASS' : 'FAIL'
   const blockers: string[] = []
+  const unmatched_bank_entries = table('bank').filter(item => item.tx_date >= p.period_start && item.tx_date < p.period_end && !item.matched_order_id && !item.unallocated_refund_request_id).length
+  const needs_refund_review_orders = table('orders').filter(item => item.needs_refund_review && inPeriod(item.created_at)).length
+  if (unmatched_bank_entries) blockers.push('unmatched_bank_entries')
+  if (needs_refund_review_orders) blockers.push('needs_refund_review_orders')
   if (uncompleted_sessions > 0) blockers.push('uncompleted_sessions')
   if (unsettled_bookings > 0) blockers.push('unsettled_bookings')
   if (missing_pay_snapshots > 0) blockers.push('missing_pay_snapshots')
@@ -2075,14 +2125,13 @@ read('/admin/accounting-periods/:id/precheck', admin, ({ args }) => {
   return {
     status: p.status, elapsed, uncompleted_sessions, unsettled_bookings, missing_pay_snapshots,
     unconfirmed_payroll_runs, pending_refunds,
-    unmatched_bank_entries: table('bank').filter(item => item.tx_date >= p.period_start && item.tx_date < p.period_end && !item.matched_order_id && !item.unallocated_refund_request_id).length,
-    needs_refund_review_orders: table('orders').filter(item => item.needs_refund_review && inPeriod(item.created_at)).length,
+    unmatched_bank_entries, needs_refund_review_orders,
     summary: latestRec?.summary ?? {}, result, blockers, can_close: blockers.length === 0,
   }
-})
+}
 post('/admin/accounting-periods/:id/close', admin, ({ args }) => {
   const item = row('accounting-periods', args[0])
-  if (item.status !== 'OPEN' || item.period_end > day() || table('reconciliation-runs')[0]?.result !== 'PASS') conflict('月份尚未結束、已關帳或缺少通過的健檢。')
+  if (!demoPrecheck(item).can_close) conflict('仍有阻擋關帳項目，請重新執行預檢。')
   item.status = 'CLOSED'
   return item
 })
@@ -2590,7 +2639,8 @@ post('/admin/migrations/:id/rollback', admin, ({ args }) => {
 function parallelLiveSummary() {
   const activeStudents = table('students').filter(s => s.status === 'ACTIVE').length
   const liveCards = table('cards').filter(c => c.status !== 'VOIDED' && c.status !== 'VOID')
-  const activeCards = liveCards.filter(c => c.status === 'ACTIVE').length
+  const frozen = liveCards.filter(card => card.status === 'FROZEN')
+  const activeCards = liveCards.filter(c => ['ACTIVE','PENDING_ACTIVATION','UNACTIVATED'].includes(c.status)).length
   let availPts = 0n, resPts = 0n, deferred = 0n
   for (const c of liveCards) {
     availPts += minor(c.balance_points)
@@ -2601,6 +2651,9 @@ function parallelLiveSummary() {
   return {
     active_students_count: activeStudents,
     active_cards_count: activeCards,
+    frozen_cards_count: frozen.length,
+    frozen_points: frozen.reduce((n, c) => n + minor(c.balance_points) + minor(c.reserved_points), 0n).toString(),
+    frozen_value_minor: frozen.reduce((n, c) => n + minor(c.available_value_minor) + minor(c.reserved_value_minor), 0n).toString(),
     total_available_points: availPts.toString(),
     total_reserved_points: resPts.toString(),
     total_points: (availPts + resPts).toString(),
@@ -2697,7 +2750,7 @@ post('/admin/parallel/compare', admin, ({ actor, body }) => {
   }
   const profiles = table('students').filter(item => item.status !== 'ARCHIVED')
   const newData = new Map(profiles.map(student => {
-    const cards = only('cards','student_id',student.id).filter(card => ['ACTIVE','PENDING_ACTIVATION','UNACTIVATED'].includes(card.status))
+    const cards = only('cards','student_id',student.id).filter(card => ['ACTIVE','PENDING_ACTIVATION','UNACTIVATED','FROZEN'].includes(card.status))
     const sum = (key: string) => cards.reduce((n, card) => n + minor(card[key]), 0n)
     const available = sum('balance_points'), reserved = sum('reserved_points')
     const keys = only('migration-keys','target_id',student.id).filter(row => row.source === source && row.kind === 'students')
@@ -3146,7 +3199,7 @@ function scanDemoCheckin(ctx: Context, teacherOnly: boolean) {
   const masked_name = demoMaskName(pupil.name)
   const result = { checked_in:true, already_checked_in, booking_id:booking.id, session_id:session.id,
     course_name:info.name, room_name:info.room_name, teacher_name:info.teacher_name, masked_name, starts_at:session.starts_at, ends_at:session.ends_at }
-  if (!teacherOnly && ctx.body.kiosk === true) return { ...result, kiosk:true, student_name:masked_name, is_first_visit:false }
+  if (!teacherOnly && (kiosk || ctx.body.kiosk === true)) return { ...result, kiosk:true, student_name:masked_name, is_first_visit:false }
   return { ...result, ...rosterIdentity(pupil), student_id:pupil.id, student_name:pupil.name, member_no:pupil.member_no ?? null, health_note:pupil.health_note ?? '', is_first_visit }
 }
 function demoMaskName(value: string) {
@@ -3168,6 +3221,8 @@ read('/admin/checkin/today', admin, () => {
     .sort((a,b) => date(b.checked_at) - date(a.checked_at)).slice(0,15).map(item => {
       const info = sessionInfo(row('sessions',item.session_id))
       const pupil = row('students',item.student_id)
+      if (kiosk) return { booking_id:item.id, session_id:item.session_id, course_name:info.name, room_name:info.room_name,
+        masked_name:demoMaskName(pupil.name), checked_at:item.checked_at }
       return { ...rosterIdentity(pupil), booking_id:item.id, session_id:item.session_id, course_name:info.name, room_name:info.room_name, student_name:pupil.name,
         member_no:pupil.member_no ?? null, masked_name:demoMaskName(pupil.name), checked_at:item.checked_at }
     })
@@ -3446,7 +3501,14 @@ read('/me/stats',st,ctx=>{
     favorite_course:favorite('course_id','courses'),favorite_teacher:favorite('actual_teacher_id','teachers')}
 })
 
-export function demoRequest(path: string, method: string, headers: Headers, payload?: string): Response {
+function attendanceSnapshot(id: string) {
+  return sessionBookings(id).map(b => [b.id, b.status, b.attendance_status ?? 'NONE'].join(':')).sort().join('\n')
+}
+async function digestOf(snapshot: string) {
+  const hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(snapshot))
+  return Array.from(new Uint8Array(hash), byte => byte.toString(16).padStart(2, '0')).join('')
+}
+export async function demoRequest(path: string, method: string, headers: Headers, payload?: string): Promise<Response> {
   const [pathname, search = ''] = path.split('?', 2)
   const query = new URLSearchParams(search)
   const route = routes.find(item => item.method === method && item.pattern.test(pathname))
@@ -3454,6 +3516,7 @@ export function demoRequest(path: string, method: string, headers: Headers, payl
   let snapshot: Tables | undefined
   const sequence = signingSequence
   try {
+    if (kiosk && !pathname.startsWith('/health/') && !kioskRoutes.has(method + ' ' + pathname)) throw new DemoError(403, 'KIOSK_LOCKED')
     if (!route) return missing()
     const account = table('accounts').find(item => item.id === loginId && item.status === 'ACTIVE')
     const body = payload ? JSON.parse(payload) as Data : {}
@@ -3470,10 +3533,11 @@ export function demoRequest(path: string, method: string, headers: Headers, payl
         if (password !== account.password) throw new DemoError(403, 'REAUTH')
       }
     }
-    const keyed = writing && !pathname.startsWith('/auth/')
+    const rotating = pathname.startsWith('/admin/checkin/kiosk/')
+    const keyed = writing && !rotating && !pathname.startsWith('/auth/')
     const key = headers.get('Idempotency-Key')
-    const signature = method + ' ' + path + ' ' + payload
-    const replayKey = account?.id + ':' + key
+    const signature = rotating ? '' : method + ' ' + path + ' ' + payload
+    const replayKey = (kiosk ? 'kiosk:' : '') + account?.id + ':' + key
     if (keyed) {
       if (!key || !/^[-A-Za-z0-9_.:]{8,128}$/.test(key)) throw new DemoError(400, 'IDEMPOTENCY_REQUIRED')
       const seen = replay.get(replayKey)
@@ -3483,6 +3547,14 @@ export function demoRequest(path: string, method: string, headers: Headers, payl
       }
     }
     const args = (route.pattern.exec(pathname)?.slice(1) ?? []).map(decodeURIComponent)
+    if (pathname.endsWith('/complete') && body.expected_attendance_digest !== undefined) {
+      const roster = attendanceSnapshot(args[0])
+      const expected = await digestOf(roster)
+      if (csrf !== headers.get('X-CSRF-Token')) throw new DemoError(403, 'CSRF')
+      if (expected !== body.expected_attendance_digest || roster !== attendanceSnapshot(args[0])) {
+        throw new DemoError(409, 'ATTENDANCE_CHANGED')
+      }
+    }
     if (writing) snapshot = structuredClone(tables)
     const result = route.handler({ args, body, actor: account && principal(account), method, path: pathname, query })
     if (writing && account && !pathname.startsWith('/auth/')) insert('audit', {
@@ -3490,6 +3562,10 @@ export function demoRequest(path: string, method: string, headers: Headers, payl
       ip: 'browser-memory', epoch: '1', detail: { preview: true },
     })
     if (keyed) replay.set(replayKey, { request: signature, response: pathname.endsWith('/issue') || pathname.endsWith('/reset-password') ? { issued: true, code: null } : structuredClone(result) })
+    if (!writing && pathname.includes('/sessions/') && pathname.endsWith('/students')) {
+      const digest = await digestOf(attendanceSnapshot(args[0]))
+      return Response.json(result, { headers: { 'x-attendance-digest': digest } })
+    }
     return Response.json(result)
   } catch (error) {
     if (snapshot) { tables = snapshot; signingSequence = sequence }

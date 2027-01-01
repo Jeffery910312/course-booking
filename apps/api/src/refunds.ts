@@ -7,6 +7,7 @@ import {
   str,
   pos,
   ensure,
+  fail,
   ledger,
   journal,
   type Route,
@@ -65,6 +66,75 @@ export async function promoteReleasedSeats(c: Ctx, ids: string[]) {
       await promoteWaitlist(c, session);
     }
   }
+}
+
+async function refundSlices(
+  s: Sql,
+  cardId: string,
+  studentId: string,
+  amount: bigint,
+  points: bigint,
+) {
+  // Lock in a stable order, then read approvals in a fresh READ COMMITTED snapshot.
+  const locked = await s.rows(
+    `select p.id from payments p join orders o on o.id=p.order_id
+     where o.student_id=$2 and exists(select from card_payment_sources cps
+       where cps.card_id=$1 and cps.payment_id=p.id and cps.order_id=p.order_id)
+     order by p.id for update of p`,
+    cardId,
+    studentId,
+  );
+  if (!locked.length) fail("NOT_FOUND", 404);
+  const sources = await s.rows(
+    `with caps as (
+       select payment_id,order_id,sum(amount_cap_minor) as cap,
+              bool_or(source_transfer_id is null) as original,min(created_at) as first_seen
+       from card_payment_sources where card_id=$1 and payment_id=any($2::uuid[])
+       group by payment_id,order_id
+     )
+     select p.id payment_id,p.order_id,
+       least(c.cap-coalesce(sum(r.amount_minor) filter(where r.card_id=$1),0),
+             p.amount_minor-coalesce(sum(r.amount_minor),0)) as remaining
+     from caps c join payments p on p.id=c.payment_id and p.order_id=c.order_id
+     left join refund_requests r on r.payment_id=p.id and r.status<>'CANCELLED'
+     group by p.id,c.cap,c.original,c.first_seen
+     order by c.original desc,c.first_seen,p.id`,
+    cardId,
+    locked.map((p) => p.id),
+  );
+  const slices: {
+    payment_id: string;
+    order_id: string;
+    amount_minor: bigint;
+    points: bigint;
+  }[] = [];
+  let remaining = amount;
+  for (const source of sources) {
+    if (!remaining) break;
+    const cap = BigInt(source.remaining);
+    if (cap <= 0n) continue;
+    const take = cap < remaining ? cap : remaining;
+    slices.push({
+      payment_id: source.payment_id,
+      order_id: source.order_id,
+      amount_minor: take,
+      points: 0n,
+    });
+    remaining -= take;
+  }
+  ensure(amount > 0n && remaining === 0n, "REFUND_LIMIT");
+  ensure(points >= BigInt(slices.length), "INSUFFICIENT_AVAILABLE_POINTS");
+  // Reserve one point per later source. The final slice takes all rounding residue.
+  let left = points;
+  remaining = amount;
+  for (const [i, slice] of slices.entries()) {
+    const share = allocate(left, slice.amount_minor, remaining);
+    const max = left - BigInt(slices.length - i - 1);
+    slice.points = share > max ? max : share || 1n;
+    left -= slice.points;
+    remaining -= slice.amount_minor;
+  }
+  return slices;
 }
 
 export function refunds(route: Route) {
@@ -180,13 +250,13 @@ export function refunds(route: Route) {
     async (c, b) => {
       const { s, ref, u } = c;
       const card = await s.one(
-        `select c.*,p.order_id,p.id payment_id,p.amount_minor payment_amount
- from student_cards c left join order_items i on i.id=c.order_item_id
- join payments p on p.id=c.root_payment_id or (c.root_payment_id is null and p.order_id=i.order_id)
- join orders o on o.id=p.order_id and o.student_id=c.student_id
- where c.id=$1 and c.status in ('ACTIVE','PENDING_ACTIVATION') for update of c,p`,
+        "select * from student_cards where id=$1 for update",
         ref,
       );
+      if (!dedicated(card) && card.status === "ACTIVE" && card.expires_at)
+        ensure(new Date(card.expires_at) > new Date(), "CARD_EXPIRED");
+      if (card.status !== "ACTIVE" && card.status !== "PENDING_ACTIVATION")
+        fail("NOT_FOUND", 404);
       const balance = BigInt(card.balance_points),
         points = BigInt(b.points ?? balance);
       ensure(points > 0n && points <= balance, "INSUFFICIENT_AVAILABLE_POINTS");
@@ -196,47 +266,51 @@ export function refunds(route: Route) {
         points,
         balance,
       );
-      const used = await s.one(
-        `select coalesce(sum(amount_minor),0) used from refund_requests where payment_id=$1 and status in ('APPROVED','PAID')`,
-        card.payment_id,
-      );
-      ensure(
-        amount > 0n &&
-          amount + BigInt(used.used) <= BigInt(card.payment_amount),
-        "REFUND_LIMIT",
-      );
-      const debit = await ledger(
-        c,
-        ref,
-        "REFUND_DEBIT",
-        -points,
-        -amount,
-        0n,
-        0n,
-        undefined,
-        b.reason,
-      );
-      // Shared UUID ties the request, immutable debit and approval posting together.
-      const request = await s.insert("refund_requests", {
-        id: debit.id,
-        order_id: card.order_id,
-        payment_id: card.payment_id,
-        card_id: ref,
-        student_id: card.student_id,
-        points,
-        amount_minor: amount,
-        reason: b.reason,
-        requested_by: u.id,
-      });
-      await journal(
+      const slices = await refundSlices(
         s,
-        "REFUND_APPROVE",
-        request.id,
-        "AVAILABLE",
-        "REFUND_PAYABLE",
+        ref,
+        card.student_id,
         amount,
+        points,
       );
-      return request;
+      const requests = [];
+      for (const slice of slices) {
+        const debit = await ledger(
+          c,
+          ref,
+          "REFUND_DEBIT",
+          -slice.points,
+          -slice.amount_minor,
+          0n,
+          0n,
+          undefined,
+          b.reason,
+        );
+        const request = await s.insert("refund_requests", {
+          ...slice,
+          id: debit.id,
+          card_id: ref,
+          student_id: card.student_id,
+          reason: b.reason,
+          requested_by: u.id,
+        });
+        await journal(
+          s,
+          "REFUND_APPROVE",
+          request.id,
+          "AVAILABLE",
+          "REFUND_PAYABLE",
+          slice.amount_minor,
+        );
+        requests.push(request);
+      }
+      if (requests.length === 1) return requests[0];
+      return {
+        ...requests[0],
+        requests,
+        total_points: points.toString(),
+        total_amount_minor: amount.toString(),
+      };
     },
   );
 

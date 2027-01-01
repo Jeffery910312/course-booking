@@ -14,6 +14,14 @@ function amount(value: string | bigint): string {
   return fraction === '00' ? grouped : grouped + '.' + fraction.replace(/0$/, '')
 }
 
+export function paymentLabel(order: import('../api/types').Order) {
+  if (order.payment_method === 'CASH') return '現金'
+  if (order.payment_method === 'BANK') return '銀行轉帳'
+  if (order.status === 'FULFILLED') return '已核帳'
+  if (order.status === 'PENDING_REVIEW') return '銀行轉帳待核對'
+  return order.status === 'PENDING_PAYMENT' && order.bank_account_id ? '待付款／銀行轉帳' : '尚未收款'
+}
+
 export const money = (value: string | bigint) => 'NT$' + amount(value)
 export const points = (value: string | bigint) => amount(value) + ' 點'
 export function bpsPercent(bps: number): string {

@@ -365,7 +365,7 @@ it("keeps past original expiry out of EXPIRED and nightly resumes exactly once a
   expect((await books()).frozen_summary.card_count).toBe(0);
 }, 90000);
 
-it("traces dedicated-to-general refunds to the original payment and rejects a second payment's credit and a different payer", async () => {
+it("traces converted and rolled credit to their own payments and rejects mixing transferred credit", async () => {
   const owner = await register("workshop@demo.test");
   const session = await call(ops, "/admin/special-classes", {
     ...meeting(43),
@@ -440,13 +440,14 @@ it("traces dedicated-to-general refunds to the original payment and rejects a se
     to_card_id: dst.card_id,
     reason,
   });
-  expect(
-    (await call(finance, path, { points: "1", reason }, 409)).message,
-  ).toBe("REFUND_LIMIT");
+  const next = await call(finance, path, { points: "1", reason });
+  expect(next.payment_id).toBe(fresh.payment_id);
+  expect(next.requests).toBeUndefined();
+  await pay(next.id);
   await pay(rest.id);
-  expect(
-    (await call(finance, path, { points: "1", reason }, 409)).message,
-  ).toBe("REFUND_LIMIT");
+  expect((await call(finance, path, { points: "1", reason })).payment_id).toBe(
+    fresh.payment_id,
+  );
   expect(
     (
       await one(
@@ -466,6 +467,21 @@ it("traces dedicated-to-general refunds to the original payment and rejects a se
     root_order_id: null,
     root_payment_id: null,
   });
+  const purchased = await purchase(recipient.student.id);
+  expect(
+    (
+      await call(
+        finance,
+        "/admin/cards/rollover",
+        {
+          from_card_id: transfer.to_card_id,
+          to_card_id: purchased.card_id,
+          reason,
+        },
+        409,
+      )
+    ).error,
+  ).toBe("MIXED_REFUND_SOURCE");
   await call(
     finance,
     "/admin/cards/" + transfer.to_card_id + "/refund",

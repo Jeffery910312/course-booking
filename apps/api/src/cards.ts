@@ -207,6 +207,13 @@ export function cards(route: Route) {
       ensure(BigInt(from.reserved_points) === 0n, "RESERVED_POINTS");
       const points = BigInt(from.balance_points);
       ensure(points > 0n, "EMPTY_CARD");
+      const { src, dst } = await c.s.one(
+        `select exists(select from card_payment_sources where card_id=$1) src,
+                exists(select from card_payment_sources where card_id=$2) dst`,
+        from.id,
+        to.id,
+      );
+      ensure(src === dst, "MIXED_REFUND_SOURCE");
       return postTransfer(
         c,
         "ROLLOVER",

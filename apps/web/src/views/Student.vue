@@ -26,10 +26,10 @@ import Empty from '../components/Empty.vue'
 import Feedback from '../components/Feedback.vue'
 import Ledger from '../components/Ledger.vue'
 import Modal from '../components/Modal.vue'
-import { dateTime, localInput, money, points, shortId, statusLabel, sum, taipeiISO } from '../lib/format'
+import { dateTime, localInput, money, paymentLabel, points, shortId, statusLabel, sum, taipeiISO } from '../lib/format'
 import { matchesRoom, minuteLabel, remainingSeats, roomName, roomOptions, taipeiDay } from '../lib/calendar'
 import { autoCancelNotice } from '../lib/autoCancel'
-import { useAction, user } from '../lib/state'
+import { useAction, useLatestRequest, user } from '../lib/state'
 
 const route = useRoute()
 const demo = import.meta.env.VITE_DEMO_MODE === 'true'
@@ -166,7 +166,12 @@ const full = ref(false)
 const cancelBooking = ref<Booking>()
 const chosenCard = ref<Card>()
 const ledger = ref<LedgerEntry[]>([])
-const ledgerLoad = useAction()
+const ledgerLoad = useLatestRequest<LedgerEntry[]>()
+function closeLedger() {
+  ledgerLoad.reset()
+  chosenCard.value = undefined
+  ledger.value = []
+}
 const chosenPlan = ref<CardPlan>()
 const couponInput = ref('')
 const couponCode = computed(() => couponInput.value.trim().toUpperCase())
@@ -271,7 +276,7 @@ function leave(item: Waitlist) {
 function viewLedger(card: Card) {
   chosenCard.value = card
   ledger.value = []
-  return ledgerLoad.run(async () => { ledger.value = await get<LedgerEntry[]>('/me/cards/' + card.id + '/ledger') })
+  return ledgerLoad.load(() => get<LedgerEntry[]>('/me/cards/' + card.id + '/ledger'), rows => { ledger.value = rows })
 }
 async function showCheckout(order: Order) {
   checkout.value = order
@@ -563,12 +568,14 @@ function cancelMyOrder(order: Order) {
         <section class="panel stack"><h2>訂單紀錄</h2>
           <Empty v-if="!orders.length && !load.busy.value" text="目前沒有訂單" />
           <article v-for="order in orders" :key="order.id" class="session-row">
-            <CreditCard :size="21" /><div><h3>{{ order.plan_name || ('訂單 #' + shortId(order.id)) }}</h3><p>實付 {{ money(order.total_minor) }} · {{ dateTime(order.created_at) }}</p><p v-if="order.coupon_code">原價 {{ money(order.subtotal_minor) }} · 折抵 {{ money(-BigInt(order.discount_minor)) }} · {{ order.coupon_code }}</p><small v-if="order.last5">末五碼 {{ order.last5 }} · {{ dateTime(order.transfer_at) }}</small><small v-else-if="!order.bank_account_id">現金付款</small></div>
+            <CreditCard :size="21" /><div><h3>{{ order.plan_name || ('訂單 #' + shortId(order.id)) }}</h3><p>應付金額 {{ money(order.total_minor) }} · 實收金額 {{ order.paid_amount_minor == null ? '—' : money(order.paid_amount_minor) }}</p>
+              <p>{{ paymentLabel(order) }} · {{ dateTime(order.created_at) }}</p>
+              <span v-if="order.needs_refund_review" class="badge warning">待退費審查，請洽櫃檯</span><p v-if="order.coupon_code">原價 {{ money(order.subtotal_minor) }} · 折抵 {{ money(-BigInt(order.discount_minor)) }} · {{ order.coupon_code }}</p><small v-if="order.last5">末五碼 {{ order.last5 }} · {{ dateTime(order.transfer_at) }}</small></div>
             <div class="row-end"><Badge :value="order.status" />
               <div class="actions">
                 <button v-if="order.status === 'FULFILLED'" class="secondary small" @click="receiptId = order.id">收據</button>
                 <button v-if="order.status === 'PENDING_PAYMENT' && order.bank_account_id" class="secondary small" @click="order.twqr ? showCheckout(order) : report(order)">{{ order.twqr ? '查看付款資訊' : '回報轉帳' }}</button>
-                <button v-if="order.status === 'PENDING_PAYMENT'" class="danger small" :disabled="busy" @click="cancelOrderTarget = order; error = ''">取消未付訂單</button>
+                <button v-if="!order.needs_refund_review && order.status === 'PENDING_PAYMENT'" class="danger small" :disabled="busy" @click="cancelOrderTarget = order; error = ''">取消未付訂單</button>
               </div>
             </div>
           </article>
@@ -617,7 +624,7 @@ function cancelMyOrder(order: Order) {
       <Feedback :busy="busy" :error="error" /><div class="actions end"><button class="secondary" :disabled="busy" @click="cancelBooking = undefined">保留預約</button><button class="danger" :disabled="busy" @click="cancel(cancelBooking)">確認取消</button></div>
     </Modal>
 
-    <Modal v-if="chosenCard" title="不可變點數流水" @close="chosenCard = undefined">
+    <Modal v-if="chosenCard" title="不可變點數流水" @close="closeLedger">
       <p>{{ chosenCard.plan_snapshot?.name ?? chosenCard.id }}</p><Feedback :busy="ledgerLoad.busy.value" :error="ledgerLoad.error.value" /><Ledger v-if="!ledgerLoad.busy.value" :entries="ledger" />
     </Modal>
 

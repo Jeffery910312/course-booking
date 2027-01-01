@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import Avatar from './components/Avatar.vue'
-import { loginDestination } from './router'
-import { computed, onMounted, onUnmounted, ref, watchEffect } from 'vue'
+import { canView, loginDestination } from './router'
+import { computed, defineAsyncComponent, onMounted, onUnmounted, ref, watch, watchEffect } from 'vue'
 import { RouterLink, RouterView, useRoute, useRouter } from 'vue-router'
 import { ChevronRight, Menu, WifiOff, X } from 'lucide-vue-next'
 import type { Role } from '@booking/shared'
@@ -14,7 +14,7 @@ import BrandMark from './components/BrandMark.vue'
 import QuickJump from './components/QuickJump.vue'
 import ReauthModal from './components/ReauthModal.vue'
 import ThemeCycle from './components/ThemeCycle.vue'
-import { defaultPath, initialize, sessionNotice, selfCheckin, user } from './lib/state'
+import { defaultPath, initialize, sessionNotice, selfCheckin, user, userKey, refreshIdentity } from './lib/state'
 
 const route = useRoute()
 const router = useRouter()
@@ -22,6 +22,27 @@ const role = computed(() => route.meta.role as Role | undefined)
 const links = computed(() => role.value === 'ADMIN' ? adminNavigation(user.value?.roles ?? []) : role.value ? navigation[role.value] : [])
 const active = computed(() => links.value.find(item => item.path === route.path) ?? links.value[0])
 const drawer = ref(false)
+const LockedStation = defineAsyncComponent(() => import('./views/admin/CheckinKiosk.vue'))
+const viewKey = computed(() => userKey.value + route.path)
+const routeAllowed = computed(() => canView(role.value, route.params.page))
+watch(userKey, (next, previous) => {
+  drawer.value = false
+  if (!route.matched.length) return
+  if (selfCheckin.value) {
+    if (route.fullPath !== '/admin/checkin') void router.replace('/admin/checkin')
+  } else if (previous && next && role.value && !routeAllowed.value) {
+    void router.replace(defaultPath())
+  } else if (previous && !next && role.value) {
+    void router.replace({ path: '/login', query: { redirect: route.fullPath } })
+  }
+})
+async function checkIdentity() {
+  if (document.hidden) return
+  try {
+    await refreshIdentity()
+    if (route.path === '/login' && user.value) await router.replace(loginDestination(route.query.redirect))
+  } catch { /* A transient network error must never unlock a station. */ }
+}
 const demo = import.meta.env.VITE_DEMO_MODE === 'true'
 const publicTitle: Record<string,string> = { '/login':'登入','/claim':'帳號認領','/register':'新會員註冊','/explore':'探索課程' }
 watchEffect(() => { document.title = studio.value.studio_name + '｜' + (publicTitle[route.path] ?? active.value?.name ?? '課程預約') })
@@ -37,7 +58,8 @@ const offline = ref(!navigator.onLine)
 function connectivity() { offline.value = !navigator.onLine }
 async function reconnect() {
   connectivity()
-  await initialize()
+  if (user.value) await checkIdentity()
+  else await initialize()
   void checkWriter()
   void loadStudioSettings()
   if (user.value && route.path === '/login') await router.replace(loginDestination(route.query.redirect))
@@ -55,12 +77,14 @@ async function checkWriter() {
 }
 onMounted(() => {
   void loadStudioSettings()
+  document.addEventListener('visibilitychange', checkIdentity)
   window.addEventListener('online', reconnect)
   window.addEventListener('offline', connectivity)
   void checkWriter()
   refresh = setInterval(() => { if (maintenance.value) void checkWriter() }, 15_000)
 })
 onUnmounted(() => {
+  document.removeEventListener('visibilitychange', checkIdentity)
   window.removeEventListener('online', reconnect)
   window.removeEventListener('offline', connectivity)
   clearInterval(refresh)
@@ -68,6 +92,8 @@ onUnmounted(() => {
 </script>
 
 <template>
+  <LockedStation v-if="selfCheckin" :key="userKey" />
+  <template v-else-if="routeAllowed" :key="userKey || 'guest'">
   <section v-if="demo" class="preview-banner message warning">
     <span>GitHub Pages 前端預覽模式（瀏覽器記憶體模擬資料，非正式資料庫與帳務系統）</span>
     <button class="secondary small" @click="reset">重置模擬資料</button>
@@ -85,7 +111,7 @@ onUnmounted(() => {
       </nav>
     </aside>
     <div class="workspace-body">
-      <header v-if="!selfCheckin" class="topbar">
+      <header class="topbar">
         <div class="topbar-inner">
           <button v-if="role === 'ADMIN'" class="icon-button mobile-menu" :aria-expanded="drawer" aria-label="開啟管理選單" @click="drawer = !drawer"><Menu /></button>
           <RouterLink v-if="role !== 'ADMIN'" class="brand" :to="links[0].path"><BrandMark /></RouterLink>
@@ -105,7 +131,7 @@ onUnmounted(() => {
         <div v-if="sessionNotice" class="message success section-head" role="status">{{ sessionNotice }}<button type="button" class="secondary small" @click="sessionNotice = ''">關閉提示</button></div>
         <p v-if="offline" class="message warning connection" role="status"><WifiOff :size="18" />目前離線。請恢復網路後再查詢或送出操作。</p>
         <p v-if="maintenance" class="message warning connection" role="alert">系統正在唯讀維護。請在恢復寫入後，以相同資料重試未確認操作。</p>
-        <RouterView :key="route.path" />
+        <RouterView :key="viewKey" />
       </main>
       <nav v-if="role !== 'ADMIN'" class="bottom-nav" aria-label="主要導覽">
         <RouterLink v-for="item in links" :key="item.path" :to="item.path" :class="{ selected: active?.path === item.path }" :aria-current="active?.path === item.path ? 'page' : undefined"><component :is="item.icon" :size="21" /><span>{{ item.name }}</span></RouterLink>
@@ -123,6 +149,7 @@ onUnmounted(() => {
     <p v-else class="quiet" role="status">正在確認登入狀態…</p>
   </main>
   <ReauthModal />
+  </template>
 </template>
 
 <style scoped>

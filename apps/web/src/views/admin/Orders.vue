@@ -15,7 +15,7 @@ import Empty from '../../components/Empty.vue'
 import Feedback from '../../components/Feedback.vue'
 import { useCommand } from '../../lib/commands'
 import { bankPresets, blankCsv, prepareCsv } from '../../lib/csv'
-import { dateTime, money, points, shortId, statusLabel } from '../../lib/format'
+import { dateTime, money, paymentLabel, points, shortId, statusLabel } from '../../lib/format'
 import { option, reason, select, textField } from '../../lib/forms'
 import { allowed, useAction } from '../../lib/state'
 
@@ -77,8 +77,8 @@ function matchesOrder(item:Order, filter:string) {
 }
 const orderRows = computed(() => orders.value.filter(item => matchesOrder(item,orderFilter.value)))
 function exportOrders(rows:Order[]) {
-  downloadCsv('訂單紀錄.csv',['訂單編號','學員','會員編號','方案','狀態','原價（元）','折抵（元）','實付（元）','建立時間'],
-    rows.map(item => [item.id,item.student_name ?? '',item.member_no ?? '',item.plan_name ?? '',statusLabel(item.status),formatUnits(BigInt(item.subtotal_minor)),formatUnits(BigInt(item.discount_minor)),formatUnits(BigInt(item.total_minor)),item.created_at]))
+  downloadCsv('訂單紀錄.csv',['訂單編號','學員','會員編號','方案','狀態','原價（元）','折抵（元）','應付（元）','實收（元）','付款方式','建立時間'],
+    rows.map(item => [item.id,item.student_name ?? '',item.member_no ?? '',item.plan_name ?? '',statusLabel(item.status),formatUnits(BigInt(item.subtotal_minor)),formatUnits(BigInt(item.discount_minor)),formatUnits(BigInt(item.total_minor)),item.paid_amount_minor == null ? '' : formatUnits(BigInt(item.paid_amount_minor)),paymentLabel(item),item.created_at]))
 }
 const orderLabel = (item: Order) => [item.student_name, item.member_no, item.plan_name, money(item.total_minor), '#' + shortId(item.id)].filter(Boolean).join(' · ')
 const ordersById = computed(() => new Map(orders.value.map(order => [order.id, order])))
@@ -113,6 +113,16 @@ function cash(order: Order) {
     title: '現金收據核帳開卡', description: '訂單 #' + shortId(order.id) + ' · ' + money(order.total_minor) + '。請核對現金收入與收據。',
     fields: [textField('reference', '唯一現金收據號'), reason], button: '核帳並開卡',
   }, async () => { await refresh(); notice.value = '現金訂單已核帳並開卡。' })
+}
+function resolveReview(order: Order) {
+  confirm({
+    title: '確認未入帳結案', button: '確認未入帳結案', destructive: true, fields: [reason],
+    description: orderLabel(order) + '。請核對銀行明細。只有確認未收到款項才可結案並取消訂單。若已收款，請由網銀流水執行「未歸屬轉待退款」。',
+  }, async body => {
+    await write('/admin/orders/' + order.id + '/resolve-refund-review', { resolution: 'CONFIRMED_UNPAID', reason: body.reason })
+    await refresh()
+    notice.value = '已確認未入帳並結案。'
+  })
 }
 function cancelOrder(order: Order) {
   post('/admin/orders/' + order.id + '/cancel', {
@@ -193,13 +203,17 @@ function manual(match: Match) {
   <section v-if="allowed('/admin/orders') && tab === 'orders'" class="panel stack">
     <div class="section-head"><h2>全站訂單</h2><button class="secondary small" :disabled="load.busy.value" @click="refresh">重新整理</button></div>
     <div class="actions" aria-label="訂單狀態快篩"><button v-for="[key,label] in orderFilters" :key="key" class="chip" :class="{selected:orderFilter===key}" :aria-pressed="orderFilter===key" @click="orderFilter=key">{{ label }}（{{ orders.filter(item=>matchesOrder(item,key)).length }}）</button></div>
-    <DataTable searchable :rows="orderRows" :columns="{ plan_name: '方案名稱', student_name: '學員', member_no: '會員編號', status: '狀態', subtotal_minor: '原價', discount_minor: '折抵', coupon_code: '優惠碼', total_minor: '實付', last5: '末五碼', transfer_at: '轉帳時間', created_at: '建立時間' }">
+    <DataTable searchable :rows="orderRows" :columns="{ plan_name: '方案名稱', student_name: '學員', member_no: '會員編號', status: '狀態', subtotal_minor: '原價', discount_minor: '折抵', coupon_code: '優惠碼', total_minor: '應付金額', paid_amount_minor: '實收金額', last5: '末五碼', transfer_at: '轉帳時間', created_at: '建立時間' }">
       <template #toolbar="{rows}"><div><button class="secondary small" :disabled="!rows.length" @click="exportOrders(rows as Order[])">匯出目前訂單 CSV</button></div></template>
       <template #actions="{ row }">
         <button v-if="(row as Order).status === 'FULFILLED' && allowed('/admin/orders/' + (row as Order).id + '/receipt')" class="secondary small" @click="receiptId = (row as Order).id">收據</button>
-        <button v-if="(row as Order).status === 'PENDING_PAYMENT'" class="primary small" @click="cash(row as Order)">收據核帳開卡</button>
-        <button v-if="['PENDING_PAYMENT', 'PENDING_REVIEW'].includes((row as Order).status)" class="danger small" @click="cancelOrder(row as Order)">取消訂單</button>
-        <span v-else-if="(row as Order).bank_account_id" class="quiet">銀行轉帳</span><span v-else class="quiet">現金</span>
+        <span class="quiet">{{ paymentLabel(row as Order) }}</span>
+        <template v-if="(row as Order).needs_refund_review">
+          <small class="message warning">待退費審查。若已收款，請由網銀流水執行「未歸屬轉待退款」。</small>
+          <button class="danger small" @click="resolveReview(row as Order)">確認未入帳結案</button>
+        </template>
+        <button v-else-if="(row as Order).status === 'PENDING_PAYMENT'" class="primary small" @click="cash(row as Order)">收據核帳開卡</button>
+        <button v-if="!(row as Order).needs_refund_review && ['PENDING_PAYMENT', 'PENDING_REVIEW'].includes((row as Order).status)" class="danger small" @click="cancelOrder(row as Order)">取消訂單</button>
       </template>
     </DataTable>
   </section>

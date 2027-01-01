@@ -2,7 +2,7 @@
 import { computed, onMounted, reactive, ref } from 'vue'
 import QRCode from 'qrcode'
 import type { OrderPreviewDTO } from '@booking/shared'
-import { get, write } from '../api/client'
+import { get, RequestError, write } from '../api/client'
 import type { CardPlan, Order, Row } from '../api/types'
 import Feedback from './Feedback.vue'
 import Modal from './Modal.vue'
@@ -16,7 +16,7 @@ const form = reactive({ student_id: '', plan_id: '', coupon_code: '', reference:
 const payment = ref<'transfer' | 'cash'>('transfer')
 const quote = ref<OrderPreviewDTO>()
 const order = ref<Order>()
-const cashDone = ref(false)
+const cashReceived = ref<string>()
 const qr = ref('')
 const action = useAction()
 const quoteBody = computed(() => ({
@@ -29,13 +29,30 @@ onMounted(() => action.run(async () => {
   plans.value = catalog
 }))
 function resetQuote() { quote.value = undefined; action.error.value = '' }
+async function refreshQuote() {
+  const result = await write<OrderPreviewDTO>('/admin/orders/preview', quoteBody.value)
+  const plan = plans.value.find(item => item.id === form.plan_id)
+  if (plan) plan.price_minor = result.subtotal_minor
+  quote.value = result
+}
 function submit() {
   return action.run(async () => {
-    if (!quote.value) { quote.value = await write<OrderPreviewDTO>('/admin/orders/preview', quoteBody.value); return }
+    if (!quote.value) { await refreshQuote(); return }
     const body = { ...quoteBody.value, reason: form.reason.trim() }
     if (payment.value === 'cash') {
-      await write('/admin/orders/cash-checkout', { ...body, reference: form.reference.trim() })
-      cashDone.value = true
+      const expected = String(quote.value.total_minor)
+      try {
+        const result = await write<{ total_minor?: string }>('/admin/orders/cash-checkout',
+          { ...body, reference: form.reference.trim(), expected_total_minor: expected })
+        cashReceived.value = result.total_minor ?? expected
+      } catch (error) {
+        if (error instanceof RequestError && error.code === 'PRICE_CHANGED') {
+          quote.value = undefined
+          try { await refreshQuote() }
+          catch { throw new Error(error.message + '。目前無法更新報價，請稍後重試。') }
+        }
+        throw error
+      }
       emit('saved')
       return
     }
@@ -50,7 +67,7 @@ function submit() {
 <template>
   <Modal title="現場代建單／一鍵現金開卡" :locked="action.busy.value" @close="$emit('close')">
     <Feedback :busy="action.busy.value" :error="action.error.value" />
-    <section v-if="cashDone" class="message success">現金已核帳並開卡，實收 {{ money(quote?.total_minor ?? '0') }}。</section>
+    <section v-if="cashReceived != null" class="message success">現金已核帳並開卡，實收 {{ money(cashReceived) }}。</section>
     <section v-else-if="order" class="stack">
       <p class="message success">已開立待付款單。實付 {{ money(order.total_minor) }}</p>
       <img v-if="qr" class="qr-code" :src="qr" alt="TWQR 轉帳碼" />

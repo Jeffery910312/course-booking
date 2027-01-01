@@ -2,8 +2,12 @@ import { randomBytes, createHash, scrypt, timingSafeEqual } from "node:crypto";
 import { pool } from "@booking/db";
 import type { PoolClient } from "pg";
 import type { FastifyRequest, FastifyReply } from "fastify";
-import type { Principal, ErrorCode, Role } from "@booking/shared";
+import type { Principal as SharedPrincipal, ErrorCode, Role } from "@booking/shared";
 import { z } from "zod";
+type Principal = SharedPrincipal & {
+  kiosk_mode?: boolean;
+  session_scope?: "FULL" | "KIOSK";
+};
 export { z };
 export const id = z.uuid(),
   str = z.string().trim().min(1).max(240),
@@ -141,10 +145,13 @@ export async function renew() {
       process.env.ISOLATED_TEST === "1" ||
       (process.env.NODE_ENV !== "production" &&
         process.env.EMBEDDED_LOCAL === "1"));
-  return pool.query(
+  const result = await pool.query(
     "update write_leases set lease_until=clock_timestamp()+interval '45 seconds' where scope='business' and holder_node_id=$1 and epoch=$2 and state='ACTIVE' and (lease_until>clock_timestamp() or $3)",
     [node(), epoch(), autoReclaim],
   );
+  if (result.rowCount === 0)
+    console.error(JSON.stringify({ event: "write_lease_renew_zero_rows", node: node(), epoch: epoch() }));
+  return result;
 }
 function isLoopbackAddr(addr: string | undefined): boolean {
   if (!addr) return false;
@@ -156,6 +163,7 @@ function isLoopbackAddr(addr: string | undefined): boolean {
   );
 }
 export function clientIp(req: FastifyRequest): string {
+  if (process.env.TRUST_PROXY === "false") return req.ip;
   const remote = req.socket?.remoteAddress;
   if (isLoopbackAddr(remote)) {
     const cf = req.headers["cf-connecting-ip"];
@@ -175,6 +183,7 @@ export type Ctx = {
   reply: FastifyReply;
   ref: string;
   before?: unknown;
+  afterCommit?: () => void;
 };
 export type Access = Role | "ANY" | "PUBLIC" | "FINANCE";
 export type Route = <T extends z.ZodType>(

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import Modal from '../../components/Modal.vue'
 import PersonLabel from '../../components/PersonLabel.vue'
 import { nextTick, onMounted, onUnmounted, ref } from 'vue'
 import { get } from '../../api/client'
@@ -8,7 +9,7 @@ import CheckinScanner from '../../components/CheckinScanner.vue'
 import Feedback from '../../components/Feedback.vue'
 import { dateTime } from '../../lib/format'
 import { prepareCheckinSound } from '../../lib/sound'
-import { selfCheckin as kiosk, useLatestRequest } from '../../lib/state'
+import { selfCheckin as kiosk, useLatestRequest, useAction, lockKiosk, unlockKiosk } from '../../lib/state'
 
 const sound = ref(true)
 const scanner = ref<InstanceType<typeof CheckinScanner>>()
@@ -21,9 +22,10 @@ const clock = ref(new Date())
 const taipei = new Intl.DateTimeFormat('zh-TW',{ timeZone:'Asia/Taipei', dateStyle:'full', timeStyle:'medium', hourCycle:'h23' })
 let timeout: number | undefined
 let interval: number | undefined
-let ownsFullscreen = false
-let generation = 0
-let app: HTMLElement | null
+const transition = useAction()
+const unlocking = ref(false)
+const password = ref('')
+const email = ref('')
 function clearFeedback() {
   window.clearTimeout(timeout)
   response.value = undefined
@@ -51,32 +53,27 @@ function failed(message: string) {
   error.value = message
   timeout = window.setTimeout(clearFeedback,5000)
 }
-async function enter() {
+function enter() {
   if (sound.value) prepareCheckinSound()
-  board.value = undefined
-  state.reset()
-  kiosk.value = true
-  app = document.getElementById('app')
-  const id = ++generation
-  void nextTick(() => { if (id === generation && app) app.inert = true })
-  if (document.fullscreenElement || !document.documentElement.requestFullscreen) return
-  try {
-    await document.documentElement.requestFullscreen()
-    if (id === generation) ownsFullscreen = true
-    else if (document.fullscreenElement) await document.exitFullscreen()
-  } catch { /* The fixed overlay also works without browser fullscreen. */ }
+  return transition.run(async () => {
+    try {
+      if (!document.fullscreenElement) await document.documentElement.requestFullscreen?.()
+    } catch { /* The immersive layout works without fullscreen. */ }
+    await lockKiosk()
+  })
 }
-function restoreScreen() {
-  generation++
-  if (app) app.inert = false
-  if (ownsFullscreen && document.fullscreenElement) void document.exitFullscreen().catch(() => {})
-  ownsFullscreen = false
+function cancelExit() {
+  password.value = email.value = transition.error.value = ''
+  unlocking.value = false
+  void nextTick(() => scanner.value?.focus())
 }
 function exit() {
-  restoreScreen()
-  clearFeedback()
-  kiosk.value = false
-  void refresh()
+  return transition.run(async () => {
+    try {
+      await unlockKiosk(password.value, email.value)
+      if (document.fullscreenElement) await document.exitFullscreen().catch(() => {})
+    } finally { password.value = '' }
+  })
 }
 function toggleSound() { sound.value = !sound.value; if (sound.value) prepareCheckinSound() }
 onMounted(() => {
@@ -86,7 +83,7 @@ onMounted(() => {
     if (!kiosk.value && clock.value.getSeconds() % 30 === 0 && !state.busy.value) void refresh()
   },1000)
 })
-onUnmounted(() => { kiosk.value = false; restoreScreen(); clearFeedback(); window.clearInterval(interval); state.reset() })
+onUnmounted(() => { clearFeedback(); window.clearInterval(interval); state.reset() })
 </script>
 
 <template>
@@ -95,11 +92,11 @@ onUnmounted(() => { kiosk.value = false; restoreScreen(); clearFeedback(); windo
       <div class="section-head"><span class="badge good">USB 掃碼器就緒（SUNMI NS010 / 鍵盤掃碼）</span><div class="actions">
         <button class="secondary small" :aria-pressed="sound" @click="toggleSound">提示音{{ sound ? '開啟' : '關閉' }}</button>
         <button class="secondary small" :disabled="state.busy.value" @click="refresh">重新整理</button>
-        <button class="primary small" @click="enter">切換學員自助模式</button>
+        <button class="primary small" :disabled="transition.busy.value" @click="enter">啟動自助報到看板</button>
       </div></div>
       <CheckinScanner ref="scanner" endpoint="/admin/checkin/scan" inline :sound="sound" @checked="checked" />
     </section>
-    <Feedback :busy="state.busy.value" :error="state.error.value" />
+    <Feedback :busy="state.busy.value" :error="transition.error.value || state.error.value" />
     <div v-if="board" class="card-grid">
       <section class="panel stack" aria-label="今日場次報到進度">
         <h2>今日場次報到進度</h2><p>{{ board.taipei_date }}（台北）</p>
@@ -119,7 +116,7 @@ onUnmounted(() => { kiosk.value = false; restoreScreen(); clearFeedback(); windo
   </div>
   <Teleport v-else to="body">
     <main class="self-checkin" aria-label="學員自助報到看板" @click="focusBlank">
-      <div class="actions end self-controls"><button class="secondary small" :aria-pressed="sound" @click="toggleSound">音效{{ sound ? '開啟' : '關閉' }}</button><button class="secondary small" @click="exit">結束自助模式</button></div>
+      <div class="actions end self-controls"><button class="secondary small" :aria-pressed="sound" @click="toggleSound">音效{{ sound ? '開啟' : '關閉' }}</button><button class="secondary small" @click="unlocking = true">結束自助模式</button></div>
       <section class="self-content stack">
         <BrandMark /><time>{{ taipei.format(clock) }}</time>
         <Transition name="checkin-feedback" mode="out-in">
@@ -135,6 +132,14 @@ onUnmounted(() => { kiosk.value = false; restoreScreen(); clearFeedback(); windo
         </Transition>
         <CheckinScanner ref="scanner" endpoint="/admin/checkin/scan" inline kiosk :sound="sound" @checked="checked" @failed="failed" @scanning="clearFeedback" />
       </section>
+      <Modal v-if="unlocking" title="驗證工作人員身分以離開自助模式" :locked="transition.busy.value" @close="cancelExit">
+        <form class="stack" autocomplete="off" @submit.prevent="exit">
+          <label>工作人員信箱（選填，留空使用原帳號）<input v-model="email" type="email" autocomplete="off" /></label>
+          <label>工作人員密碼<input v-model="password" autofocus type="password" maxlength="256" required autocomplete="off" /></label>
+          <Feedback :error="transition.error.value" />
+          <button class="primary" :disabled="transition.busy.value">驗證並離開</button>
+        </form>
+      </Modal>
     </main>
   </Teleport>
 </template>

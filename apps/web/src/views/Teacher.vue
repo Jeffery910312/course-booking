@@ -19,7 +19,8 @@ import Statement from '../components/Statement.vue'
 import { dateTime, money, points, shortId, sum, today } from '../lib/format'
 import { matchesRoom, roomName, roomOptions } from '../lib/calendar'
 import { autoCancelNotice } from '../lib/autoCancel'
-import { useAction, useLatestRequest, user } from '../lib/state'
+import { useAttendance } from '../lib/attendance'
+import { useAction, user } from '../lib/state'
 
 const route = useRoute()
 type TeacherSession = Omit<Session, 'points_cost'> & { points_cost?: string }
@@ -37,13 +38,11 @@ const scheduleDetail = ref<TeacherSession>()
 const estimate = ref<Estimate[]>([])
 const actualAttendance = ref<Record<string, number>>({})
 const statements = ref<PayStatement[]>([])
-const users = ref<Attendance[]>([])
-const choices = ref<Record<string, string>>({})
+const { students: users, choices, roster, confirming: completeConfirm, records, blocked, summary,
+  load: loadRoster, complete: submitCompletion } = useAttendance('/teachers/me')
 const selected = ref<TeacherSession>()
 const statement = ref<PayStatement>()
-const completeConfirm = ref(false)
 const load = useAction()
-const roster = useLatestRequest<Attendance[]>()
 const { busy, error, notice, run } = useAction()
 const isActual = (item: TeacherSession) => (item.actual_teacher_id ?? item.scheduled_teacher_id) === user.value?.teacher_id
 const scheduleLabel = (item: TeacherSession) => !isActual(item) ? '已改派' : item.scheduled_teacher_id === user.value?.teacher_id ? '本人原排班' : '代課'
@@ -53,11 +52,6 @@ function goToAttendance(item: TeacherSession) {
   void router.push({ path: '/teacher/attendance', query: { session: item.id } })
 }
 const attendanceSessions = computed(() => schedule.value.filter(item => isActual(item) && item.status !== 'CANCELLED'))
-const pending = computed(() => users.value.filter(item => !item.status || item.status === 'CONFIRMED'))
-const records = computed(() => users.value.flatMap(item => {
-  const status = choices.value[item.booking_id]
-  return status !== item.status && (status === 'ATTENDED' || status === 'NO_SHOW') ? [{ booking_id: item.booking_id, status }] : []
-}))
 const totalPay = computed(() => sum(estimate.value, item => item.amount_minor))
 const actualTotal = computed(() => estimate.value.every(item => item.session_id in actualAttendance.value)
   ? Object.values(actualAttendance.value).reduce((total, count) => total + count, 0)
@@ -122,9 +116,7 @@ async function refresh() {
 onMounted(refresh)
 function openRoster(session: TeacherSession) {
   selected.value = session
-  users.value = []
-  choices.value = {}
-  return roster.load(() => get<Attendance[]>('/teachers/me/sessions/' + session.id + '/students'), value => { users.value = value; choices.value = Object.fromEntries(value.map(item => [item.booking_id, item.status ?? ''])) })
+  return loadRoster(session.id)
 }
 function markAllAttended() {
   choices.value = Object.fromEntries(users.value.map(item => [item.booking_id, 'ATTENDED']))
@@ -142,8 +134,7 @@ function complete() {
   const session = selected.value
   if (!session) return
   return run(async () => {
-    await write('/teachers/me/sessions/' + session.id + '/complete')
-    completeConfirm.value = false
+    if (!await submitCompletion(session.id)) return
     notice.value = '已完成課程並鎖定計薪快照。'
     await refresh()
   })
@@ -197,13 +188,15 @@ function showStatement(summary: PayStatement) {
       <div class="actions"><CheckinScanner endpoint="/teachers/me/checkin/scan" @checked="selected?.id === $event.session_id && openRoster(selected)" /></div>
       <section class="panel stack">
         <label>實際授課場次
-          <select :value="selected?.id ?? ''" :disabled="busy" @change="event => { const item = attendanceSessions.find(session => session.id === (event.target as HTMLSelectElement).value); if (item) openRoster(item); else { roster.reset(); selected = undefined; users = []; choices = {} } }">
+          <select :value="selected?.id ?? ''" :disabled="busy" @change="event => { const item = attendanceSessions.find(session => session.id === (event.target as HTMLSelectElement).value); if (item) openRoster(item); else { loadRoster(''); selected = undefined } }">
             <option value="">選擇場次</option>
             <option v-for="item in attendanceSessions" :key="item.id" :value="item.id">{{ dateTime(item.starts_at) }} · {{ item.name || shortId(item.id) }}</option>
           </select>
         </label>
         <Empty v-if="!attendanceSessions.length && !load.busy.value" text="沒有可點名的實際授課場次" />
         <Feedback :busy="roster.busy.value" :error="roster.error.value" />
+        <p v-if="records.length" class="message warning" role="alert">尚有未儲存的點名修改，請先儲存點名再完課</p>
+        <button v-if="selected && roster.error.value" disabled class="secondary">完課確認</button>
         <template v-if="selected && !roster.error.value && !roster.busy.value">
           <div class="section-head"><h2>學生名單</h2><button v-if="selected.status === 'PUBLISHED' && users.length" class="secondary small" :disabled="busy" @click="markAllAttended">全部標記出席</button><Badge :value="selected.status" /></div>
           <p v-if="Date.now() < Date.parse(selected.starts_at)" class="quiet">開課後即可送出點名。</p>
@@ -218,7 +211,7 @@ function showStatement(summary: PayStatement) {
           </article>
           <div v-if="selected.status === 'PUBLISHED'" class="actions">
             <button class="primary" :disabled="busy || !records.length || Date.now() < Date.parse(selected.starts_at)" @click="saveAttendance">送出點名（{{ records.length }}）</button>
-            <button class="secondary" :disabled="busy || !!pending.length || Date.now() < Date.parse(selected.ends_at)" @click="completeConfirm = true; error = ''">完課確認</button>
+            <button class="secondary" :disabled="busy || blocked || Date.now() < Date.parse(selected.ends_at)" @click="completeConfirm = true; error = ''">完課確認</button>
           </div>
           <p v-if="selected.status !== 'COMPLETED'" class="quiet">下課且所有學生點名完成後，可確認完課並鎖定計薪快照。</p>
         </template>
@@ -265,9 +258,10 @@ function showStatement(summary: PayStatement) {
 
     <Modal v-if="statement" title="薪資單明細" @close="statement = undefined"><Statement :statement="statement" :teacher-account="user?.email" /></Modal>
     <Modal v-if="completeConfirm" title="確認完課" :locked="busy" @close="completeConfirm = false">
+      <p><strong>{{ summary }}</strong></p>
       <p>確認後將核銷課程點數，並鎖定這堂課的計薪快照。</p>
       <Feedback :busy="busy" :error="error" />
-      <div class="actions end"><button class="secondary" :disabled="busy" @click="completeConfirm = false">返回</button><button class="primary" :disabled="busy" @click="complete">確認完課</button></div>
+      <div class="actions end"><button class="secondary" :disabled="busy" @click="completeConfirm = false">返回</button><button class="primary" :disabled="busy || blocked" @click="complete">確認完課</button></div>
     </Modal>
   </template>
 </template>

@@ -1,4 +1,4 @@
-# Course Booking v0.8.1 後端 API 合約
+# Course Booking v0.8.2 後端 API 合約
 
 本版單一營運組織，單筆訂單一張卡。所有路徑以 `/api/v1` 開頭，健康檢查除外。前端部署使用同源相對路徑。Vite 開發時將 /api 與 /health proxy 到 http://127.0.0.1:3000。API 偵測到 apps/web/dist/index.html 時同埠提供 SPA，前端更新後重啟後端。
 
@@ -40,7 +40,7 @@ Node.js 24.22.1。未設定 DATABASE_URL 時以本機一般使用者啟動 Postg
 ### 請求慣例
 
 * JSON UTF-8，直接回傳物件或陣列，不包 data。成功 200。時間採 ISO 8601 含 Z 或 offset，最多毫秒，日期 YYYY-MM-DD。區間 [start,end)，課卡截止時間包含端點。id 為 UUID。全版金額為「分」、點數為「百分之一點」的十進位字串，例如 8000 元為 "800000"，半點為 "50"，絕不轉 JS Number。人數、分鐘、門檻及基點為整數。
-* 登入後 fetch 使用 credentials: 'include'，Cookie sid 為 HttpOnly、SameSite=Lax，預設 12 小時。重整時 GET /me 取得 csrfToken。所有已登入的 POST、PATCH、DELETE 帶 X-CSRF-Token。除 /auth/* 外寫入一律帶 Idempotency-Key（8–128 字元英數及 -_.:，建議 crypto.randomUUID()）。同一操作重送需沿用同一 Key、URL 與完整 JSON，新操作要換 Key。預覽也使用新 Key。請求內容不同重用 Key 回 409。
+* 登入後 fetch 使用 credentials: 'include'，Cookie sid 為 HttpOnly、SameSite=Lax，預設 12 小時。重整時 GET /me 取得 csrfToken。所有已登入的 POST、PATCH、DELETE 帶 X-CSRF-Token。除 `/auth/*` 與 Kiosk 進出端點外，已登入寫入一律帶 Idempotency-Key（8–128 字元英數及 -_.:，建議 crypto.randomUUID()）。同一操作重送需沿用同一 Key、URL 與完整 JSON，新操作要換 Key。預覽也使用新 Key。請求內容不同重用 Key 回 409。
 * 下表 A 為依資源授權的管理端點，F 為依資源授權且寫入須重驗密碼的管理端點，T 為 TEACHER，S 為 STUDENT，U 為任一已登入身分。GET 不需二次驗證。重驗密碼可用 `X-Reauth-Password-B64`（以 UTF-8 編碼密碼後做標準 Base64）或相容標頭 `X-Reauth-Password`，只在 HTTPS 傳送，不持久保存或寫入 log。空 body 用 {}。無篩選參數的 GET 不接受額外 query。
 * 角色授權與重驗密碼是兩道獨立檢查。F 標示端點需要重驗密碼，實際可操作角色由路徑及資料範圍決定。若同時帶兩種密碼標頭，以 `X-Reauth-Password-B64` 為準。格式錯誤或密碼不符回 403 `REAUTH`。
 * 錯誤格式 {error,message?}。400 INVALID / IDEMPOTENCY_REQUIRED，401 UNAUTHORIZED，403 FORBIDDEN / REAUTH / CSRF，404 NOT_FOUND（也可能是對象狀態不可操作），409 CONFLICT / FULL / INSUFFICIENT_POINTS / IDEMPOTENCY_CONFLICT / PERIOD_CLOSED，429 RATE_LIMIT，503 FENCED，500 INTERNAL。503 不得離線承諾成功。未知提交結果先用原 Key 查回，授權及 CSRF 仍會重驗。
@@ -156,7 +156,7 @@ Migration 021 將官方品牌圖標固定為 `logo_style='BRAND'`、`logo_text='
 |POST /me/password|U|`{current_password,new_password}`，新密碼 12–256 字元。須 CSRF 與 Idempotency-Key → `{ok,revoked_sessions}`，撤銷其他裝置工作階段，保留目前裝置|
 |POST /admin/users/:id/reset-password|F|`{reason}` → 核發一次性重設碼並撤銷目標工作階段。同 Key 重送不再回傳明碼|
 |POST /admin/users/:id/status|F|`{status,reason}`，status 限 `ACTIVE`、`SUSPENDED`；停權撤銷登入工作階段|
-|POST /admin/users/:id/roles|F|`{roles,reason}` → `{id,roles}`，提交完整欲保留的管理角色清單。既有師生身分會保留；新增師生身分需對應主檔。管理員不可移除自己的全部管理角色|
+|POST /admin/users/:id/roles|F|`{roles,reason}` → `{id,roles}`，提交完整欲保留的管理角色清單。既有師生身分會保留；新增師生身分需對應主檔。管理員不可移除自己的全部管理角色。非 ADMIN 為自己新增任何管理角色回 403 FORBIDDEN|
 |POST /auth/claim/request|公開|email → {ok:true}，不透露是否存在，登記請求，由櫃檯核對身分|
 |GET /admin/claims|A|待認領申請 [{user_id,email,created_at}]|
 |POST /admin/claims/:id/issue|F|:id 是 user_id，reason → {code}，櫃檯私下交付一次性碼，有效 15 分鐘，重發使舊碼失效。同 Key 再送只回 {issued:true,code:null}，未保存明碼，遺失需換 Key 重新核發|
@@ -211,7 +211,9 @@ Migration 021 將官方品牌圖標固定為 `logo_style='BRAND'`、`logo_text='
 
 自助註冊每個來源 IP 每分鐘最多 10 次，超過回 429。設定 `ALLOW_SELF_REGISTRATION=false` 時回 403 `REGISTRATION_DISABLED`，未設定時開放。註冊只授予 `STUDENT` 角色，無需既有登入、CSRF 或冪等鍵。Email 轉小寫，重複回 409 `EMAIL_EXISTS`。密碼 12–256 字元，本名去除首尾空白後為 1–120 字元，暱稱最多 60 字元且省略時為空字串。電話與兩個緊急聯絡欄可省略或為 `null`，字串去除首尾空白後最多 240 字元。傷病備註可省略，字串去除首尾空白後最多 4,000 字元。
 
-`waiver_accepted` 必須是布林 `true`。`waiver_version` 省略時簽署交易當下的啟用版本，應送出使用者實際閱讀的版本。註冊或補簽若遇版本變更，回 409 `WAIVER_VERSION_MISMATCH`，重新載入切結書並請會員確認。簽署紀錄含 `id,created_at,student_id,template_id,version,content_digest,agreed_at,ip`，保存模板內容摘要、簽署時間與來源 IP。
+Migration 022 的 `guard_waiver_template_immutable` 限制既有模板只能切換 `active`，禁止修改 ID、建立時間、版本、標題或內文。修訂須發布新版本，保留既有簽署依據。
+
+`waiver_accepted` 必須是布林 `true`。`waiver_version` 若提供須為正整數，省略時簽署交易當下的啟用版本，應送出使用者實際閱讀的版本。註冊或補簽若遇版本變更，回 409 `WAIVER_VERSION_MISMATCH`，重新載入切結書並請會員確認。簽署紀錄含 `id,created_at,student_id,template_id,version,content_digest,agreed_at,ip`，保存模板內容摘要、簽署時間與來源 IP。
 
 360° 檔案的 `waiver` 固定含 `{current_version,signed,signed_version,agreed_at}`。無啟用模板時 `current_version=null`。沒有簽署時 `signed_version` 與 `agreed_at` 為 `null`。只有最近一次簽署與啟用模板版本相同時 `signed=true`。
 
@@ -312,7 +314,7 @@ POST /admin/sessions/:id/substitute（A）傳 actual_teacher_id,reason → 更�
 |方法及路徑|權限|輸入 → 回應|
 |---|---|---|
 |GET /cohorts、GET /admin/cohorts|U / A|期班清單（含 `course_name`, `teacher_name`, `room_name`, `session_count`, `future_session_count`, `enrolled_count`, `remaining_seats`, `active_direct_price_minor`, `is_early_bird`, `sessions[]`）|
-|GET /admin/cohorts/:id/enrollments|A|期班學員名單（含 `student_name`, `email`, `payment_mode`, `status`, `points_charged`, `value_charged_minor`）|
+|GET /admin/cohorts/:id/enrollments|A|期班學員名單（含 `student_name`, `email`, `payment_mode`, `status`, `points_charged`, `value_charged_minor`）。無財務權限時省略 `value_charged_minor`|
 |GET /admin/cohorts/under-minimum|A|已達報名截止但低於 `min_students` 的 OPEN 期班；未設定截止時以首個未取消場次前 24 小時為準，回傳 `enrolled_count`、`first_starts_at`|
 |PATCH /admin/cohorts/:id|A|`{name?,description?,enrollment_deadline?,allow_drop_in?,status?}`，至少一個欄位。截止可為 null，狀態僅 OPEN／CLOSED|
 |GET /me/cohorts|S|本人的期班報名紀錄及期班狀態、起訖日期|
@@ -320,7 +322,7 @@ POST /admin/sessions/:id/substitute（A）傳 actual_teacher_id,reason → 更�
 |POST /admin/cohorts|F|建立期班（含 `name,description?,course_id,scheduled_teacher_id,room_id?,capacity,min_students?,pricing_mode,total_points,direct_price_minor?,early_bird_price_minor?,early_bird_until?,weekdays,start_minute,duration_minutes,start_date,end_date,enrollment_deadline?,allow_drop_in?,cancel_hours?,conflict_policy?`）→ `{cohort,created_count,created_ids,skipped}`|
 |POST /cohorts/:id/enroll/preview、POST /cohorts/:id/enroll|S|`{}` → 點數整期報名預覽／原子報名（跨卡精準分攤零餘數）|
 |POST /cohorts/:id/order|S|`{coupon_code?}` → 直購期班建單（自動套用早鳥價與折價券），回傳訂單加 `is_early_bird`, `twqr`|
-|POST /admin/cohorts/:id/withdraw|F|`{student_id,reason}` → 單一學員退班，原路退還未來未點名場次，回 `{cohort_id,student_id,cancelled_sessions,refunded_points,refunded_value_minor}`|
+|POST /admin/cohorts/:id/withdraw|F|`{student_id,reason}` → 單一學員退班，無財務權限時省略 `refunded_value_minor`。原路退還未來未點名場次，回 `{cohort_id,student_id,cancelled_sessions,refunded_points,refunded_value_minor?}`|
 |POST /admin/cohorts/:id/cancel|F|`{reason}` → 整期流班取消並全額退點通知，回 `{cohort_id,cancelled_sessions,cancelled_session_ids}`|
 |GET /special-classes、GET /admin/special-classes|U / A|特別課列表（含 `course_name`, `teacher_name`, `room_name`, `points_cost`, `active_direct_price_minor`, `is_early_bird`, `remaining_seats`）|
 |PATCH /admin/special-classes/:id|A|`{special_title?,special_description?,guest_teacher_name?,cancel_hours?}`，至少一個欄位，限 PUBLISHED 特別課。客座姓名可為 null，取消時數為 0–720 整數|
@@ -337,17 +339,18 @@ POST /admin/sessions/:id/substitute（A）傳 actual_teacher_id,reason → 更�
 |DELETE /admin/coupons/:id|F|{} → 停用折價券（active=false）|
 |POST /orders/preview|S|plan_id,coupon_code? → {plan_id,subtotal_minor,discount_minor,total_minor,coupon}（依整數基點向下取整元計算折後實付）|
 |POST /orders|S|plan_id,coupon_code? → {id,student_id,subtotal_minor,discount_minor,total_minor,coupon_id,coupon_code,coupon_snapshot,status,bank_account_id,twqr}，TWQR 與核銷對應折後實付 total_minor；未配置銀行時 twqr=null|
-|GET /me/orders、GET /admin/orders|S / A|訂單列含 last5,transfer_at，PENDING_PAYMENT → PENDING_REVIEW → FULFILLED|
+|GET /me/orders、GET /admin/orders|S / A|訂單列含 `last5,transfer_at,payment_method,paid_amount_minor`。付款方式為 CASH 或 BANK，實付為分字串，尚無付款時兩個付款欄位均為 null。PENDING_PAYMENT → PENDING_REVIEW → FULFILLED|
 |GET /me/orders/:id/receipt|S|本人已核帳訂單收據，見下方[正式購卡與交易收據](#正式購卡與交易收據)|
 |GET /admin/orders/:id/receipt|ADMIN、FINANCE_ADMIN|已核帳訂單收據，相同結構|
 |POST /admin/orders/preview|A|`{student_id,plan_id,coupon_code?}` → 代客預覽一般方案價格|
 |POST /admin/orders|A|`{student_id,plan_id,coupon_code?,reason}` → 代客建立訂單|
-|POST /admin/orders/cash-checkout|F|`{student_id,plan_id,coupon_code?,reason,reference}` → 同交易完成現金建單、收款核帳及開卡|
+|POST /admin/orders/cash-checkout|F|`{student_id,plan_id,coupon_code?,reason,reference,expected_total_minor?}` → 同交易建單、收款及開卡，回 `{order_id,card_id,payment_id,total_minor}`。建議帶預覽折後總額（正整數分字串），若與重算結果不同，回 409 `PRICE_CHANGED` 並回滾。重新預覽並請學員確認後再送出|
 |POST /orders/:id/payment-proof|S|last5（五位字串）,transfer_at → 訂單列|
 |POST /orders/:id/cancel|S|{} → 取消本人的未付訂單。已有付款申報時交由管理端處理|
 |POST /admin/orders/:id/cancel|F|`{reason}` → 取消未付／待審訂單，釋放有效席位與折價券；已開卡訂單走退款|
+|POST /admin/orders/:id/resolve-refund-review|F|ADMIN、FINANCE_ADMIN 須二次驗證。`{resolution:"CONFIRMED_UNPAID",reason}` 僅限 `PENDING_REVIEW` 且 `needs_refund_review=true`，否則回 409 `ORDER_NOT_IN_REFUND_REVIEW`。成功取消、清除複核標記並釋放席位和折價券|
 |POST /admin/orders/:id/confirm-payment|F|reference（唯一現金收據號）,reason → {order_id,card_id,payment_id}。僅限 PENDING_PAYMENT 的現金訂單，不代替銀行核銷|
-|POST /admin/bank/import|F|{csv,mapping?} → {inserted,duplicates,matches}|
+|POST /admin/bank/import|F|{csv,mapping?} → {inserted,duplicates,matches}。任一列 `tx_date` 落在已關帳區間（含起日、不含迄日）回 409 `PERIOD_CLOSED`，整批回滾|
 |GET /admin/bank/matches|A|所有尚未核銷的比對列|
 |POST /admin/bank/settle-green|F|entry_ids（1–200 筆 UUID 陣列）→ 發卡結果陣列，交易內重新核對，全批成功或回滾|
 |POST /admin/bank/:id/match|F|order_id,reason → 單筆發卡結果，要求已申報匯款、收款帳戶及金額相同|
@@ -408,9 +411,13 @@ POST /admin/sessions/:id/substitute（A）傳 actual_teacher_id,reason → 更�
 
 ### 專屬卡轉通用卡的退款溯源
 
-直接購買的課卡以 `student_cards.root_payment_id` 與 `root_order_id` 記錄原付款及訂單。期班或特別課的專屬卡以 `POST /admin/cards/:id/convert-to-general` 轉為同學員的通用卡時，新卡沿用來源卡的兩個欄位。這筆 ROLLOVER 移轉剩餘可用點數及價值。一般續購結轉併入既有目標卡時，沿用目標卡自身的收款溯源。跨學員 TRANSFER 新建的受讓卡不承接原付款、訂單或訂單項目，不能從受讓卡申請原付款退款。
+直接購買的課卡以 `student_cards.root_payment_id` 與 `root_order_id` 記錄原付款及訂單。期班或特別課的專屬卡以 `POST /admin/cards/:id/convert-to-general` 轉為同學員的通用卡時，新卡沿用來源卡的兩個欄位。這筆 ROLLOVER 移轉剩餘可用點數及價值。一般 `ROLLOVER` 併入既有目標卡時，兩卡須同有付款來源或同無來源，混合回 409 `MIXED_REFUND_SOURCE`。`card_payment_sources` 保留目標卡原來源，另依結轉價值記錄承接的付款、訂單、轉移 ID 及可退上限。跨學員 TRANSFER 新建的受讓卡不承接原付款、訂單或訂單項目，不能從受讓卡申請原付款退款。
 
-申請退款時，以卡片的原付款優先查找收款，未填 `root_payment_id` 的直接購買卡可由訂單項目追查。原訂單必須屬於目前持卡學員。端點鎖定卡片與原付款，依可用點值分攤退款金額，保留點數與價值維持原額。同一原付款下所有 APPROVED／PAID 退款加上本筆金額不得超過原收款，且本筆須為正額，否則回 409（`error=CONFLICT`、`message=REFUND_LIMIT`）。核准寫入 `REFUND_DEBIT` 並借記 AVAILABLE、貸記 REFUND_PAYABLE，實際付款後再呼叫 `POST /admin/refunds/:id/pay`，借記 REFUND_PAYABLE、貸記 CASH 或 BANK。
+`POST /admin/cards/:id/refund` 對仍為 ACTIVE 但已到期的一般卡回 409 `CARD_EXPIRED`。鎖定課卡及同學員的來源付款，保留預約點數與價值，只按可用點值退款。先分配本卡原付款，再按來源首次記錄時間及付款 ID 分配。各筆可退額取該卡對該付款的剩餘額度與該付款跨卡剩餘實收額兩者較小值，均扣除未取消的退款。無來源回 404，額度不足回 409（`message=REFUND_LIMIT`）。
+
+- 只用一筆付款時直接回該筆 APPROVED 退款請求。
+- 跨付款時，頂層沿用第一筆請求欄位，另回 `requests`（含第一筆）、`total_points` 與 `total_amount_minor`（整數字串）。逐筆處理陣列中的 `id`，勿再加計頂層金額或重複打款。
+- 每筆核准寫入 `REFUND_DEBIT` 並借記 AVAILABLE、貸記 REFUND_PAYABLE。實際付款後逐筆呼叫 `POST /admin/refunds/:id/pay`，借記 REFUND_PAYABLE、貸記 CASH 或 BANK。
 
 ### 續購結轉與學員轉讓
 
@@ -421,6 +428,8 @@ POST /admin/sessions/:id/substitute（A）傳 actual_teacher_id,reason → 更�
 * 找不到卡或有效受讓學員回 404。卡片狀態、歸屬或結轉條件不符回 409 CONFLICT，轉讓超過可用點數回 409 INSUFFICIENT_POINTS。CARD_BALANCE 核對每組雙邊點數、分值及流水歸屬，ORDER_BANK 核對受讓卡的發卡來源、價值批次與分錄。
 
 銀行設定 BANK_CODE 三碼、BANK_ACCOUNT 最多 16 碼。TWQR 用 UTF-8 編碼回傳字串，不改大小寫或自行編碼分隔符。金額 D1 用分，售價只接受整元。銀行可能收取跨行手續費，不應用 QR 畫面或學生申報作付款證明。正式收款前以真實銀行 App 核對帳號、金額、支援性。
+
+`needs_refund_review=true` 時，學員及管理端一般取消均回 409 `REFUND_REVIEW_REQUIRED`。財務確認未入帳才可用 `resolve-refund-review`。已入帳且需取消退款時，以對應未核銷明細呼叫 `POST /admin/bank/:id/unallocated-refund`，指定訂單與 `CANCEL_ORDER_AND_REFUND`。
 
 未歸屬入帳是銀行入款與應付退款，與售卡收款分開。三種處置均以該筆尚未核銷入帳的全額建立退款請求。實際退款後，再以 `/admin/refunds/:id/pay` 登記付款。
 
@@ -459,10 +468,10 @@ CSV 一律用 UTF-8 字串放入 JSON，最多 5000 列，整體請求上限 4 M
 |DELETE /admin/waitlist/:id|A|`{reason?}` → 移除 WAITING 候補，回 CANCELLED|
 |GET /teachers/me/sessions/:id/students|T|本人實際授課名單，含 `booking_id,name,real_name,nickname,avatar_url,member_no,health_note,status,is_first_visit,is_first_with_teacher`。`name` 與 `real_name` 提供本名，暱稱及頭像輔助辨識|
 |POST /teachers/me/sessions/:id/attendance|T|`{records:[{booking_id,status}]}`，ATTENDED 或 NO_SHOW，開課後可登記，完課前可修改 → `{count}`|
-|POST /teachers/me/sessions/:id/complete|T|{}，下課後且所有人已點名 → 不可變計薪快照|
+|POST /teachers/me/sessions/:id/complete|T|`{expected_attendance_digest?}`，下課後且所有人已點名 → 不可變計薪快照|
 |GET /admin/sessions/:id/students|A|管理端場次名單，欄位同老師端|
 |POST /admin/sessions/:id/attendance|A|`{records:[{booking_id,status}]}`，非空陣列，status 限 ATTENDED／NO_SHOW；開課後登記本場預約，完課前可修改 → `{count}`|
-|POST /admin/sessions/:id/complete|A|{}，下課且點名齊全後完課。營運角色回 `{session_id,status:"COMPLETED"}`；有薪資權限時回計薪快照|
+|POST /admin/sessions/:id/complete|A|`{expected_attendance_digest?}`，下課且點名齊全後完課。營運角色回 `{session_id,status:"COMPLETED"}`；有薪資權限時回計薪快照|
 
 allocations[] 含 card_id,points,amount_minor,remaining_points,activate,valid_from,expires_at。預覽不保留席位。首堂卡按第一次確認場次的台北日曆日起算，取消不歸零啟用日。預約即扣可用點轉入待核銷，免費取消回原卡，截止時刻仍免費。遲取消立即認列，NO_SHOW 在完課時核銷。進入免費取消期限後不再自動遞補。候補狀態 WAITING / PROMOTED / SKIPPED / CANCELLED。
 
@@ -470,10 +479,20 @@ allocations[] 含 card_id,points,amount_minor,remaining_points,activate,valid_fr
 
 場次名單的 `is_first_visit` 表示該場開始前沒有任何已出席紀錄；`is_first_with_teacher` 只檢查現任實際授課老師。兩者以已出席的歷史預約判斷。點名修正沿用同一 POST，以新的 Idempotency-Key 更新該預約的狀態及點名者。限尚未完課的已確認預約，且帳期須可寫。
 
+`POST /admin/bookings/preview` 與 `POST /admin/bookings` 對無財務權限的櫃檯人員（如單一 OPS_ADMIN）省略 `value_charged_minor` 與每筆 `allocations[].amount_minor`。期班名冊及退班也按同一標準裁切。欄位缺省不可視為金額零。
+
+### 點名版本與完課
+
+`GET /teachers/me/sessions/:id/students` 和 `GET /admin/sessions/:id/students` 保持原 JSON 陣列，另回標頭 `x-attendance-digest`。摘要涵蓋 CONFIRMED、ATTENDED、NO_SHOW 預約，按預約 ID 排序，將 `booking_id:booking_status:attendance_status`（尚未點名用 NONE）以換行連接後取 SHA-256。
+
+儲存點名後重讀名單，核對後將標頭的 64 位小寫十六進位值放入對應 `POST .../complete` 的 `expected_attendance_digest`。完課與關帳均先鎖 7162 再檢查帳期。若摘要已變，回 409 `ATTENDANCE_CHANGED`，須重載名單並重新確認。舊客戶端可省略 body 或送 `{}`，此時不檢查摘要。
+
 ### 現場 QR Code 安全報到
 
 | 方法及路徑 | 權限 | 輸入與回應 |
 |---|---|---|
+| POST /admin/checkin/kiosk/enter | ADMIN、OPS_ADMIN | `{}` → `{kiosk_mode:true,csrfToken}` |
+| POST /admin/checkin/kiosk/exit | KIOSK | `{email?,password}` → `{kiosk_mode:false,csrfToken,user}` |
 | GET /me/bookings/:id/checkin-qr | S | 僅可取得本人 CONFIRMED 預約的權杖，場次須為 PUBLISHED 且尚未結束。回 `{token,compact_token,booking_id,session_id,starts_at,ends_at,expires_at,ttl_seconds}`，`ttl_seconds=300` |
 | POST /admin/checkin/scan | ADMIN、OPS_ADMIN | 嚴格 JSON `{token,kiosk?}`，接受 `cb1.` 或 `cb2.`。帶 CSRF 與冪等鍵，`kiosk: true` 啟用伺服器端遮罩 |
 | POST /teachers/me/checkin/scan | T | 接受相同 JSON 及兩種權杖。只回傳一般報到結果。場次的 `actual_teacher_id` 必須等於登入老師，否則回 403 FORBIDDEN |
@@ -490,7 +509,7 @@ allocations[] 含 card_id,points,amount_minor,remaining_points,activate,valid_fr
 
 一般報到成功回 `{checked_in,already_checked_in,booking_id,session_id,student_id,student_name,real_name,nickname,avatar_url,masked_name,member_no,health_note,is_first_visit,course_name,room_name,teacher_name,starts_at,ends_at}`。老師及櫃檯以本名辨識學員。`checked_in=true`，`is_first_visit` 口徑與場次名單相同，`teacher_name` 為實際授課老師，未指定教室時 `room_name=null`。姓名遮罩先去除首尾空白，單字保留，雙字只保留首字，三字以上保留首尾字，其餘以「○」取代。
 
-管理端送 `kiosk: true` 時，伺服器回 `kiosk: true`，將 `student_name` 設為與 `masked_name` 相同的遮罩姓名（如「王○明」），固定回 `health_note: null` 與 `is_first_visit: false`，並省略 `real_name`、`nickname`、`avatar_url`、`member_no`、`student_id`。報到狀態、預約及場次 ID、課程、教室、老師與起訖時間保留。櫃檯省略 `kiosk` 或傳 `false` 時，回一般報到結果。
+管理端在 KIOSK 工作階段（即使送 `kiosk:false`）或 FULL 工作階段送 `kiosk:true` 時，伺服器回 `kiosk: true`，將 `student_name` 設為與 `masked_name` 相同的遮罩姓名（如「王○明」），固定回 `health_note: null` 與 `is_first_visit: false`，並省略 `real_name`、`nickname`、`avatar_url`、`member_no`、`student_id`。報到狀態、預約及場次 ID、課程、教室、老師與起訖時間保留。FULL 櫃檯省略 `kiosk` 或傳 `false` 時，回一般報到結果。
 
 今日進度以伺服器的台北日曆日期 `taipei_date`（YYYY-MM-DD）為準。
 
@@ -501,7 +520,22 @@ allocations[] 含 card_id,points,amount_minor,remaining_points,activate,valid_fr
 | `sessions[].window_open` | 僅 `PUBLISHED` 場次在課前 45 分鐘至下課時間（兩端皆含）為 `true` |
 | `recent_checkins` | 台北今日建立、目前為 `ATTENDED` 的最近 15 筆點名紀錄，限有效預約與未取消場次。依 `checked_at,booking_id` 降序，欄位為 `booking_id,session_id,course_name,room_name,student_name,real_name,nickname,avatar_url,masked_name,member_no,checked_at` |
 
-`checked_at` 取點名紀錄的建立時間，後續更正點名狀態時沿用原時間。今日進度 API 含真實姓名、暱稱、頭像與會員編號，原始最近報到清單供櫃檯查閱，學員可見畫面的姓名只使用 `masked_name`。設備設定見[現場 QR 掃碼報到設備與自助看板](operations.md#現場-qr-掃碼報到設備與自助看板)。
+`checked_at` 取點名紀錄的建立時間，後續更正點名狀態時沿用原時間。FULL 櫃檯的今日進度 API 含真實姓名、暱稱、頭像與會員編號，原始最近報到清單供櫃檯查閱，學員可見畫面的姓名只使用 `masked_name`。設備設定見[現場 QR 掃碼報到設備與自助看板](operations.md#現場-qr-掃碼報到設備與自助看板)。
+
+### Kiosk 獨立限權工作階段
+
+進出皆需現行 `X-CSRF-Token`，免冪等鍵。進入時同一交易刪除原管理員工作階段、建立 24 小時的 `scope='KIOSK'` 工作階段，提交後換發 `sid` Cookie。原 Cookie 立即失效，重整仍受限。每次切換均須改用回應的新 `csrfToken`。
+
+僅允許以下六條路由，其他 API（含登入及其他公開 API）回 403 `KIOSK_LOCKED`。今日進度與掃碼仍檢查操作員當下的 ADMIN 或 OPS_ADMIN 權限。
+
+| 白名單 | 限制 |
+|---|---|
+| `GET /me` | 回 `{user,csrfToken}`。保留操作員 ID，`roles=["KIOSK"]`、`kiosk_mode=true`，本名與顯示名均為「自助報到站」，Email、暱稱為空字串，頭像為 DEFAULT，無頭像 URL 或 LINE 連結資訊 |
+| `GET /public/settings` | 公開教室設定 |
+| `GET /admin/checkin/today` | `recent_checkins` 每列只含 `booking_id,session_id,course_name,room_name,masked_name,checked_at` |
+| `POST /admin/checkin/scan` | 強制上述遮罩，仍需冪等鍵 |
+| `POST /admin/checkin/kiosk/exit` | 每分鐘 10 次。省略 Email 時驗證啟動者，指定 Email 時不分大小寫查找帳號。須密碼正確且帳號為 ACTIVE 的 ADMIN 或 OPS_ADMIN，否則回 403 `INVALID_KIOSK_CREDENTIALS` 並維持鎖定。成功作廢 Kiosk Cookie，換發驗證者的 12 小時 FULL 工作階段與完整個人資料 |
+| `POST /auth/logout` | 登出並清除 Cookie，無法藉此恢復舊管理員工作階段 |
 
 ### 一對一私教自助預約
 
@@ -595,8 +629,8 @@ allocations[] 含 card_id,points,amount_minor,remaining_points,activate,valid_fr
 |GET /admin/accounting/journals|A|[{id,kind,source_id,posting_date,account,debit_minor,credit_minor}]，同一分錄有多行|
 |POST /admin/accounting-periods|F|period_start（每月 1 日）→ OPEN 月份|
 |GET /admin/accounting-periods|A|月份列，period_end 不含當日|
-|GET /admin/accounting-periods/:id/precheck|A|無 body。回 `status,elapsed,uncompleted_sessions,unsettled_bookings,missing_pay_snapshots,unconfirmed_payroll_runs,pending_refunds,unmatched_bank_entries,needs_refund_review_orders,summary,result,blockers,can_close`。未核銷及待退款審核筆數另作待辦提示，是否可關帳以 `can_close` 為準|
-|POST /admin/accounting-periods/:id/close|F|{} → CLOSED。送出時再次執行預檢，有阻擋項目則回 409|
+|GET /admin/accounting-periods/:id/precheck|A|無 body。回 `status,elapsed,uncompleted_sessions,unsettled_bookings,missing_pay_snapshots,unconfirmed_payroll_runs,pending_refunds,unmatched_bank_entries,needs_refund_review_orders,summary,result,blockers,can_close`。當期未核銷銀行明細（依 `tx_date`）或待退費複核訂單（依台北建立時間）任一非零，對應的 `unmatched_bank_entries` 或 `needs_refund_review_orders` 即列入 `blockers`。即使六大健檢 PASS 也須檢查 `can_close`|
+|POST /admin/accounting-periods/:id/close|F|{} → CLOSED。送出時再次執行預檢，有阻擋項目則回 409 `{error:"CONFLICT",message,blockers}`，維持原帳期狀態|
 |POST /admin/reconciliation-runs|F|{} → {id,result,summary,issues}，PASS / FAIL|
 |GET /admin/reconciliation-runs|A|歷次核驗列|
 |GET /admin/reconciliation-runs/:id|A|單次結果及 issues，含 rule_code,entity_id,details|
@@ -628,6 +662,8 @@ allocations[] 含 card_id,points,amount_minor,remaining_points,activate,valid_fr
 |POST /admin/parallel/compare|A|`{csv,mapping?,points_scale?,value_scale?,include_reserved?,source?,note?}` → 點數／價值比對、`VALUE_DRIFT` 與 `IDENTITY_CONFLICT` 等分類。寫入不可篡改報表後回傳最新切轉結果|
 |GET /admin/parallel/checks、GET /admin/parallel/checks/:id|A|最近 30 筆歷史對帳摘要／單筆完整比對明細 `report`|
 |GET /admin/parallel/export|A|`kind` 為 students_balances、students_cards_detail、upcoming_bookings 或 recent_orders。逐卡匯出支援 `limit?`（5000／上限 10000），並回傳 `truncated`|
+
+`POST /admin/parallel/compare` 排除 VOIDED，計入 ACTIVE、PENDING_ACTIVATION、FROZEN 及其他仍有正數可用或保留點數、可用或保留價值的課卡。`include_reserved=true` 才加計保留部分，價值核驗須提供價值欄。`GET /admin/parallel/status` 的 `live_summary` 新增 `frozen_cards_count`（張數，數字）、`frozen_points`（可用加保留點數單位字串）、`frozen_value_minor`（可用加保留價值分字串）。這些是總額內的凍結子集。
 
 只有 `CUTOVER_VERIFIED` 可正式切轉。需連續三個台北日同口徑核對點數、預收價值及預約保留，沒有點值差或身分衝突，並有 24 小時內的最新六大健檢 PASS。
 

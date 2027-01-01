@@ -81,6 +81,19 @@ export const auth_sessions = pgTable("auth_sessions", {
   token_hash: text("token_hash").notNull(),
   csrf: text("csrf").notNull(),
   expires_at: timestamp("expires_at", { withTimezone: true }).notNull(),
+  scope: text("scope").notNull().default("FULL"),
+  kiosk_operator_id: uuid("kiosk_operator_id"),
+});
+export const card_payment_sources = pgTable("card_payment_sources", {
+  id: uuid("id").defaultRandom().primaryKey(),
+  created_at: timestamp("created_at", { withTimezone: true, precision: 3 })
+    .notNull()
+    .defaultNow(),
+  card_id: uuid("card_id").notNull(),
+  payment_id: uuid("payment_id").notNull(),
+  order_id: uuid("order_id").notNull(),
+  amount_cap_minor: bigint("amount_cap_minor", { mode: "bigint" }).notNull(),
+  source_transfer_id: uuid("source_transfer_id"),
 });
 export const account_claims = pgTable("account_claims", {
   id: uuid("id").defaultRandom().primaryKey(),

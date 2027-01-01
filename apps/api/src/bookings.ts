@@ -7,6 +7,7 @@ import {
   str,
   empty,
   counterStudent,
+  canSeeFinance,
   owned,
   ensure,
   fail,
@@ -21,6 +22,12 @@ import {
 import { validity, expire, cards } from "./cards.ts";
 import { snapshot } from "./payroll.ts";
 import { enqueueNotification } from "./line.ts";
+
+function attendanceDigest(rows: { booking_id: string; booking_status: string; status: string | null }[]) {
+  const entries = rows.map(({ booking_id, booking_status, status }) =>
+    `${booking_id}:${booking_status}:${status ?? "NONE"}`);
+  return createHash("sha256").update(entries.sort().join("\n")).digest("hex");
+}
 
 export const lineIdentityJoin =
   "left join external_identities ei on ei.user_id=u.id and ei.provider='LINE'";
@@ -193,14 +200,14 @@ function checkinRoutes(route: Route) {
         teacher_name: session.teacher_name, starts_at: session.starts_at,
         ends_at: session.ends_at, masked_name,
       };
-      if (role === "ADMIN" && b.kiosk === true) {
+      if (role === "ADMIN" && (u.kiosk_mode || b.kiosk === true)) {
         return { ...result, kiosk: true, student_name: masked_name, health_note: null, is_first_visit: false };
       }
       return { ...result, ...student };
     });
   }
 
-  route("GET", "/admin/checkin/today", "ADMIN", empty, async ({ s }) => {
+  route("GET", "/admin/checkin/today", "ADMIN", empty, async ({ s, u }) => {
     const board = await s.one(`with checkin_clock as (
       select clock_timestamp() as now
     ), today as (
@@ -239,9 +246,12 @@ function checkinRoutes(route: Route) {
     from bounds`, checkinLeadMinutes);
     return {
       ...board,
-      recent_checkins: board.recent_checkins.map((row: { student_name: string }) => ({
-        ...row, masked_name: maskStudentName(row.student_name),
-      })),
+      recent_checkins: board.recent_checkins.map((row: Record<string, string>) => {
+        const masked_name = maskStudentName(row.student_name);
+        if (!u.kiosk_mode) return { ...row, masked_name };
+        const { booking_id, session_id, course_name, room_name, checked_at } = row;
+        return { booking_id, session_id, course_name, room_name, masked_name, checked_at };
+      }),
     };
   });
 }
@@ -625,7 +635,10 @@ export function bookings(route: Route) {
     );
     ensure(a.pricing_mode !== "CASH_ONLY", "CASH_ONLY_SESSION");
     if (admin) await counterStudent(c.s, student);
-    return reserveSession(c, a, student, { preview, bypassBookingWindow: admin });
+    const result = await reserveSession(c, a, student, { preview, bypassBookingWindow: admin });
+    if (!admin || canSeeFinance(c.u.roles)) return result;
+    const { value_charged_minor, allocations, ...rest } = result;
+    return { ...rest, allocations: allocations.map(({ amount_minor, ...item }: Record<string, unknown>) => item) };
   }
   const counter = req.extend({ student_id: id });
   route("POST", "/bookings", "STUDENT", req, (c, b) =>
@@ -778,9 +791,9 @@ export function bookings(route: Route) {
   for (const role of ["TEACHER", "ADMIN"] as const) {
     const base =
       role === "ADMIN" ? "/admin/sessions/:id" : "/teachers/me/sessions/:id";
-    route("GET", base + "/students", role, empty, async ({ s, u, ref }) =>
-      s.rows(
-        `select b.id booking_id,d.name,d.member_no,d.health_note,r.status,${studentIdentity},
+    route("GET", base + "/students", role, empty, async ({ s, u, ref, reply }) => {
+      const rows = await s.rows(
+        `select b.id booking_id,b.status booking_status,d.name,d.member_no,d.health_note,r.status,${studentIdentity},
          not exists(select from bookings h where h.student_id=d.id and h.status='ATTENDED' and h.starts_at<a.starts_at) is_first_visit,
          not exists(select from bookings h join class_sessions past on past.id=h.session_id where h.student_id=d.id and h.status='ATTENDED' and h.starts_at<a.starts_at and past.actual_teacher_id=a.actual_teacher_id) is_first_with_teacher
          from class_sessions a join bookings b on b.session_id=a.id join students d on d.id=b.student_id
@@ -790,8 +803,10 @@ export function bookings(route: Route) {
         ref,
         u.teacher_id,
         role === "ADMIN",
-      ),
-    );
+      );
+      reply.header("x-attendance-digest", attendanceDigest(rows));
+      return rows.map(({ booking_status, ...row }) => row);
+    });
     route(
       "POST",
       base + "/attendance",
@@ -828,15 +843,27 @@ export function bookings(route: Route) {
         return { count: b.records.length };
       },
     );
-    route("POST", base + "/complete", role, empty, async (c) => {
+    const completion = z.strictObject({
+      expected_attendance_digest: z.string().regex(/^[0-9a-f]{64}$/).optional(),
+    }).optional();
+    route("POST", base + "/complete", role, completion, async (c, input) => {
       const a = await loadSessionForBooking(c, c.ref);
       if (role === "TEACHER") owned(a.actual_teacher_id === c.u.teacher_id);
       ensure(a.ends_at <= new Date());
+      // Match period close: payroll lock before the accounting date lock.
+      await c.s.rows("select pg_advisory_xact_lock(7162)");
       await openDate(c.s, a.starts_at);
-      const bs = await c.s.rows(
-        "select b.*,r.status attended from bookings b left join attendance_records r on r.booking_id=b.id where b.session_id=$1 and b.status='CONFIRMED' order by b.student_id",
+      const rows = await c.s.rows(
+        "select b.*,r.status attended from bookings b left join attendance_records r on r.booking_id=b.id where b.session_id=$1 and b.status in ('CONFIRMED','ATTENDED','NO_SHOW') order by b.student_id",
         a.id,
       );
+      if (input?.expected_attendance_digest) {
+        const current = attendanceDigest(rows.map(b => ({
+          booking_id: b.id, booking_status: b.status, status: b.attended,
+        })));
+        ensure(current === input.expected_attendance_digest, "ATTENDANCE_CHANGED");
+      }
+      const bs = rows.filter(b => b.status === "CONFIRMED");
       for (const b of bs) {
         ensure(b.attended, "MISSING_ATTENDANCE");
         await settleBooking(c, b, b.attended);

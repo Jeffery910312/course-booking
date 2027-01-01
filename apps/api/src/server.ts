@@ -26,6 +26,7 @@ import {
   node,
   epoch,
   clientIp,
+  canSeeFinance,
   type Sql,
   type Route,
   type Ctx,
@@ -304,6 +305,15 @@ async function insertSession(
 
 // Only expose known business codes. Database diagnostics stay internal.
 const businessCodes = new Set([
+  "MIXED_REFUND_SOURCE",
+  "PRICE_CHANGED",
+  "ATTENDANCE_CHANGED",
+  "KIOSK_LOCKED",
+  "INVALID_KIOSK_CREDENTIALS",
+  "PERIOD_CLOSED",
+  "CARD_EXPIRED",
+  "REFUND_REVIEW_REQUIRED",
+  "ORDER_NOT_IN_REFUND_REVIEW",
   "INVALID_AVATAR_IMAGE",
   "AVATAR_IMAGE_REQUIRED",
   "LINE_NOT_LINKED",
@@ -336,9 +346,19 @@ const profile = `u.id,u.email,t.id teacher_id,d.id student_id,
        when u.avatar_mode='LINE' and ei.picture_url ~ '^https://' then ei.picture_url end avatar_url
   from users u left join teachers t on t.user_id=u.id left join students d on d.user_id=u.id
   left join external_identities ei on ei.user_id=u.id and ei.provider='LINE'`;
-const getProfile = (s: Sql, userId: string) =>
-  s.one(`select ${profile} where u.id=$1`, userId);
-const sessionProfile = `select a.csrf,u.password_hash,u.credential_version,${profile}
+const getProfile = async (s: Sql, userId: string) => ({
+  ...(await s.one(`select ${profile} where u.id=$1`, userId)),
+  kiosk_mode: false,
+});
+const kioskRoutes = new Set([
+  "GET /api/v1/me",
+  "GET /api/v1/public/settings",
+  "GET /api/v1/admin/checkin/today",
+  "POST /api/v1/admin/checkin/scan",
+  "POST /api/v1/admin/checkin/kiosk/exit",
+  "POST /api/v1/auth/logout",
+]);
+const sessionProfile = `select a.csrf,a.scope session_scope,a.kiosk_operator_id,u.password_hash,u.credential_version,${profile}
   join auth_sessions a on a.user_id=u.id
   where a.token_hash=$1 and a.expires_at>now() and u.status='ACTIVE'`;
 
@@ -474,6 +494,19 @@ export async function build() {
       return reply.code(err.statusCode).send({ error: "INVALID" });
     return reply.code(500).send({ error: "INTERNAL" });
   });
+  // Public endpoints and standalone handlers (including LINE) bypass route()'s session lookup.
+  const authenticatedRoutes = new Set<string>();
+  app.addHook("onRequest", async (r) => {
+    const url = r.routeOptions.url;
+    if (!r.cookies.sid || !(url?.startsWith("/api/") || url?.startsWith("/health/"))) return;
+    const key = r.method + " " + url;
+    if (authenticatedRoutes.has(key) || kioskRoutes.has(key)) return;
+    const locked = await pool.query(
+      "select 1 from auth_sessions where token_hash=$1 and scope='KIOSK' and expires_at>now()",
+      [digest(r.cookies.sid)],
+    );
+    if (locked.rowCount) fail("FORBIDDEN", 403, "KIOSK_LOCKED");
+  });
   app.get("/health/live", async () => ({ ok: true }));
   app.get("/health/ready", async (_, reply) => {
     try {
@@ -524,7 +557,9 @@ export async function build() {
   const route: Route = (method, path, access, body, fn) => {
     const write = method !== "GET",
       anon = access === "PUBLIC",
-      keyed = write && !anon && !path.startsWith("/auth/");
+      rotating = path === "/admin/checkin/kiosk/enter" || path === "/admin/checkin/kiosk/exit",
+      keyed = write && !anon && !path.startsWith("/auth/") && !rotating;
+    if (!anon) authenticatedRoutes.add(method + " /api/v1" + path);
     if (path === "/admin/pay-rules/simulate" && method === "POST") {
       route(
         "GET",
@@ -556,7 +591,7 @@ export async function build() {
     app.route({
       method,
       url: "/api/v1" + path,
-      config: anon
+      config: anon || path === "/admin/checkin/kiosk/exit"
         ? {
             rateLimit: {
               max: write ? 10 : 120,
@@ -567,15 +602,21 @@ export async function build() {
       handler: async (r, reply) => {
         reply.header("cache-control", "no-store");
         const ref = (r.params as { id?: string }).id;
-        if (ref) id.parse(ref);
-        const b = body.parse((write ? r.body : r.query) ?? {});
+        let afterCommit: Ctx["afterCommit"];
         const result = await tx(
           async (s) => {
+            afterCommit = undefined;
             const record = anon
               ? {}
               : await s.maybe(sessionProfile, digest(r.cookies.sid || ""));
             if (!record) fail("UNAUTHORIZED", 401);
-            const { csrf, password_hash, credential_version, ...u } = record;
+            const { csrf, password_hash, credential_version, kiosk_operator_id, ...u } = record;
+            u.kiosk_mode = u.session_scope === "KIOSK";
+            if (u.kiosk_mode && (kiosk_operator_id !== u.id ||
+                !kioskRoutes.has(r.method + " /api/v1" + path)))
+              fail("FORBIDDEN", 403, "KIOSK_LOCKED");
+            if (ref) id.parse(ref);
+            const b = body.parse((write ? r.body : r.query) ?? {});
             const waive =
               path === "/admin/bookings/:id/cancel" &&
               (b as { waive_late_fee?: boolean }).waive_late_fee === true;
@@ -626,7 +667,10 @@ export async function build() {
             )
               await lockManagedUser(s, ref, u.roles);
             const key = r.headers["idempotency-key"];
-            const request_hash = digest(json([method, r.url, b]));
+            // Never persist a password fingerprint or replay a desk scan into a kiosk.
+            const request_hash = digest(json([method, r.url, rotating ? null : b,
+              ...(u.kiosk_mode ? ["KIOSK"] : []),
+            ]));
             if (keyed) {
               if (
                 typeof key !== "string" ||
@@ -645,6 +689,15 @@ export async function build() {
               if (prev) {
                 if (prev.request_hash !== request_hash)
                   fail("IDEMPOTENCY_CONFLICT");
+                if (!canSeeFinance(u.roles) && (
+                  path === "/admin/bookings" || path === "/admin/bookings/preview" ||
+                  path === "/admin/cohorts/:id/withdraw"
+                )) {
+                  const { value_charged_minor, refunded_value_minor, ...safe } = prev.response;
+                  if (safe.allocations) safe.allocations = safe.allocations.map(
+                    ({ amount_minor, ...item }: Record<string, unknown>) => item);
+                  return safe;
+                }
                 if (
                   path === "/admin/sessions/:id/complete" &&
                   !u.roles.includes("ADMIN") &&
@@ -659,6 +712,7 @@ export async function build() {
             }
             const c: Ctx = { s, u, r, reply, ref: ref || "" };
             const out = await fn(c, b);
+            afterCommit = c.afterCommit;
             if (write) {
               const maskSecretCode =
                 path.endsWith("/issue") || path.endsWith("/reset-password");
@@ -699,6 +753,7 @@ export async function build() {
             path === "/admin/analytics/overview",
           path.startsWith("/admin/migrations/"),
         );
+        afterCommit?.();
         return JSON.parse(json(result));
       },
     });
@@ -903,15 +958,60 @@ export async function build() {
     },
   });
 
-  route("GET", "/me", "ANY", empty, async ({ r, u, s }) => ({
-    user: u,
-    csrfToken: (
-      await s.one(
-        "select csrf from auth_sessions where token_hash=$1",
-        digest(r.cookies.sid!),
-      )
-    ).csrf,
-  }));
+  route("GET", "/me", "ANY", empty, async ({ r, u, s }) => {
+    const { session_scope: _sessionScope, ...publicUser } = u;
+    return {
+      user: u.kiosk_mode ? {
+        id: u.id, email: "", roles: ["KIOSK"], real_name: "自助報到站",
+        nickname: "", display_name: "自助報到站", avatar_mode: "DEFAULT",
+        avatar_url: null, line_linked: false, line_picture_url: null, kiosk_mode: true,
+      } : publicUser,
+      csrfToken: (
+        await s.one(
+          "select csrf from auth_sessions where token_hash=$1",
+          digest(r.cookies.sid!),
+        )
+      ).csrf,
+    };
+  });
+
+  async function rotateSession(c: Ctx, userId: string, scope: "KIOSK" | "FULL") {
+    const sid = token(), csrf = token();
+    const maxAge = scope === "KIOSK" ? 86400 : 43200;
+    const removed = await c.s.maybe(
+      "delete from auth_sessions where token_hash=$1 and user_id=$2 and scope=$3 returning id",
+      digest(c.r.cookies.sid!), c.u.id, c.u.session_scope,
+    );
+    if (!removed) fail("UNAUTHORIZED", 401);
+    await c.s.rows(
+      `insert into auth_sessions(user_id,token_hash,csrf,expires_at,scope,kiosk_operator_id)
+       values($1,$2,$3,now()+$4*interval '1 second',$5,$6)`,
+      userId, digest(sid), csrf, maxAge, scope, scope === "KIOSK" ? c.u.id : null,
+    );
+    // A failed audit insert or commit must never replace the browser's valid cookie.
+    c.afterCommit = () => c.reply.setCookie("sid", sid, { ...cookieOpts, maxAge });
+    return csrf;
+  }
+  route("POST", "/admin/checkin/kiosk/enter", "ADMIN", empty, async (c) =>
+    ({ kiosk_mode: true, csrfToken: await rotateSession(c, c.u.id, "KIOSK") }));
+  route("POST", "/admin/checkin/kiosk/exit", "ANY", z.strictObject({
+    email: z.string().trim().email().optional(),
+    password: z.string().min(1).max(256),
+  }), async (c, b) => {
+    const { s, u } = c;
+    owned(u.kiosk_mode === true);
+    const op = await s.maybe(
+      `select id,password_hash from users where status='ACTIVE' and
+       ${b.email ? "lower(email)=lower($1)" : "id=$1"} for share`,
+      b.email ?? u.id,
+    );
+    if (!(await verify(b.password, op?.password_hash ?? null)))
+      fail("FORBIDDEN", 403, "INVALID_KIOSK_CREDENTIALS");
+    const user = await getProfile(s, op.id);
+    if (!canManage(user.roles, "/admin/checkin/scan", true))
+      fail("FORBIDDEN", 403, "INVALID_KIOSK_CREDENTIALS");
+    return { kiosk_mode: false, csrfToken: await rotateSession(c, user.id, "FULL"), user };
+  });
 
   route("PATCH", "/me/account", "ANY", accountPatch, async ({ s, u }, b) => {
     const old = await s.one(
@@ -1107,6 +1207,9 @@ export async function build() {
       }
       const actorRoles: readonly string[] = u.roles;
       if (!actorRoles.includes("ADMIN")) {
+        if (target.id === u.id)
+          for (const role of management)
+            if (roles.has(role)) owned(actorRoles.includes(role));
         owned(!roles.has("ADMIN"));
         if (!actorRoles.includes("SYSTEM_ADMIN"))
           owned(!roles.has("SYSTEM_ADMIN"));

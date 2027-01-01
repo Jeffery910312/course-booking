@@ -12,8 +12,9 @@ const accepted = ref(false)
 const waiver = ref<WaiverTemplate>()
 const action = useAction()
 async function loadWaiver() {
-  waiver.value = await get<WaiverTemplate>('/public/waiver')
   accepted.value = false
+  waiver.value = undefined
+  waiver.value = await get<WaiverTemplate>('/public/waiver')
 }
 onMounted(() => action.run(loadWaiver))
 function submit() {
@@ -29,7 +30,10 @@ function submit() {
         waiver_accepted: true, waiver_version: version,
       })
     } catch (cause) {
-      if (cause instanceof RequestError && cause.code === 'WAIVER_VERSION_MISMATCH') await loadWaiver()
+      if (cause instanceof RequestError && cause.code === 'WAIVER_VERSION_MISMATCH') {
+        await loadWaiver()
+        throw new Error('切結書已更新，請重新閱讀最新版並勾選同意後再註冊。')
+      }
       throw cause
     } finally {
       form.password = ''

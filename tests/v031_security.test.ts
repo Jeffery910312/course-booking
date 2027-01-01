@@ -11,6 +11,8 @@ import {
 } from "../apps/api/src/line.ts";
 
 if (process.env.ISOLATED_TEST !== "1") throw Error("Use npm.cmd test");
+const prevTrustProxy = process.env.TRUST_PROXY;
+process.env.TRUST_PROXY = "true";
 
 const app = await build(),
   pw = "Test-local-5678";
@@ -85,6 +87,8 @@ beforeAll(async () => {
 }, 60000);
 
 afterAll(async () => {
+  if (prevTrustProxy === undefined) delete process.env.TRUST_PROXY;
+  else process.env.TRUST_PROXY = prevTrustProxy;
   setLineFetch(null);
   resetLoginFailures();
   clearInterval(beat);
