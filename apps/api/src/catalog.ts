@@ -9,6 +9,7 @@ import {
   pos,
   time,
   ensure,
+  fail,
   Failure,
   lockTeacher,
   type Route,
@@ -18,6 +19,14 @@ const count = z.int().min(1).max(10000);
 const onSale = `a.active and a.plan_kind='GENERAL'
   and (a.sale_starts_at is null or a.sale_starts_at <= clock_timestamp())
   and (a.sale_ends_at is null or a.sale_ends_at > clock_timestamp())`;
+function planSelect(fields: string) {
+  return `select ${fields}, sales.sold_count,
+    case when a.max_sales is not null then greatest(0,a.max_sales-sales.sold_count) end remaining_sales
+    from card_plans a cross join lateral (
+      select count(*)::int sold_count from order_items i join orders o on o.id=i.order_id
+      where i.plan_id=a.id and o.status<>'CANCELLED'
+    ) sales`;
+}
 const cancellation = {
   min_attendees: z.int().min(0).max(10000).optional(),
   auto_cancel_mode: z.enum(["NONE", "HOURS_BEFORE", "FIXED_TIME"]).optional(),
@@ -25,8 +34,37 @@ const cancellation = {
   auto_cancel_days_before: z.int().min(0).max(30).nullable().optional(),
   auto_cancel_minute: z.int().min(0).max(1439).nullable().optional(),
 };
+const bookingWindow = {
+  booking_open_mode: z.enum(["IMMEDIATE", "DAYS_BEFORE"]).optional(),
+  booking_open_days_before: z.int().min(1).max(365).nullable().optional(),
+  booking_open_minute: z.int().min(0).max(1439).nullable().optional(),
+  booking_close_minutes_before: z.int().min(0).max(10080).optional(),
+};
+const templateKeys = Object.keys({ ...cancellation, ...bookingWindow });
+
+function normalizeWindow(b: Record<string, any>, isSession: boolean) {
+  const mode = b.booking_open_mode ?? "IMMEDIATE";
+  if (mode === "DAYS_BEFORE") {
+    if (b.booking_open_days_before == null) fail("INVALID", 400);
+  } else {
+    b.booking_open_days_before = null;
+    b.booking_open_minute = null;
+  }
+  if (!isSession) return;
+  if (mode === "FIXED_TIME") {
+    const close = Date.parse(b.starts_at) - b.booking_close_minutes_before * 60000;
+    if (!b.booking_open_at || Date.parse(b.booking_open_at) >= close)
+      fail("INVALID", 400);
+  } else {
+    // The database computes DAYS_BEFORE using the Taipei calendar.
+    b.booking_open_at = null;
+  }
+}
 const session = z.strictObject({
   ...cancellation,
+  ...bookingWindow,
+  booking_open_mode: z.enum(["IMMEDIATE", "DAYS_BEFORE", "FIXED_TIME"]).optional(),
+  booking_open_at: time.nullable().optional(),
   course_id: id,
   scheduled_teacher_id: id,
   room_id: id.nullable().optional(),
@@ -386,13 +424,17 @@ export function catalog(route: Route) {
   );
   route("GET", "/public/sessions", "PUBLIC", empty, ({ s }) =>
     s.rows(`select a.id,a.starts_at,a.ends_at,a.capacity,a.booked_count,a.session_kind,a.cohort_id,
+   a.booking_open_mode,a.booking_open_days_before,a.booking_open_minute,a.booking_open_at,a.booking_close_minutes_before,a.booking_close_at,
    a.pricing_mode,a.special_title,a.special_description,a.guest_teacher_name,a.direct_price_minor,a.early_bird_price_minor,a.early_bird_until,
    c.type,${sessionDetails}${upcoming}`),
   );
   route("GET", "/public/card-plans", "PUBLIC", empty, ({ s }) =>
-    s.rows(`select id,name,plan_kind,price_minor,grant_points,category,activation_mode,
-    valid_days,valid_months,activation_days,fixed_from,fixed_until,first_time_only,sale_starts_at,sale_ends_at
-    from card_plans a where ${onSale} order by created_at`),
+    s.rows(
+      planSelect(`id,name,plan_kind,price_minor,grant_points,category,activation_mode,
+        valid_days,valid_months,activation_days,fixed_from,fixed_until,first_time_only,
+        sale_starts_at,sale_ends_at,max_sales,per_student_max_sales`) +
+        ` where ${onSale} order by created_at`,
+    ),
   );
   route("GET", "/public/teachers", "PUBLIC", empty, ({ s }) =>
     s.rows(
@@ -406,6 +448,7 @@ export function catalog(route: Route) {
       "courses",
       z.strictObject({
         ...cancellation,
+        ...bookingWindow,
         name: str,
         category: str,
         type: z.enum(["GROUP", "WORKSHOP", "ONE_ON_ONE"]),
@@ -442,6 +485,8 @@ export function catalog(route: Route) {
         first_time_only: z.boolean().optional(),
         sale_starts_at: time.nullable().optional(),
         sale_ends_at: time.nullable().optional(),
+        max_sales: z.int().min(1).max(1000000).nullable().optional(),
+        per_student_max_sales: z.int().min(1).max(10000).nullable().optional(),
         active: z.boolean().optional(),
       }).refine(
         (b) =>
@@ -494,15 +539,18 @@ export function catalog(route: Route) {
           ? "select a.*,t.name teacher_name from " +
             table +
             " a join teachers t on t.id=a.teacher_id"
-          : "select a.* from " + table + " a";
+          : path === "card-plans"
+            ? planSelect("a.*")
+            : "select a.* from " + table + " a";
     const adminSelect =
       path === "card-plans"
-        ? `select a.*, case
+        ? planSelect(`a.*, case
             when not a.active then 'INACTIVE'
             when a.sale_starts_at > clock_timestamp() then 'SCHEDULED'
             when a.sale_ends_at <= clock_timestamp() then 'ENDED'
+            when a.max_sales is not null and sales.sold_count >= a.max_sales then 'SOLD_OUT'
             else 'ON_SALE'
-          end sale_status from card_plans a where a.plan_kind='GENERAL'`
+          end sale_status`) + " where a.plan_kind='GENERAL'"
         : select;
     route("GET", base, "ADMIN", empty, async ({ s }) =>
       s.rows(adminSelect + " order by a.created_at"),
@@ -549,7 +597,7 @@ export function catalog(route: Route) {
             if (sessions)
               ensure(old.session_kind === "REGULAR", "USE_SPECIALIZED_EDITOR");
             if (path === "courses")
-              for (const key of Object.keys(cancellation))
+              for (const key of templateKeys)
                 if (b[key] === undefined) b[key] = old[key];
             if (sessions)
               ensure(
@@ -561,14 +609,16 @@ export function catalog(route: Route) {
                   )),
               );
           }
+          if (path === "courses") normalizeWindow(b, false);
           if (sessions) {
             const co = await s.one(
               "select * from courses where id=$1 and active",
               b.course_id,
             );
             // Materialize defaults on save. PostgreSQL derives the Taipei deadline.
-            for (const key of Object.keys(cancellation))
+            for (const key of templateKeys)
               if (b[key] === undefined) b[key] = co[key];
+            normalizeWindow(b, true);
             ensure(co.type !== "ONE_ON_ONE" || b.capacity === 1);
             ensure(Date.parse(b.starts_at) > Date.now(), "PAST_SESSION");
             if (b.room_id)

@@ -72,9 +72,12 @@ const transferRows = computed(() => transfers.value.map(item => ({
 const fixed = (state: FormState) => state.activation_mode === 'FIXED_PERIOD'
 const duration = (state: FormState) => !!state.activation_mode && !fixed(state)
 const saleFilter = ref<PlanSaleStatus | ''>('')
-const saleFilters = ['', 'ON_SALE', 'SCHEDULED', 'ENDED', 'INACTIVE'] as const
+const saleFilters = ['', 'ON_SALE', 'SCHEDULED', 'ENDED', 'SOLD_OUT', 'INACTIVE'] as const
 function filterPlans(rows: Row[]) {
-  return saleFilter.value ? rows.filter(row => row.sale_status === saleFilter.value) : rows
+  return rows.filter(row => !saleFilter.value || row.sale_status === saleFilter.value).map(row => ({
+    ...row,
+    sales_summary: row.max_sales == null ? '不限量（已售 ' + (row.sold_count ?? 0) + '）' : (row.sold_count ?? 0) + ' / ' + row.max_sales + '（餘 ' + (row.remaining_sales ?? 0) + '）',
+  }))
 }
 function preparePlan(body: Record<string, unknown>) {
   const { sale_starts_at, sale_ends_at } = body
@@ -84,6 +87,8 @@ function preparePlan(body: Record<string, unknown>) {
   return body
 }
 const planFields: Field[] = [
+  { ...integer('max_sales', '限量總張數（留空不限量）', 1, 1000000), optional: true, emptyValue: null },
+  { ...integer('per_student_max_sales', '每人限購張數（留空不限）', 1, 10000), optional: true, emptyValue: null },
   { ...dateTimeField('sale_starts_at', '預約上市時間（台北）'), optional: true, emptyValue: null, hint: '留空表示立即上架；設定未來時間將在時間到達後自動公開販售。' },
   { ...dateTimeField('sale_ends_at', '預約下架時間（台北）'), optional: true, emptyValue: null, hint: '留空表示無下架期限；到達下架時間後自動停止新購（已成立訂單與已發課卡不受影響）。' },
   { key: 'active', label: '啟用方案（取消勾選即手動下架）', type: 'check', initial: true },
@@ -284,7 +289,7 @@ function convertToGeneral(card: Card) {
 </script>
 <template>
   <div class="tabs"><button :class="{ active: tab === 'plans' }" @click="tab = 'plans'">課卡方案</button><button :class="{ active: tab === 'cards' }" @click="tab = 'cards'; refresh()">學生課卡</button><button :class="{ active: tab === 'coupons' }" @click="tab = 'coupons'">折價券</button><button :class="{ active: tab === 'transfers' }" @click="tab = 'transfers'; refreshTransfers()">移轉紀錄</button></div>
-  <ResourceEditor v-if="tab === 'plans'" title="課卡方案" path="/admin/card-plans" :fields="planFields" :prepare="preparePlan" :filter-rows="filterPlans" :columns="{ name: '方案', price_minor: '售價', grant_points: '點數', activation_mode: '啟用方式', valid_days: '效期天數', valid_months: '效期月數', first_time_only: '新客限定', sale_status: '販售狀態', sale_starts_at: '預約上市', sale_ends_at: '預約下架' }" removable>
+  <ResourceEditor v-if="tab === 'plans'" title="課卡方案" path="/admin/card-plans" :fields="planFields" :prepare="preparePlan" :filter-rows="filterPlans" :columns="{ name: '方案', price_minor: '售價', grant_points: '點數', activation_mode: '啟用方式', valid_days: '效期天數', valid_months: '效期月數', first_time_only: '新客限定', sales_summary: '限量／已售', sale_status: '販售狀態', sale_starts_at: '預約上市', sale_ends_at: '預約下架' }" removable>
     <template #filters="{ rows }">
       <div class="actions" aria-label="販售狀態快篩">
         <button v-for="status in saleFilters" :key="status" type="button" class="chip" :class="{ selected: saleFilter === status }" :aria-pressed="saleFilter === status" @click="saleFilter = status">

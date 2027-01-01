@@ -6,6 +6,9 @@ import QRCode from 'qrcode'
 import type { OrderPreviewDTO } from '@booking/shared'
 import { get, RequestError, write } from '../api/client'
 import type { Booking, Card, CardPlan, Cohort, CohortEnrollPreview, LedgerEntry, MyCohortEnrollment, Order, Preview, Room, Session, SpecialClass, Waitlist } from '../api/types'
+import BookingWindowNotice from '../components/BookingWindowNotice.vue'
+import PlanLimitBadges from '../components/PlanLimitBadges.vue'
+import { bookingState, useBookingClock } from '../lib/bookingWindow'
 import LearningStats from '../components/LearningStats.vue'
 import OrderReceipt from '../components/OrderReceipt.vue'
 import BrandMark from '../components/BrandMark.vue'
@@ -190,8 +193,11 @@ function redirectProgramSession(session: Session): boolean {
   }
   return false
 }
+const bookingNow = useBookingClock()
+const sessionDetails = ref<Session>()
 function selectSession(session: Session) {
   if (busy.value) return
+  if (bookingState(session) !== 'open') { sessionDetails.value = session; return }
   if (redirectProgramSession(session)) return
   if (remainingSeats(session) > 0) return previewBooking(session)
   if (session.booked_count < session.capacity) {
@@ -205,6 +211,7 @@ function selectSession(session: Session) {
   full.value = true
 }
 function previewBooking(session: Session) {
+  if (bookingState(session) !== 'open') { sessionDetails.value = session; return }
   if (redirectProgramSession(session)) return
   selectedSession.value = session
   full.value = false
@@ -404,7 +411,7 @@ function cancelMyOrder(order: Order) {
         <button type="button" class="chip" :class="{ selected: !categoryFilter }" :aria-pressed="!categoryFilter" @click="categoryFilter = ''">全部分類</button>
         <button v-for="name in categories" :key="name" type="button" class="chip" :class="{ selected: categoryFilter === name }" :aria-pressed="categoryFilter === name" @click="categoryFilter = name">{{ name }}</button>
       </div>
-      <CalendarBoard :items="visibleSessions" @select="selectSession">
+      <CalendarBoard :items="visibleSessions" :booking-now="bookingNow" @select="selectSession">
         <template #filters>
           <label class="calendar-filter">授課老師<select v-model="teacherFilter"><option value="">所有老師</option><option v-for="[id, name] in teacherChoices" :key="id" :value="id">{{ name }}</option></select></label>
           <label class="check-label"><input v-model="onlyAvailable" type="checkbox" />只看尚有名額</label>
@@ -418,7 +425,9 @@ function cancelMyOrder(order: Order) {
           <p>結束 {{ dateTime(session.ends_at) }} · {{ session.room_name }}<template v-if="session.teacher_name"> · {{ session.teacher_name }}</template></p>
           <p v-if="autoCancelNotice(session)" class="message warning">{{ autoCancelNotice(session) }}</p>
           <div class="section-head"><strong>{{ points(session.points_cost) }}</strong><span class="quiet">剩餘 {{ remainingSeats(session) }} / {{ session.capacity }} 席</span></div>
-          <button v-if="session.pricing_mode === 'CASH_ONLY'" class="secondary" @click="findTab = 'programs'">專屬直購（前往特別課專區）</button>
+          <BookingWindowNotice :window="session" :now="bookingNow" />
+          <button v-if="bookingState(session, bookingNow) !== 'open'" class="secondary" @click="selectSession(session)">查看場次</button>
+          <button v-else-if="session.pricing_mode === 'CASH_ONLY'" class="secondary" @click="findTab = 'programs'">專屬直購（前往特別課專區）</button>
           <button v-else-if="remainingSeats(session) === 0" class="secondary" :disabled="busy" @click="selectSession(session)">查看候補</button>
           <button v-else class="primary" :disabled="busy" @click="previewBooking(session)">預約預覽 <ArrowRight :size="17" /></button>
         </article>
@@ -539,11 +548,11 @@ function cancelMyOrder(order: Order) {
       <template v-else>
         <div class="card-grid">
           <article v-for="plan in plans" :key="plan.id" class="panel session-card">
-            <div class="section-head"><h2>{{ plan.name }}</h2><Badge :value="plan.activation_mode" /></div><div v-if="plan.first_time_only || plan.sale_ends_at" class="actions"><span v-if="plan.first_time_only" class="badge warning">新客體驗限定</span><span v-if="plan.sale_ends_at" class="badge warning">限時販售至 {{ dateTime(plan.sale_ends_at) }}（台北）</span></div>
+            <div class="section-head"><h2>{{ plan.name }}</h2><Badge :value="plan.activation_mode" /></div><div class="actions"><PlanLimitBadges :plan="plan" /><span v-if="plan.first_time_only" class="badge warning">新客體驗限定</span><span v-if="plan.sale_ends_at" class="badge warning">限時販售至 {{ dateTime(plan.sale_ends_at) }}（台北）</span></div>
             <p>可用 {{ points(plan.grant_points) }}{{ plan.category ? ' · ' + plan.category : '' }}</p>
             <p v-if="plan.valid_days || plan.valid_months" class="quiet">效期 {{ plan.valid_days ? plan.valid_days + ' 天' : plan.valid_months + ' 個月' }}</p>
             <p v-if="plan.fixed_until" class="quiet">{{ dateTime(plan.fixed_from) }} 至 {{ dateTime(plan.fixed_until) }}</p>
-            <div class="section-head"><strong>{{ money(plan.price_minor) }}</strong><button class="primary small" :disabled="busy" @click="choosePlan(plan)">選購</button></div>
+            <div class="section-head"><strong>{{ money(plan.price_minor) }}</strong><button class="primary small" :disabled="busy || plan.remaining_sales === 0" @click="choosePlan(plan)">{{ plan.remaining_sales === 0 ? '已售完' : '選購' }}</button></div>
           </article>
         </div>
         <Empty v-if="!plans.length && !load.busy.value" text="目前沒有可購買的方案" />
@@ -563,12 +572,17 @@ function cancelMyOrder(order: Order) {
       </template>
     </template>
 
+    <Modal v-if="sessionDetails" :title="sessionDetails.special_title || sessionDetails.name" @close="sessionDetails = undefined">
+      <p>{{ dateTime(sessionDetails.starts_at) }}（台北） · {{ teacherName(sessionDetails) }} · {{ sessionDetails.room_name }}</p>
+      <BookingWindowNotice :window="sessionDetails" :now="bookingNow" />
+      <div class="actions end"><button type="button" class="primary" :disabled="bookingState(sessionDetails, bookingNow) !== 'open'" @click="selectSession(sessionDetails); sessionDetails = undefined">{{ remainingSeats(sessionDetails) ? '預約' : '加入候補' }}</button></div>
+    </Modal>
     <Modal v-if="full && selectedSession" title="場次已額滿" :locked="busy" @close="full = false; error = ''">
       <p><strong>{{ selectedSession.name }}</strong> · {{ dateTime(selectedSession.starts_at) }}</p>
       <p>{{ roomName(selectedSession, rooms) }} · {{ points(selectedSession.points_cost) }}</p>
       <p v-if="autoCancelNotice(selectedSession)" class="message warning">{{ autoCancelNotice(selectedSession) }}</p>
       <Feedback :busy="busy" :error="error" />
-      <div class="actions end"><button class="secondary" :disabled="busy" @click="full = false; error = ''">返回</button><button class="primary" :disabled="busy" @click="join(selectedSession)">加入候補</button></div>
+      <div class="actions end"><button class="secondary" :disabled="busy" @click="full = false; error = ''">返回</button><button class="primary" :disabled="busy || bookingState(selectedSession, bookingNow) !== 'open'" @click="join(selectedSession)">加入候補</button></div>
     </Modal>
     <OrderReceipt v-if="receiptId" :key="receiptId" :id="receiptId" @close="receiptId = ''" />
     <CheckinCode v-if="checkinBooking" :key="checkinBooking.id" :id="checkinBooking.id" :title="sessionName(checkinBooking.session_id, checkinBooking)" @close="checkinBooking = undefined" />
@@ -586,7 +600,7 @@ function cancelMyOrder(order: Order) {
       </ul>
       <p class="quiet">預覽期間不保留名額。送出時會重新核對席位與課卡。</p>
       <Feedback :busy="busy" :error="error" />
-      <div class="actions end"><button class="secondary" :disabled="busy" @click="preview = undefined">返回</button><button class="primary" :disabled="busy" @click="book">確認預約</button></div>
+      <div class="actions end"><button class="secondary" :disabled="busy" @click="preview = undefined">返回</button><button class="primary" :disabled="busy || (selectedSession && bookingState(selectedSession, bookingNow) !== 'open')" @click="book">確認預約</button></div>
     </Modal>
 
     <Modal v-if="cancelBooking" title="取消預約" :locked="busy" @close="cancelBooking = undefined">

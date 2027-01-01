@@ -9,6 +9,9 @@ import { studio } from '../lib/branding'
 import CalendarBoard from '../components/CalendarBoard.vue'
 import Empty from '../components/Empty.vue'
 import Feedback from '../components/Feedback.vue'
+import BookingWindowNotice from '../components/BookingWindowNotice.vue'
+import PlanLimitBadges from '../components/PlanLimitBadges.vue'
+import { bookingState, useBookingClock } from '../lib/bookingWindow'
 import Modal from '../components/Modal.vue'
 import { remainingSeats, type CalendarItem } from '../lib/calendar'
 import { dateTime, money, points } from '../lib/format'
@@ -27,6 +30,7 @@ const teacher = ref('')
 const category = ref('')
 const room = ref('')
 const selected = ref<PublicSession>()
+const bookingNow = useBookingClock()
 const action = useAction()
 const choices = (field: 'teacher_name' | 'category' | 'room_name') => [...new Set(sessions.value.map(item => item[field]).filter(Boolean))]
 const visible = computed(() => sessions.value.filter(item => (!teacher.value || item.teacher_name === teacher.value) && (!category.value || item.category === category.value) && (!room.value || item.room_name === room.value)))
@@ -57,14 +61,14 @@ onMounted(refresh)
     <Feedback :busy="action.busy.value" :error="action.error.value" />
     <button v-if="action.error.value" class="secondary small" @click="refresh">重新載入</button>
     <div class="tabs"><button v-for="item in tabs" :key="item.id" type="button" :class="{ active: tab === item.id }" @click="tab = item.id">{{ item.label }}</button></div>
-    <CalendarBoard v-if="tab === 'sessions'" :items="visible" @select="selected = $event">
+    <CalendarBoard v-if="tab === 'sessions'" :items="visible" :booking-now="bookingNow" @select="selected = $event">
       <template #filters>
         <label>老師<select v-model="teacher"><option value="">全部</option><option v-for="item in choices('teacher_name')" :key="item">{{ item }}</option></select></label>
         <label>分類<select v-model="category"><option value="">全部</option><option v-for="item in choices('category')" :key="item">{{ item }}</option></select></label>
         <label>教室<select v-model="room"><option value="">全部</option><option v-for="item in choices('room_name')" :key="item">{{ item }}</option></select></label>
       </template>
       <template #list>
-        <article v-for="item in visible" :key="item.id" class="session-row"><div><strong>{{ item.special_title || item.name }}</strong><p>{{ dateTime(item.starts_at) }} · {{ item.teacher_name }} · {{ item.room_name || '未指定教室' }}</p><p v-if="item.teacher_specialties" class="quiet">{{ item.teacher_specialties }}</p><p>剩餘 {{ remainingSeats(item) }} 席</p></div><button class="secondary small" @click="selected = item">查看場次</button></article>
+        <article v-for="item in visible" :key="item.id" class="session-row"><div><strong>{{ item.special_title || item.name }}</strong><p>{{ dateTime(item.starts_at) }} · {{ item.teacher_name }} · {{ item.room_name || '未指定教室' }}</p><p v-if="item.teacher_specialties" class="quiet">{{ item.teacher_specialties }}</p><p>剩餘 {{ remainingSeats(item) }} 席</p><BookingWindowNotice :window="item" :now="bookingNow" /></div><button class="secondary small" @click="selected = item">查看場次</button></article>
         <Empty v-if="!visible.length && !action.busy.value" text="沒有符合條件的場次" />
       </template>
     </CalendarBoard>
@@ -81,7 +85,7 @@ onMounted(refresh)
       <Empty v-if="!programs.length && !action.busy.value" text="目前沒有開放報名的期班或特別課" />
     </section>
     <template v-else>
-      <section class="stack"><h2>課卡方案</h2><div class="card-grid"><article v-for="item in plans" :key="item.id" class="panel stack"><h3>{{ item.name }}</h3><div v-if="item.first_time_only || item.sale_ends_at" class="actions"><span v-if="item.first_time_only" class="badge warning">新客體驗限定</span><span v-if="item.sale_ends_at" class="badge warning">限時販售至 {{ dateTime(item.sale_ends_at) }}（台北）</span></div><p><strong>{{ money(item.price_minor) }}</strong> · {{ points(item.grant_points) }}</p><p v-if="item.valid_days || item.valid_months || item.fixed_until" class="quiet">{{ item.fixed_until ? '效期至 ' + dateTime(item.fixed_until) + '（台北）' : item.valid_months ? item.valid_months + ' 個月' : item.valid_days + ' 天' }}</p><div><RouterLink class="button primary" :to="destination">購買</RouterLink></div></article></div><Empty v-if="!plans.length && !action.busy.value" text="目前沒有可購買的方案" /></section>
+      <section class="stack"><h2>課卡方案</h2><div class="card-grid"><article v-for="item in plans" :key="item.id" class="panel stack"><h3>{{ item.name }}</h3><div class="actions"><PlanLimitBadges :plan="item" /><span v-if="item.first_time_only" class="badge warning">新客體驗限定</span><span v-if="item.sale_ends_at" class="badge warning">限時販售至 {{ dateTime(item.sale_ends_at) }}（台北）</span></div><p><strong>{{ money(item.price_minor) }}</strong> · {{ points(item.grant_points) }}</p><p v-if="item.valid_days || item.valid_months || item.fixed_until" class="quiet">{{ item.fixed_until ? '效期至 ' + dateTime(item.fixed_until) + '（台北）' : item.valid_months ? item.valid_months + ' 個月' : item.valid_days + ' 天' }}</p><div><button v-if="item.remaining_sales === 0" class="primary" disabled>已售完</button><RouterLink v-else class="button primary" :to="destination">購買</RouterLink></div></article></div><Empty v-if="!plans.length && !action.busy.value" text="目前沒有可購買的方案" /></section>
       <section class="stack"><h2>師資陣容</h2><div class="card-grid"><article v-for="item in teachers" :key="item.id" class="panel stack"><h3>{{ item.name }}</h3><p v-if="item.specialties">{{ item.specialties }}</p></article></div><Empty v-if="!teachers.length && !action.busy.value" text="目前沒有公開師資" /></section>
     </template>
     <footer v-if="studio.contact_phone || studio.contact_address || studio.business_hours" class="panel stack">
@@ -92,7 +96,8 @@ onMounted(refresh)
       <p>{{ dateTime(selected.starts_at) }} · {{ selected.teacher_name }} · {{ selected.room_name || '未指定教室' }}</p>
       <p v-if="selected.teacher_specialties">老師專長 · {{ selected.teacher_specialties }}</p>
       <p>{{ points(selected.points_cost ?? '0') }} · 剩餘 {{ remainingSeats(selected) }} 席</p>
-      <div class="actions end"><RouterLink class="button primary" :to="destination">{{ remainingSeats(selected) ? '預約' : '查看候補' }}</RouterLink></div>
+      <BookingWindowNotice :window="selected" :now="bookingNow" />
+      <div class="actions end"><button v-if="bookingState(selected, bookingNow) !== 'open'" class="primary" disabled>{{ remainingSeats(selected) ? '預約' : '加入候補' }}</button><RouterLink v-else class="button primary" :to="destination">{{ remainingSeats(selected) ? '預約' : '查看候補' }}</RouterLink></div>
     </Modal>
   </main>
 </template>

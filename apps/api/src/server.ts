@@ -304,6 +304,10 @@ async function insertSession(
 
 // Only expose known business codes. Database diagnostics stay internal.
 const businessCodes = new Set([
+  "PLAN_SOLD_OUT",
+  "PLAN_STUDENT_LIMIT",
+  "BOOKING_NOT_OPEN_YET",
+  "BOOKING_CLOSED",
   "PLAN_NOT_YET_ON_SALE",
   "PLAN_SALE_ENDED",
   "SESSION_CONFLICT_REASSIGN_FIRST",
@@ -381,6 +385,7 @@ export async function build() {
       });
     if (
       err instanceof z.ZodError ||
+      (err.code === "23514" && err.constraint === "sessions_booking_window_order") ||
       err?.code?.startsWith?.("22") ||
       err instanceof RangeError ||
       err.code?.startsWith?.("CSV_")

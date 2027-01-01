@@ -263,12 +263,28 @@ export async function loadSessionForBooking(c: Ctx, sid: string) {
 }
 export interface ReserveOptions {
   preview?: boolean;
+  bypassBookingWindow?: boolean;
   promoted?: boolean;
   dedicatedCardId?: string;
   pointsOverride?: bigint;
   suppressNotification?: boolean;
   cohortEnrollmentId?: string;
 }
+export function checkBookingWindow(a: {
+  booking_open_at?: Date | string | null;
+  booking_close_at?: Date | string | null;
+}) {
+  const now = Date.now();
+  if (a.booking_open_at && new Date(a.booking_open_at).getTime() > now) {
+    const code = "BOOKING_NOT_OPEN_YET";
+    throw Object.assign(new Failure(409, "CONFLICT", code), { code });
+  }
+  if (a.booking_close_at && new Date(a.booking_close_at).getTime() <= now) {
+    const code = "BOOKING_CLOSED";
+    throw Object.assign(new Failure(409, "CONFLICT", code), { code });
+  }
+}
+
 export async function reserveSession(
   c: Ctx,
   a: any,
@@ -283,8 +299,11 @@ export async function reserveSession(
     suppressNotification = false,
   } = opts;
   const { s } = c;
-  await checkCapacity(c, a, student);
   ensure(a.starts_at > new Date(), "STARTED");
+  if (!opts.bypassBookingWindow && !promoted && !dedicatedCardId && !opts.cohortEnrollmentId) {
+    checkBookingWindow(a);
+  }
+  await checkCapacity(c, a, student);
   const stu = await s.one(
     "select id,user_id from students where id=$1 for update",
     student,
@@ -593,7 +612,7 @@ export function bookings(route: Route) {
     );
     ensure(a.pricing_mode !== "CASH_ONLY", "CASH_ONLY_SESSION");
     if (admin) await counterStudent(c.s, student);
-    return reserveSession(c, a, student, { preview });
+    return reserveSession(c, a, student, { preview, bypassBookingWindow: admin });
   }
   const counter = req.extend({ student_id: id });
   route("POST", "/bookings", "STUDENT", req, (c, b) =>
@@ -620,6 +639,7 @@ export function bookings(route: Route) {
   );
   async function joinQueue(c: Ctx, student: string, admin = false) {
     const a = await loadSessionForBooking(c, c.ref);
+    if (!admin) checkBookingWindow(a);
     if (admin) await counterStudent(c.s, student);
     ensure(
       a.session_kind !== "COHORT" || a.allow_drop_in,

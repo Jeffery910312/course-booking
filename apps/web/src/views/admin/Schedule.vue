@@ -13,11 +13,12 @@ import Command from '../../components/Command.vue'
 import DataTable from '../../components/DataTable.vue'
 import Feedback from '../../components/Feedback.vue'
 import Modal from '../../components/Modal.vue'
+import FormFields from '../../components/FormFields.vue'
 import ResourceEditor from '../../components/ResourceEditor.vue'
 import { useCommand } from '../../lib/commands'
 import { matchesRoom, minuteLabel, roomName, roomOptions, type CalendarSlot } from '../../lib/calendar'
 import { dateTime, decimalToMinor, localInput, points, statusLabel, today } from '../../lib/format'
-import { dateTimeField, decimal, integer, option, options, reason, select, textField, type Field, type FormState } from '../../lib/forms'
+import { dateTimeField, decimal, formBody, integer, option, options, reason, select, textField, type Field, type FormState } from '../../lib/forms'
 import { allowed, useAction, useLatestRequest } from '../../lib/state'
 
 const sections = [
@@ -95,6 +96,21 @@ function addDays(isoDate: string, days: number) {
   const [y, m, d] = isoDate.split('-').map(Number)
   return new Date(Date.UTC(y, m - 1, d + days)).toISOString().slice(0, 10)
 }
+function bookingFields(kind: 'course' | 'session' | 'series'): Field[] {
+  const inherited = kind !== 'course'
+  const modes = [option('IMMEDIATE', '立即開放'), option('DAYS_BEFORE', '開課前 N 天開放')]
+  if (kind === 'session') modes.push(option('FIXED_TIME', '指定開放時間'))
+  const days = (state: FormState) => state.booking_open_mode === 'DAYS_BEFORE'
+  return [
+    { ...select('booking_open_mode', '預約開放模式', modes, inherited), initial: inherited ? '' : 'IMMEDIATE', hint: inherited ? '未選擇時沿用課程設定。' : undefined },
+    { ...integer('booking_open_days_before', '開課前幾天開放', 1, 365), visible: days },
+    { key: 'booking_open_minute', label: '開放時刻（台北）', type: 'time', optional: true, emptyValue: null, visible: days, hint: '留白時採用台北 00:00。' },
+    ...(kind === 'session' ? [{ ...dateTimeField('booking_open_at', '指定開放時間（台北）'), visible: (state: FormState) => state.booking_open_mode === 'FIXED_TIME' }] : []),
+    { ...integer('booking_close_minutes_before', '開課前幾分鐘截止預約', 0, 10080), optional: inherited, initial: inherited ? '' : '0', hint: inherited ? '留白沿用課程，0 表示開課時截止。' : '0 表示開課時截止，一對一私教也適用。' },
+  ]
+}
+const seriesBookingFields = bookingFields('series')
+const seriesBooking = reactive<FormState>({})
 const seriesForm = reactive({
   course_id: '',
   scheduled_teacher_id: '',
@@ -181,7 +197,7 @@ const configs = computed<Record<string, { fields: Field[]; columns: Record<strin
   const cost = decimal('points_cost', '點數（點）')
   return {
     courses: {
-      fields: [textField('name', '名稱'), textField('category', '分類'), select('type', '課程類型', [option('GROUP', '團體課'), option('ONE_ON_ONE', '一對一'), option('WORKSHOP', '工作坊')]), integer('duration_minutes', '時長（分鐘）', 1), { ...capacity, hint: '一對一課程容量為 1。' }, cost, ...cancellationFields()],
+      fields: [textField('name', '名稱'), textField('category', '分類'), select('type', '課程類型', [option('GROUP', '團體課'), option('ONE_ON_ONE', '一對一'), option('WORKSHOP', '工作坊')]), integer('duration_minutes', '時長（分鐘）', 1), { ...capacity, hint: '一對一課程容量為 1。' }, cost, ...cancellationFields(), ...bookingFields('course')],
       columns: { name: '名稱', category: '分類', type: '類型', duration_minutes: '分鐘', capacity: '容量', points_cost: '點數', min_attendees: '開班門檻', active: '啟用' },
     },
     rooms: {
@@ -201,7 +217,7 @@ const configs = computed<Record<string, { fields: Field[]; columns: Record<strin
       columns: { teacher_name: '老師', course_name: '課程', points_cost: '點數' },
     },
     sessions: {
-      fields: [select('course_id', '課程', options(courses.value)), select('scheduled_teacher_id', '原排課老師', options(teachers.value)), select('room_id', '教室', options(activeRooms.value), true), starts, ends, capacity, decimal('points_cost_override', '覆寫點數（點）', true), { ...integer('cancel_hours', '免費取消（課前小時）', 0, 720), optional: true, initial: String(savedStudio.value.booking_cancel_hours_default) }, ...cancellationFields(true)],
+      fields: [select('course_id', '課程', options(courses.value)), select('scheduled_teacher_id', '原排課老師', options(teachers.value)), select('room_id', '教室', options(activeRooms.value), true), starts, ends, capacity, decimal('points_cost_override', '覆寫點數（點）', true), { ...integer('cancel_hours', '免費取消（課前小時）', 0, 720), optional: true, initial: String(savedStudio.value.booking_cancel_hours_default) }, ...cancellationFields(true), ...bookingFields('session')],
       columns: { name: '課程', starts_at: '開始', ends_at: '結束', room_name: '教室', scheduled_name: '原排老師', teacher_name: '實際老師', capacity: '容量', booked_count: '已預約', points_cost: '點數', status: '狀態' },
     },
   }
@@ -232,6 +248,7 @@ function openSeriesModal() {
   seriesForm.auto_cancel_days_before = ''
   seriesForm.auto_cancel_minute = ''
   seriesForm.conflict_policy = 'SKIP'
+  Object.assign(seriesBooking, { booking_open_mode:'', booking_open_days_before:'', booking_open_minute:'', booking_close_minutes_before:'' })
   seriesPreview.value = undefined
   seriesAction.error.value = ''
   seriesOpen.value = true
@@ -286,6 +303,7 @@ function buildSeriesPayload() {
     start_date: seriesForm.start_date,
     end_date: seriesForm.end_date,
     conflict_policy: seriesForm.conflict_policy,
+    ...formBody(seriesBookingFields, seriesBooking),
   }
   if (String(seriesForm.min_attendees ?? '').trim() !== '') {
     const min = Number(String(seriesForm.min_attendees ?? '').trim())
@@ -481,6 +499,7 @@ function autoCancel() {
         <label v-if="seriesCancelMode === 'FIXED_TIME'">提前天數（0–30）<input v-model="seriesForm.auto_cancel_days_before" type="number" min="0" max="30" placeholder="留白沿用課程" :disabled="seriesAction.busy.value" @input="seriesPreview = undefined" /></label>
         <label v-if="seriesCancelMode === 'FIXED_TIME'">固定檢核時間（台北）<input v-model="seriesForm.auto_cancel_minute" type="time" :disabled="seriesAction.busy.value" @input="seriesPreview = undefined" /></label>
       </div>
+      <FormFields :fields="seriesBookingFields" :values="seriesBooking" :disabled="seriesAction.busy.value" @edit="seriesPreview = undefined" />
       <div v-if="seriesPreview" class="stack">
         <div class="metrics">
           <div><small class="quiet">總候選場次</small><strong>{{ seriesPreview.total_candidates }} 場</strong></div>
@@ -518,6 +537,8 @@ function autoCancel() {
       <dt>教室</dt><dd>{{ detail.room_name }}</dd>
       <dt>原排課老師</dt><dd>{{ teacherName(detail.scheduled_teacher_id) }}</dd>
       <dt>實際授課老師</dt><dd>{{ teacherName(detail.actual_teacher_id) }}</dd>
+      <dt>開放預約時間</dt><dd>{{ detail.booking_open_at ? dateTime(detail.booking_open_at) + '（台北）' : '立即開放' }}</dd>
+      <dt>截止預約時間</dt><dd>{{ dateTime(detail.booking_close_at || detail.starts_at) }}（台北）</dd>
       <dt>點數</dt><dd>{{ points(detail.points_cost) }}</dd>
       <dt>名額</dt><dd>已預約 {{ detail.booked_count }}／{{ detail.capacity }} 席</dd>
       <dt>開班門檻</dt><dd>{{ detail.min_attendees ? detail.min_attendees + ' 人' : '未設定' }}</dd>

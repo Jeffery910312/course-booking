@@ -46,6 +46,7 @@ export function taipeiISO(value: string) {
 export const shortId = (value: string) => value.slice(0, 8)
 
 export const labels: Record<string, string> = {
+  IMMEDIATE: '立即開放', DAYS_BEFORE: '開課前 N 天開放', FIXED_TIME: '指定開放時間',
   ACTIVE: '有效', INACTIVE: '停用', PENDING_CLAIM: '待認領', ARCHIVED: '已封存', EXPIRED: '已到期',
   UNACTIVATED: '待啟用', PENDING_ACTIVATION: '待首次上課開卡', DEPLETED: '已用完', VOID: '作廢', VOIDED: '作廢', PENDING: '待處理',
   OPEN: '開放', PUBLISHED: '開放', SCHEDULED: '已排課', CLOSED: '已關帳', COMPLETED: '已完課', CANCELLED: '已取消',
@@ -109,5 +110,5 @@ export const labels: Record<string, string> = {
 }
 export const statusLabel = (value: string) => labels[value] ?? value
 
-const saleLabels: Record<string, string> = { ON_SALE: '販售中', SCHEDULED: '預約上市中', ENDED: '已到期下架', INACTIVE: '已停用' }
+const saleLabels: Record<string, string> = { ON_SALE: '販售中', SCHEDULED: '預約上市中', ENDED: '已到期下架', SOLD_OUT: '已售完', INACTIVE: '已停用' }
 export const saleStatusLabel = (value: string) => saleLabels[value] ?? statusLabel(value)

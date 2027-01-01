@@ -44,6 +44,10 @@ const seriesInput = z.strictObject({
   auto_cancel_hours: z.int().min(1).max(2147483647).nullable().optional(),
   auto_cancel_days_before: z.int().min(0).max(30).nullable().optional(),
   auto_cancel_minute: z.int().min(0).max(1439).nullable().optional(),
+  booking_open_mode: z.enum(["IMMEDIATE", "DAYS_BEFORE"]).optional(),
+  booking_open_days_before: z.int().min(1).max(365).nullable().optional(),
+  booking_open_minute: z.int().min(0).max(1439).nullable().optional(),
+  booking_close_minutes_before: z.int().min(0).max(10080).optional(),
   conflict_policy: z.enum(["SKIP", "FAIL"]).default("SKIP"),
 });
 
@@ -128,6 +132,10 @@ export async function evaluateScheduleCandidates(
     auto_cancel_hours?: number | null;
     auto_cancel_days_before?: number | null;
     auto_cancel_minute?: number | null;
+    booking_open_mode?: SeriesInput["booking_open_mode"];
+    booking_open_days_before?: number | null;
+    booking_open_minute?: number | null;
+    booking_close_minutes_before?: number;
   },
   lock: boolean,
 ) {
@@ -164,6 +172,20 @@ export async function evaluateScheduleCandidates(
     if (resolved[key] === undefined) resolved[key] = co[key];
   }
   ensure((resolved.min_attendees ?? 0) <= b.capacity);
+  const bookingWindow = {
+    booking_open_mode: b.booking_open_mode ?? co.booking_open_mode,
+    booking_open_days_before: b.booking_open_days_before === undefined
+      ? co.booking_open_days_before : b.booking_open_days_before,
+    booking_open_minute: b.booking_open_minute === undefined
+      ? co.booking_open_minute : b.booking_open_minute,
+    booking_close_minutes_before: b.booking_close_minutes_before ?? co.booking_close_minutes_before,
+  };
+  if (bookingWindow.booking_open_mode === "IMMEDIATE") {
+    bookingWindow.booking_open_days_before = null;
+    bookingWindow.booking_open_minute = null;
+  } else if (bookingWindow.booking_open_days_before == null) {
+    fail("INVALID", 400);
+  }
 
   const { uniqueWeekdays, candidates } = expandCandidates(
     b.start_date,
@@ -276,6 +298,7 @@ export async function evaluateScheduleCandidates(
     uniqueWeekdays,
     room_id,
     resolved,
+    bookingWindow,
     total_candidates: candidates.length,
     valid,
     conflicts,
@@ -327,7 +350,7 @@ export function series(route: Route) {
     "ADMIN",
     seriesInput,
     async ({ s }, b) => {
-      const { uniqueWeekdays, room_id, resolved, valid, conflicts } =
+      const { uniqueWeekdays, room_id, resolved, bookingWindow, valid, conflicts } =
         await evaluateScheduleCandidates(s, b, true);
 
       if (b.conflict_policy === "FAIL" && conflicts.length > 0) {
@@ -338,6 +361,7 @@ export function series(route: Route) {
       }
 
       const createdSeries = await s.insert("session_series", {
+        ...bookingWindow,
         course_id: b.course_id,
         scheduled_teacher_id: b.scheduled_teacher_id,
         room_id,
@@ -359,6 +383,7 @@ export function series(route: Route) {
       const created_ids: string[] = [];
       for (const item of valid) {
         const row = await s.insert("class_sessions", {
+          ...bookingWindow,
           series_id: createdSeries.id,
           course_id: b.course_id,
           scheduled_teacher_id: b.scheduled_teacher_id,

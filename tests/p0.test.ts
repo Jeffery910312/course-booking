@@ -1053,8 +1053,8 @@ it("auto-cancel under min_attendees: HOURS_BEFORE & FIXED_TIME Taipei cutoff, fu
   const underSess = await call(admin, "/admin/sessions", {
     course_id: fixedCourse.id,
     scheduled_teacher_id: tid,
-    starts_at: iso(80),
-    ends_at: iso(81),
+    starts_at: iso(240),
+    ends_at: iso(241),
     capacity: 5,
     points_cost_override: "100",
     min_attendees: 2,
@@ -1065,8 +1065,8 @@ it("auto-cancel under min_attendees: HOURS_BEFORE & FIXED_TIME Taipei cutoff, fu
   const metSess = await call(admin, "/admin/sessions", {
     course_id: fixedCourse.id,
     scheduled_teacher_id: tid,
-    starts_at: iso(84),
-    ends_at: iso(85),
+    starts_at: iso(244),
+    ends_at: iso(245),
     capacity: 5,
     points_cost_override: "100",
     min_attendees: 1,
@@ -1084,7 +1084,7 @@ it("auto-cancel under min_attendees: HOURS_BEFORE & FIXED_TIME Taipei cutoff, fu
   const bMet = await call(student, "/bookings", { session_id: metSess.id });
   // Simulate auto_cancel_at has passed by shifting auto_cancel_hours high enough so cutoff <= now()
   await q(
-    "update class_sessions set auto_cancel_hours=100 where id in ($1,$2)",
+    "update class_sessions set auto_cancel_hours=300 where id in ($1,$2)",
     underSess.id,
     metSess.id,
   );

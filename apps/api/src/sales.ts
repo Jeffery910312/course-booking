@@ -281,13 +281,27 @@ async function generalQuote(
   b: z.infer<typeof orderInput>,
   redeem: boolean,
 ) {
-  // Check eligibility before coupon limits so a concurrent repeat gets the same
-  // response whether it includes a coupon or not.
-  const base = await quote(c, { plan_id: b.plan_id }, redeem);
+  if (redeem) {
+    // Lock unlimited plans in shared mode so edits cannot introduce a cap
+    // mid-purchase. Limited plans must never upgrade competing SHARE locks.
+    const unlimited = await c.s.maybe(
+      `select id from card_plans where id=$1 and active
+       and max_sales is null and per_student_max_sales is null for share`,
+      b.plan_id,
+    );
+    if (!unlimited)
+      await c.s.one(
+        `select id,max_sales,per_student_max_sales from card_plans
+         where id=$1 and active for update`,
+        b.plan_id,
+      );
+  }
+  // The plan is already locked for purchases. Check eligibility before coupons.
+  const base = await quote(c, { plan_id: b.plan_id }, false);
   ensure(base.plan.plan_kind === "GENERAL", "INTERNAL_PLAN");
   const { sale_starts_at, sale_ends_at } = base.plan;
   if (sale_starts_at || sale_ends_at) {
-    // Compare the quoted plan (locked FOR SHARE on purchase) against one DB instant.
+    // Compare the quoted plan against one DB instant.
     const window = await c.s.one(
       `select $1::timestamptz > at_time upcoming, $2::timestamptz <= at_time ended
        from (select clock_timestamp() at_time) t`,
@@ -296,6 +310,25 @@ async function generalQuote(
     );
     if (window.upcoming) fail("CONFLICT", 409, "PLAN_NOT_YET_ON_SALE");
     if (window.ended) fail("CONFLICT", 409, "PLAN_SALE_ENDED");
+  }
+  const { max_sales, per_student_max_sales } = base.plan;
+  if (max_sales !== null || per_student_max_sales !== null) {
+    // A separate statement sees the previous buyer's commit after the lock wait.
+    const counts = await c.s.one(
+      `select count(*)::int sold_count,
+              count(*) filter (where o.student_id=$2)::int student_sold_count
+       from order_items i join orders o on o.id=i.order_id
+       where i.plan_id=$1 and o.status<>'CANCELLED'`,
+      b.plan_id,
+      c.u.student_id,
+    );
+    if (max_sales !== null && counts.sold_count >= max_sales)
+      fail("CONFLICT", 409, "PLAN_SOLD_OUT");
+    if (
+      per_student_max_sales !== null &&
+      counts.student_sold_count >= per_student_max_sales
+    )
+      fail("CONFLICT", 409, "PLAN_STUDENT_LIMIT");
   }
   if (base.plan.first_time_only) {
     const student = c.u.student_id;

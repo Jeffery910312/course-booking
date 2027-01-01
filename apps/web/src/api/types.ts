@@ -54,7 +54,16 @@ export interface AutoCancelSettings {
   auto_cancel_minute?: number | null
   auto_cancel_at?: string | null
 }
-export interface Session extends AutoCancelSettings {
+export interface BookingWindow {
+  booking_open_mode?: 'IMMEDIATE' | 'DAYS_BEFORE' | 'FIXED_TIME'
+  booking_open_days_before?: number | null
+  booking_open_minute?: number | null
+  booking_open_at?: string | null
+  booking_close_minutes_before?: number
+  booking_close_at?: string | null
+}
+export interface Course extends BookingWindow { id: string; name: string; category: string; type: string }
+export interface Session extends AutoCancelSettings, BookingWindow {
   active_holds?: number
   teacher_name?: string | null
   category?: string | null
@@ -134,8 +143,12 @@ export interface Coupon extends CouponSnapshot {
   ends_at: string | null
   active: boolean
 }
-export type PlanSaleStatus = 'ON_SALE' | 'SCHEDULED' | 'ENDED' | 'INACTIVE'
+export type PlanSaleStatus = 'ON_SALE' | 'SCHEDULED' | 'ENDED' | 'INACTIVE' | 'SOLD_OUT'
 export interface CardPlan {
+  max_sales?: number | null
+  per_student_max_sales?: number | null
+  sold_count?: number
+  remaining_sales?: number | null
   sale_starts_at?: string | null
   sale_ends_at?: string | null
   sale_status?: PlanSaleStatus
@@ -218,7 +231,7 @@ export type Row = Record<string, unknown> & { id: string }
 export interface Room { id: string; name: string; capacity: number; active?: boolean; status?: string }
 
 export type SeriesConflictReason = 'PAST_SESSION' | 'TIME_OFF' | 'UNAVAILABLE' | 'TEACHER_CONFLICT' | 'ROOM_CONFLICT'
-export interface SessionSeries extends AutoCancelSettings {
+export interface SessionSeries extends AutoCancelSettings, BookingWindow {
   id: string
   course_id: string
   scheduled_teacher_id: string

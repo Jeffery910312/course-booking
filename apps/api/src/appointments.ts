@@ -12,7 +12,9 @@ function appointmentError(code: string, status = 409): never {
 
 async function privateCourse(s: Sql, courseId: string, lock = false) {
   const course = await s.maybe(
-    "select id,name,category,duration_minutes,points_cost from courses where id=$1 and active and type='ONE_ON_ONE'" +
+    `select id,name,category,duration_minutes,points_cost,
+      booking_open_mode,booking_open_days_before,booking_open_minute,booking_close_minutes_before
+      from courses where id=$1 and active and type='ONE_ON_ONE'` +
       (lock ? " for share" : ""),
     courseId,
   );
@@ -55,6 +57,10 @@ async function listSlots(s: Sql, b: z.infer<typeof slotsQuery>) {
        ),'[]'::json) available_rooms
        from candidates c cross join lateral (select tstzrange(c.starts_at,c.ends_at,'[)') period) slot
        where c.starts_at>clock_timestamp()
+         and c.starts_at-$6::int*interval '1 minute'>clock_timestamp()
+         and ($7::text<>'DAYS_BEFORE' or
+           (((c.starts_at at time zone 'Asia/Taipei')::date-$8::int)
+             + coalesce($9::int,0)*interval '1 minute') at time zone 'Asia/Taipei'<=clock_timestamp())
          and not exists(select from busy where actual_teacher_id=c.teacher_id and period && slot.period)
          and not exists(select from leaves where teacher_id=c.teacher_id and period && slot.period)
      ), policy as (select exists(select from rooms_open) as room_required)
@@ -63,6 +69,8 @@ async function listSlots(s: Sql, b: z.infer<typeof slotsQuery>) {
        where not policy.room_required or json_array_length(f.available_rooms)>0
      ),'[]'::json) slots from policy`,
     b.course_id, b.teacher_id ?? null, b.date, course.duration_minutes, course.points_cost,
+    course.booking_close_minutes_before, course.booking_open_mode,
+    course.booking_open_days_before, course.booking_open_minute,
   );
   return { course, date: b.date, ...result };
 }
@@ -149,6 +157,10 @@ export function appointments(route: Route) {
       course_id: b.course_id, room_id: room,
       scheduled_teacher_id: b.teacher_id, actual_teacher_id: b.teacher_id,
       starts_at: starts, ends_at: ends, capacity: 1, cancel_hours: 12, status: "PUBLISHED",
+      booking_open_mode: course.booking_open_mode,
+      booking_open_days_before: course.booking_open_days_before,
+      booking_open_minute: course.booking_open_minute,
+      booking_close_minutes_before: course.booking_close_minutes_before,
     });
     const loaded = await loadSessionForBooking(c, created.id);
     const booking = await reserveSession(c, loaded, u.student_id!);

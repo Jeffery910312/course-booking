@@ -1,10 +1,24 @@
-import { beforeAll, afterAll, it, expect } from "vitest";
+import { beforeAll, afterAll, it, expect, vi } from "vitest";
 import { randomUUID } from "node:crypto";
-import { pool } from "@booking/db";
-import { build } from "../apps/api/src/server.ts";
-import { renew } from "../apps/api/src/core.ts";
+import { Client } from "pg";
 
 if (process.env.ISOLATED_TEST !== "1") throw Error("Use npm.cmd test");
+const dbUrl = new URL(process.env.DATABASE_URL!);
+if (dbUrl.hostname !== "127.0.0.1" || dbUrl.pathname !== "/postgres")
+  throw Error("Expected temporary PG");
+const bootstrap = new Client({ connectionString: dbUrl.href });
+await bootstrap.connect();
+try {
+  await bootstrap.query("create database wave_v03_core");
+} finally {
+  await bootstrap.end();
+}
+vi.stubEnv("DATABASE_URL", new URL("/wave_v03_core", dbUrl).href);
+const { pool, migrate } = await import("@booking/db");
+const { build } = await import("../apps/api/src/server.ts");
+const { renew } = await import("../apps/api/src/core.ts");
+// @ts-expect-error untyped mjs seed script
+const { seed } = await import("../scripts/seed.mjs");
 
 const app = await build(),
   pw = "Test-local-5678";
@@ -111,12 +125,16 @@ function taipeiIso(dateStr: string, minute: number) {
 function prevMonthBounds() {
   const today = taipeiDateStr(0);
   const [y, m] = today.split("-").map(Number);
-  const thisMonthStart = `${String(y).padStart(4, "0")}-${String(m).padStart(2, "0")}-01`;
-  const py = m === 1 ? y - 1 : y;
-  const pm = m === 1 ? 12 : m - 1;
-  const prevMonthStart = `${String(py).padStart(4, "0")}-${String(pm).padStart(2, "0")}-01`;
-  const prevMidStart = `${String(py).padStart(4, "0")}-${String(pm).padStart(2, "0")}-12T02:00:00.000Z`;
-  const prevMidEnd = `${String(py).padStart(4, "0")}-${String(pm).padStart(2, "0")}-12T03:00:00.000Z`;
+  // Use two calendar months ago so now()-10h on the 1st of a month never falls inside this locked payroll run.
+  const endDate = new Date(Date.UTC(y, m - 2, 1));
+  const startDate = new Date(Date.UTC(y, m - 3, 1));
+  const fmt = (d: Date) =>
+    `${String(d.getUTCFullYear()).padStart(4, "0")}-${String(d.getUTCMonth() + 1).padStart(2, "0")}-01`;
+  const thisMonthStart = fmt(endDate);
+  const prevMonthStart = fmt(startDate);
+  const prefix = prevMonthStart.slice(0, 7);
+  const prevMidStart = `${prefix}-12T02:00:00.000Z`;
+  const prevMidEnd = `${prefix}-12T03:00:00.000Z`;
   return { today, thisMonthStart, prevMonthStart, prevMidStart, prevMidEnd };
 }
 
@@ -145,6 +163,8 @@ async function checkSixRules() {
 }
 
 beforeAll(async () => {
+  await migrate();
+  await seed();
   await renew();
   beat = setInterval(() => void renew(), 9000);
   admin = await loginEmail("admin@demo.test", true);

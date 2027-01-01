@@ -3,10 +3,12 @@ import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { ChevronLeft, ChevronRight, Layers, Plus } from 'lucide-vue-next'
 import { compactDay, dayParts, minuteLabel, monday, monthStart, remainingSeats, segments, slotAt, taipeiDay, timeLabel, type CalendarItem, type CalendarLeave, type CalendarSlot, type OverflowSlot } from '../lib/calendar'
 import { points, statusLabel } from '../lib/format'
+import { bookingState } from '../lib/bookingWindow'
 import { autoCancelNotice } from '../lib/autoCancel'
 import Modal from './Modal.vue'
 
 const props = defineProps<{
+  bookingNow?: number
   items: T[]
   leaves?: CalendarLeave[]
   creatable?: boolean
@@ -160,7 +162,14 @@ function status(item: T) {
   const s = item.status === 'CANCELLED' ? '已停課' : ['OPEN', 'SCHEDULED', 'PUBLISHED'].includes(item.status) ? '' : statusLabel(item.status)
   return [role, s].filter(Boolean).join(' · ')
 }
-const eventLabel = (item: T) => [time(item), item.name, roomLabel(item), item.teacher_name, meta(item), status(item), autoCancelNotice(item)].filter(Boolean).join('，')
+const bookingLabel = (item: T) => {
+  if (props.bookingNow === undefined) return ''
+  const state = bookingState(item, props.bookingNow)
+  if (state === 'upcoming') return '尚未開放預約'
+  if (state === 'closed') return '已截止預約'
+  return ''
+}
+const eventLabel = (item: T) => [time(item), item.name, roomLabel(item), item.teacher_name, meta(item), status(item), bookingLabel(item), autoCancelNotice(item)].filter(Boolean).join('，')
 const top = (minute: number) => (minute - range.value.first) * PX_PER_MIN + 2 + 'px'
 const height = (minutes: number) => Math.max(36, minutes * PX_PER_MIN - 4) + 'px'
 const laneStyle = (lane: number, lanes: number) => ({
@@ -227,7 +236,8 @@ const laneStyle = (lane: number, lanes: number) => ({
               <span class="event-top">
                 <small class="event-time">{{ minuteLabel(entry.start) }}</small>
                 <span v-if="kindTag(entry.item)" class="event-chip">{{ kindTag(entry.item) }}</span>
-                <span v-if="seatBadge(entry.item)" class="event-chip">{{ seatBadge(entry.item) }}</span>
+                <span v-if="bookingLabel(entry.item)" class="event-chip event-cancellation">{{ bookingLabel(entry.item) }}</span>
+                <span v-else-if="seatBadge(entry.item)" class="event-chip">{{ seatBadge(entry.item) }}</span>
               </span>
               <strong class="event-title">{{ displayTitle(entry.item) }}</strong>
               <small v-if="mode !== 'rooms'" class="event-sub">{{ roomLabel(entry.item) }}<template v-if="entry.item.points_cost != null && entry.lanes === 1"> · {{ points(entry.item.points_cost) }}</template></small>
@@ -264,6 +274,7 @@ const laneStyle = (lane: number, lanes: number) => ({
             <button type="button" class="event agenda-event" :data-color="palette(entry.item)" :class="{ cancelled: entry.item.status === 'CANCELLED' }" @click="emit('select', entry.item)">
               <span class="event-top"><strong><span v-if="kindTag(entry.item)" class="event-chip">{{ kindTag(entry.item) }}</span> {{ displayTitle(entry.item) }}</strong><span v-if="seatBadge(entry.item)" class="event-chip">{{ seatBadge(entry.item) }}</span></span>
               <small>{{ roomLabel(entry.item) }}<template v-if="entry.item.teacher_name"> · {{ entry.item.teacher_name }}</template><template v-if="meta(entry.item)"> · {{ meta(entry.item) }}</template></small>
+              <small v-if="bookingLabel(entry.item)" class="event-cancellation">{{ bookingLabel(entry.item) }}</small>
               <small v-if="autoCancelNotice(entry.item)" class="event-cancellation">{{ autoCancelNotice(entry.item) }}</small>
             </button>
           </div>
@@ -288,6 +299,7 @@ const laneStyle = (lane: number, lanes: number) => ({
           <button type="button" class="event agenda-event" :data-color="palette(entry.item)" :class="{ cancelled: entry.item.status === 'CANCELLED' }" @click="emit('select', entry.item)">
             <span class="event-top"><strong>{{ entry.item.name }}</strong><span v-if="seatBadge(entry.item)" class="event-chip">{{ seatBadge(entry.item) }}</span></span>
             <small>{{ roomLabel(entry.item) }}<template v-if="entry.item.teacher_name"> · {{ entry.item.teacher_name }}</template><template v-if="meta(entry.item)"> · {{ meta(entry.item) }}</template><template v-if="status(entry.item)"> · {{ status(entry.item) }}</template></small>
+            <small v-if="bookingLabel(entry.item)" class="event-cancellation">{{ bookingLabel(entry.item) }}</small>
             <small v-if="autoCancelNotice(entry.item)" class="event-cancellation">{{ autoCancelNotice(entry.item) }}</small>
           </button>
         </div>
@@ -317,6 +329,7 @@ const laneStyle = (lane: number, lanes: number) => ({
           <button type="button" class="event agenda-event" :data-color="palette(entry.item)" :class="{ cancelled: entry.item.status === 'CANCELLED' }" @click="pickFromOverflow(entry.item)">
             <span class="event-top"><strong>{{ entry.item.name }}</strong><span v-if="seatBadge(entry.item)" class="event-chip">{{ seatBadge(entry.item) }}</span></span>
             <small>{{ roomLabel(entry.item) }}<template v-if="entry.item.teacher_name"> · {{ entry.item.teacher_name }}</template><template v-if="meta(entry.item)"> · {{ meta(entry.item) }}</template></small>
+            <small v-if="bookingLabel(entry.item)" class="event-cancellation">{{ bookingLabel(entry.item) }}</small>
             <small v-if="autoCancelNotice(entry.item)" class="event-cancellation">{{ autoCancelNotice(entry.item) }}</small>
           </button>
         </div>

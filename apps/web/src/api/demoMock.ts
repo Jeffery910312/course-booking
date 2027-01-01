@@ -100,6 +100,7 @@ export function resetDemo() {
   insert('card-plans', { name: '新客私教體驗 3 點', price_minor: '80000', grant_points: '300', plan_kind: 'GENERAL', activation_mode: 'ON_PURCHASE', valid_days: 30, active: true, first_time_only: true })
   insert('card-plans', { name: '季節限時 10 點卡', price_minor: '420000', grant_points: '1000', plan_kind: 'GENERAL', activation_mode: 'ON_PURCHASE', valid_days: 90, active: true, sale_ends_at: offset(14) })
   insert('card-plans', { name: '春季早鳥 20 點卡', price_minor: '720000', grant_points: '2000', plan_kind: 'GENERAL', activation_mode: 'ON_PURCHASE', valid_days: 180, active: true, sale_starts_at: offset(7) })
+  insert('card-plans', { name:'限量週年慶 15 點卡', price_minor:'560000', grant_points:'1500', plan_kind:'GENERAL', activation_mode:'ON_PURCHASE', valid_days:120, active:true, max_sales:5, per_student_max_sales:1 })
   const old = newCard(s.id, { ...plan, name: '即將到期課卡', grant_points: '300', price_minor: '100001' })
   old.expires_at = offset(6)
   ledger(old, 'ADJUSTMENT', -200n, 0n, -allocate(100001n, 200n, 300n), 0n, '示範舊卡已使用點數')
@@ -117,6 +118,8 @@ export function resetDemo() {
   const nextWeek = monday(today) + 7
   const upcoming = createSession('週末伸展練習', 'GROUP', '150', startAt(parallelDay + 2, 10), 9, room)
   Object.assign(upcoming, { min_attendees: 3, auto_cancel_mode: 'HOURS_BEFORE', auto_cancel_hours: 6 })
+  const lockedClass = createSession('週年慶熱門伸展課', 'GROUP', '150', startAt(parallelDay + 3, 16), 8, smallRoom, t2.id)
+  Object.assign(lockedClass, { booking_open_mode:'DAYS_BEFORE', booking_open_days_before:1, booking_open_minute:540, booking_close_minutes_before:60 })
   const past = createSession('肩頸放鬆與呼吸', 'GROUP', '100', startAt(today - 1, 10), 8, smallRoom)
   for (const item of [upcoming, past]) confirmBooking(s.id, item, [fresh], false)
   Object.assign(createSession('基礎團課・跨卡預覽', 'GROUP', '250', parallel, 10, room), {
@@ -393,20 +396,53 @@ function cancellationSettings(body: Data, defaults: Data = {}) {
   return { min_attendees: minimum, auto_cancel_mode: mode, auto_cancel_hours: hours,
     auto_cancel_days_before: daysBefore, auto_cancel_minute: minute }
 }
+const bookingPolicyKeys = ['booking_open_mode','booking_open_days_before','booking_open_minute','booking_close_minutes_before'] as const
+function demoWindowPolicy(body: Data, defaults: Data = {}, fixed = false) {
+  const read = (key: typeof bookingPolicyKeys[number], fallback: unknown) => body[key] !== undefined ? body[key] : defaults[key] ?? fallback
+  const mode = read('booking_open_mode','IMMEDIATE')
+  const lead = read('booking_open_days_before',null), minute = read('booking_open_minute',null)
+  const close = read('booking_close_minutes_before',0)
+  const within = (value:unknown,min:number,max:number) => typeof value === 'number' && Number.isInteger(value) && value >= min && value <= max
+  assert(mode === 'IMMEDIATE' || mode === 'DAYS_BEFORE' || (fixed && mode === 'FIXED_TIME'), '預約開放模式無效。')
+  assert(within(close,0,10080) && (lead === null || within(lead,1,365)) && (minute === null || within(minute,0,1439)), '預約時間窗超出範圍。')
+  assert(mode !== 'DAYS_BEFORE' || within(lead,1,365), '請填寫開課前幾天開放。')
+  return { booking_open_mode:mode, booking_open_days_before:mode === 'DAYS_BEFORE' ? lead : null,
+    booking_open_minute:mode === 'DAYS_BEFORE' ? minute : null, booking_close_minutes_before:Number(close) }
+}
+function demoWindow(session: Data, validate = true) {
+  const policy = demoWindowPolicy(session,{},true)
+  const starts = date(session.starts_at)
+  const closes = starts - policy.booking_close_minutes_before * 60000
+  const open = policy.booking_open_mode === 'DAYS_BEFORE'
+    ? date(day(text(session.starts_at))+'T00:00:00+08:00') - Number(policy.booking_open_days_before)*DAY + Number(policy.booking_open_minute ?? 0)*60000
+    : policy.booking_open_mode === 'FIXED_TIME' ? date(session.booking_open_at) : null
+  if (validate) assert(open === null || (Number.isFinite(open) && open < closes),'開放預約時間必須早於截止時間。')
+  return { ...policy, booking_open_at: open === null ? null : new Date(open).toISOString(), booking_close_at: new Date(closes).toISOString() }
+}
+function demoBookingState(session: Data) {
+  const window = demoWindow(session, false), now = Date.now()
+  if (window.booking_open_at && date(window.booking_open_at) > now) return 'BOOKING_NOT_OPEN_YET'
+  if (date(window.booking_close_at) <= now) return 'BOOKING_CLOSED'
+}
+function checkDemoBookingWindow(session: Data) {
+  const code = demoBookingState(session)
+  if (code) throw new DemoError(409,code)
+}
 function sessionInfo(session: Row) {
   const course = row('courses', session.course_id)
   const rule = table('price-rules').find(item => item.teacher_id === session.actual_teacher_id && item.course_id === course.id && item.active !== false)
   const booked_count = table('bookings').filter(item => item.session_id === session.id && consuming.includes(item.status)).length + Number(session.demo_occupied ?? 0)
-  return { ...session, auto_cancel_at: autoCancelAt(session), name: text(course.name),
+  return { ...session, ...demoWindow(session), auto_cancel_at: autoCancelAt(session), name: text(course.name),
     course_category: text(course.category), teacher_name: session.guest_teacher_name || table('teachers').find(teacher => teacher.id === session.actual_teacher_id)?.name || null, active_holds: Number(session.active_holds ?? 0), room_name: table('rooms').find(room => room.id === session.room_id)?.name ?? null,
     points_cost: text(session.points_cost_override ?? rule?.points_cost ?? course.points_cost),
     booked_count, capacity: Number(session.capacity) }
 }
 const deadline = (session: Row) => new Date(date(session.starts_at) - (session.cancel_hours ?? 12) * 3600000).toISOString()
-function planBooking(sid: string, session: Row, cards = table('cards'), verify = true) {
+function planBooking(sid: string, session: Row, cards = table('cards'), verify = true, bypassWindow = false) {
   const info = sessionInfo(session)
   if (verify) {
     if (!isSessionOpen(session.status) || date(session.starts_at) <= Date.now()) missing()
+    if (!bypassWindow) checkDemoBookingWindow(session)
     if (table('bookings').some(item => item.student_id === sid && item.session_id === session.id && consuming.includes(item.status))) conflict('已預約這堂課。')
     if (info.booked_count + info.active_holds >= info.capacity) throw new DemoError(409, 'FULL')
   }
@@ -438,8 +474,8 @@ function planBooking(sid: string, session: Row, cards = table('cards'), verify =
   return { student_id: sid, session_id: session.id, starts_at: session.starts_at, ends_at: session.ends_at,
     free_cancel_until: deadline(session), points_charged: info.points_cost, value_charged_minor: total.toString(), allocations }
 }
-function confirmBooking(sid: string, session: Row, cards?: Row[], verify = true) {
-  const preview = planBooking(sid, session, cards, verify)
+function confirmBooking(sid: string, session: Row, cards?: Row[], verify = true, bypassWindow = false) {
+  const preview = planBooking(sid, session, cards, verify, bypassWindow)
   const booking = insert('bookings', { ...preview, status: 'CONFIRMED' })
   for (const item of preview.allocations) {
     const card = row('cards', item.card_id)
@@ -474,7 +510,7 @@ function promote(session: Row) {
   if (date(deadline(session)) <= Date.now()) return
   const queue = table('waitlist').filter(item => item.session_id === session.id && item.status === 'WAITING').sort((a, b) => a.queue_no - b.queue_no)
   for (const entry of queue) {
-    try { confirmBooking(entry.student_id, session); entry.status = 'PROMOTED'; return }
+    try { confirmBooking(entry.student_id, session, undefined, true, true); entry.status = 'PROMOTED'; return }
     catch (error) {
       if (!(error instanceof DemoError) || !['INSUFFICIENT_POINTS', 'CONFLICT'].includes(error.code)) throw error
       entry.status = 'SKIPPED'
@@ -773,20 +809,26 @@ read('/rooms', 'USER', () => table('rooms').filter(room => room.active !== false
 read('/sessions/:id', 'USER', ({ args }) => {
   const session = row('sessions', args[0]); return sessionOpen(session) ? sessionInfo(session) : missing()
 })
+const planOrders = (id: string) => only('orders', 'plan_id', id).filter(item => item.status !== 'CANCELLED')
 function saleStatus(plan: Row, now = Date.now()) {
   if (!plan.active) return 'INACTIVE'
   if (plan.sale_starts_at && date(plan.sale_starts_at) > now) return 'SCHEDULED'
   if (plan.sale_ends_at && date(plan.sale_ends_at) <= now) return 'ENDED'
+  if (plan.max_sales != null && planOrders(plan.id).length >= plan.max_sales) return 'SOLD_OUT'
   return 'ON_SALE'
 }
 const isGeneralPlan = (plan: Row) => plan.plan_kind === 'GENERAL'
 const availablePlans = () => {
   const now = Date.now()
-  return table('card-plans').filter(plan => isGeneralPlan(plan) && saleStatus(plan, now) === 'ON_SALE')
+  return table('card-plans').filter(plan => isGeneralPlan(plan) && ['ON_SALE','SOLD_OUT'].includes(saleStatus(plan, now)))
 }
-const withSaleDates = (plan: Row) => ({ ...plan, sale_starts_at: plan.sale_starts_at ?? null, sale_ends_at: plan.sale_ends_at ?? null })
-read('/courses', 'USER', () => table('courses').filter(item => item.active))
-read('/courses/:id', 'USER', ({ args }) => { const item = row('courses', args[0]); return item.active ? item : missing() })
+const withSaleDates = (plan: Row) => {
+  const sold_count = planOrders(plan.id).length
+  return { ...plan, sale_starts_at:plan.sale_starts_at ?? null, sale_ends_at:plan.sale_ends_at ?? null, max_sales:plan.max_sales ?? null,
+    per_student_max_sales:plan.per_student_max_sales ?? null, sold_count, remaining_sales:plan.max_sales == null ? null : Math.max(0,plan.max_sales-sold_count) }
+}
+read('/courses', 'USER', () => table('courses').filter(item => item.active).map(item => ({ ...item, ...demoWindowPolicy(item) })))
+read('/courses/:id', 'USER', ({ args }) => { const item = row('courses', args[0]); return item.active ? { ...item, ...demoWindowPolicy(item) } : missing() })
 read('/card-plans', 'USER', () => availablePlans().sort((a,b) => text(a.name).localeCompare(text(b.name),'zh-TW')).map(withSaleDates))
 read('/card-plans/:id', 'USER', ({ args }) => withSaleDates(availablePlans().find(item => item.id === args[0]) ?? missing()))
 const publicFields = (value: Record<string, unknown>, fields: string[]) => Object.fromEntries(fields.map(key => [key, value[key]]))
@@ -794,7 +836,7 @@ const basicPublicPricing = ['pricing_mode', 'direct_price_minor', 'early_bird_pr
 const publicSessionFields = ['id', 'starts_at', 'ends_at', 'capacity', 'booked_count', 'session_kind', 'cohort_id', 'points_cost']
 read('/public/sessions', 'PUBLIC', () => table('sessions').filter(sessionOpen).sort((a,b) => date(a.starts_at) - date(b.starts_at)).map(session => {
   const info = sessionInfo(session)
-  return { ...publicFields(info, [...publicSessionFields, ...basicPublicPricing, 'name', 'category', 'active_holds', 'teacher_name', 'room_name', 'cohort_name', 'special_title']),
+  return { ...publicFields(info, [...publicSessionFields, ...bookingPolicyKeys, 'booking_open_at', 'booking_close_at', ...basicPublicPricing, 'name', 'category', 'active_holds', 'teacher_name', 'room_name', 'cohort_name', 'special_title']),
     category: info.course_category, teacher_specialties: row('teachers', session.actual_teacher_id).specialties }
 }))
 read('/public/cohorts', 'PUBLIC', () => demoListCohorts(true).map(item => ({
@@ -802,7 +844,7 @@ read('/public/cohorts', 'PUBLIC', () => demoListCohorts(true).map(item => ({
   sessions: item.sessions.map((session: Row) => publicFields(session, publicSessionFields)),
 })))
 read('/public/special-classes', 'PUBLIC', () => demoListSpecials(true).map(item => publicFields(item, [...publicSessionFields, ...basicPublicPricing, 'course_name', 'teacher_name', 'room_name', 'special_title', 'special_description', 'guest_teacher_name', 'active_holds', 'remaining_seats'])))
-read('/public/card-plans', 'PUBLIC', () => availablePlans().reverse().map(item => publicFields(withSaleDates(item), ['id', 'name', 'plan_kind', 'price_minor', 'grant_points', 'category', 'activation_mode', 'valid_days', 'valid_months', 'activation_days', 'fixed_from', 'fixed_until', 'first_time_only', 'sale_starts_at', 'sale_ends_at'])))
+read('/public/card-plans', 'PUBLIC', () => availablePlans().reverse().map(item => publicFields(withSaleDates(item), ['id', 'name', 'plan_kind', 'price_minor', 'grant_points', 'category', 'activation_mode', 'valid_days', 'valid_months', 'activation_days', 'fixed_from', 'fixed_until', 'first_time_only', 'sale_starts_at', 'sale_ends_at', 'max_sales', 'per_student_max_sales', 'sold_count', 'remaining_sales'])))
 read('/public/teachers', 'PUBLIC', () => table('teachers').filter(item => item.active !== false).map(item => publicFields(item, ['id', 'name', 'specialties'])))
 
 const selfProfileFields = ['health_note', 'emergency_contact_name', 'emergency_contact_phone', 'birth_date']
@@ -942,10 +984,11 @@ function counterStudent(value: unknown) {
 function requireReason(body: Data) { assert(text(body.reason).trim().length > 0 && text(body.reason).length <= 240, '請填寫 240 字以內的原因。') }
 post('/bookings/:id/cancel', st, ctx => demoCancelBooking(belongs(row('bookings', ctx.args[0]), 'student_id', student(ctx))))
 post('/admin/bookings/:id/cancel', admin, ({ args, body }) => { requireReason(body); return demoCancelBooking(row('bookings', args[0]), body.waive_late_fee === true) })
-post('/admin/bookings/preview', admin, ({ body }) => planBooking(counterStudent(body.student_id), row('sessions', body.session_id)))
-post('/admin/bookings', admin, ({ body }) => { requireReason(body); return confirmBooking(counterStudent(body.student_id), row('sessions', body.session_id)) })
+post('/admin/bookings/preview', admin, ({ body }) => planBooking(counterStudent(body.student_id), row('sessions', body.session_id), undefined, true, true))
+post('/admin/bookings', admin, ({ body }) => { requireReason(body); return confirmBooking(counterStudent(body.student_id), row('sessions', body.session_id), undefined, true, true) })
 read('/me/waitlist', st, ctx => only('waitlist', 'student_id', student(ctx)))
-function joinDemoQueue(session: Row, sid: string) {
+function joinDemoQueue(session: Row, sid: string, bypassWindow = false) {
+  if (!bypassWindow) checkDemoBookingWindow(session)
   const info = sessionInfo(session)
   if (!sessionOpen(session) || date(deadline(session)) <= Date.now() || info.booked_count + (info.active_holds ?? 0) < info.capacity) conflict('此場次目前不接受候補。')
   if (only('waitlist', 'session_id', session.id).some(item => item.student_id === sid && item.status === 'WAITING') ||
@@ -953,7 +996,7 @@ function joinDemoQueue(session: Row, sid: string) {
   return insert('waitlist', { session_id: session.id, student_id: sid, queue_no: Math.max(0, ...only('waitlist', 'session_id', session.id).map(item => item.queue_no)) + 1, status: 'WAITING' })
 }
 post('/sessions/:id/waitlist', st, ctx => joinDemoQueue(row('sessions', ctx.args[0]), student(ctx)))
-post('/admin/sessions/:id/waitlist', admin, ({ args, body }) => { requireReason(body); return joinDemoQueue(row('sessions', args[0]), counterStudent(body.student_id)) })
+post('/admin/sessions/:id/waitlist', admin, ({ args, body }) => { requireReason(body); return joinDemoQueue(row('sessions', args[0]), counterStudent(body.student_id), true) })
 read('/admin/sessions/:id/waitlist', admin, ({ args }) => only('waitlist', 'session_id', args[0]).sort((a,b) => a.queue_no - b.queue_no).map(item => {
   const pupil = row('students', item.student_id)
   return { ...item, student_name: pupil.name, phone: pupil.phone, email: pupil.email }
@@ -994,6 +1037,8 @@ function quoteOrder(ctx: Context) {
     const status = saleStatus(plan)
     if (status === 'SCHEDULED') throw new DemoError(409, 'PLAN_NOT_YET_ON_SALE')
     if (status === 'ENDED') throw new DemoError(409, 'PLAN_SALE_ENDED')
+    if (status === 'SOLD_OUT') throw new DemoError(409, 'PLAN_SOLD_OUT')
+    if (plan.per_student_max_sales != null && planOrders(plan.id).filter(item => item.student_id === student(ctx)).length >= plan.per_student_max_sales) throw new DemoError(409,'PLAN_STUDENT_LIMIT')
   }
   if (plan.first_time_only) {
     const sid = student(ctx)
@@ -1062,7 +1107,7 @@ function fulfill(order: Row, reference: string, entry?: Row) {
   if (order.cohort_id) {
     demoEnrollCohort(text(order.cohort_id), text(order.student_id), false, card.id, order.id)
   } else if (order.special_session_id) {
-    confirmBooking(text(order.student_id), row('sessions', order.special_session_id), [card], true)
+    confirmBooking(text(order.student_id), row('sessions', order.special_session_id), [card], true, true)
   }
   const stu = table('students').find(item => item.id === order.student_id)
   if (stu) enqueueDemoNotification(stu.user_id, 'ORDER_FULFILLED', 'order_fulfilled:' + order.id, '課卡開通通知', '您的訂單已核帳完成並開通課卡。', { order_id: order.id, card_id: card.id })
@@ -1227,14 +1272,14 @@ for (const entity of catalog) {
       ? table(entity).filter(isGeneralPlan).reverse().map(item => ({ ...withSaleDates(item), sale_status: saleStatus(item) }))
       : ['availability', 'time-offs', 'price-rules'].includes(entity)
         ? table(entity).map(item => ({ ...item, teacher_name: row('teachers', item.teacher_id).name, ...(entity === 'price-rules' ? { course_name: row('courses', item.course_id).name } : {}) }))
-        : table(entity))
+        : entity === 'courses' ? table(entity).map(item => ({ ...item, ...demoWindowPolicy(item) })) : table(entity))
   for (const method of ['POST', 'PATCH']) {
     on(method, path + (method === 'PATCH' ? '/:id' : ''), admin, ({ args, body }) => {
       const current = method === 'PATCH' ? row(entity, args[0]) : undefined
       const next: Data = { ...body, active: true }
       if (entity === 'courses') {
         assert(minor(body.points_cost) > 0n && Number(body.capacity) > 0 && (body.type !== 'ONE_ON_ONE' || body.capacity === 1), '請確認課程點數與容量。')
-        Object.assign(next, cancellationSettings(body, current))
+        Object.assign(next, cancellationSettings(body, current), demoWindowPolicy(body, current))
       }
       if (entity === 'card-plans') {
         if (current && !isGeneralPlan(current)) conflict('僅可編輯一般課卡方案。')
@@ -1245,6 +1290,11 @@ for (const entity of catalog) {
           next[key] = value ?? null
         }
         assert(!next.sale_starts_at || !next.sale_ends_at || date(next.sale_ends_at) > date(next.sale_starts_at), '預約下架時間必須晚於預約上市時間')
+        for (const [key,max] of [['max_sales',1000000],['per_student_max_sales',10000]] as const) {
+          const value = body[key]
+          assert(value == null || (typeof value === 'number' && Number.isInteger(value) && value >= 1 && value <= max), '限購張數超出範圍。')
+          next[key] = value ?? null
+        }
         next.active = body.active ?? current?.active ?? true
         next.first_time_only = body.first_time_only ?? current?.first_time_only ?? false
         next.plan_kind = 'GENERAL'
@@ -1262,7 +1312,9 @@ for (const entity of catalog) {
         next.actual_teacher_id = checkSession(body, current)
         next.cancel_hours = body.cancel_hours ?? 12
         next.status = current?.status ?? 'PUBLISHED'
-        Object.assign(next, cancellationSettings(body, row('courses', body.course_id)))
+        const course = row('courses', body.course_id)
+        Object.assign(next, cancellationSettings(body, course), demoWindowPolicy(body, course, true))
+        Object.assign(next, demoWindow(next))
         const checkAt = autoCancelAt(next)
         if (checkAt && date(checkAt) > date(next.starts_at)) conflict('自動停課檢核時間須在開課時間或之前。')
       }
@@ -1400,7 +1452,8 @@ function evaluateDemoSeries(body: Data) {
     if (reason) conflicts.push({ date: dateStr, starts_at: startsAt, ends_at: endsAt, reason })
     else valid.push({ date: dateStr, starts_at: startsAt, ends_at: endsAt })
   }
-  return { uniqueWeekdays: weekdays, roomId, resolved, total_candidates: total, valid, conflicts }
+  const windowPolicy = demoWindowPolicy(body, row('courses',body.course_id))
+  return { uniqueWeekdays: weekdays, roomId, resolved, windowPolicy, total_candidates: total, valid, conflicts }
 }
 read('/admin/session-series', admin, () => table('session-series').map(item => {
   const course = table('courses').find(c => c.id === item.course_id)
@@ -1421,7 +1474,7 @@ post('/admin/session-series/preview', admin, ({ body }) => {
   return { total_candidates, valid, conflicts }
 })
 post('/admin/session-series', admin, ({ body }) => {
-  const { uniqueWeekdays, roomId, resolved, valid, conflicts } = evaluateDemoSeries(body)
+  const { uniqueWeekdays, roomId, resolved, windowPolicy, valid, conflicts } = evaluateDemoSeries(body)
   const policy = body.conflict_policy ?? 'SKIP'
   if (policy === 'FAIL' && conflicts.length > 0) conflict(conflicts[0].reason)
   if (valid.length === 0) conflict(conflicts[0]?.reason ?? 'NO_VALID_SESSIONS')
@@ -1432,6 +1485,7 @@ post('/admin/session-series', admin, ({ body }) => {
     capacity: Number(body.capacity),
     points_cost_override: body.points_cost_override ?? null,
     cancel_hours: body.cancel_hours ?? 12,
+    ...windowPolicy,
     weekdays: uniqueWeekdays,
     start_minute: Number(body.start_minute),
     duration_minutes: Number(body.duration_minutes),
@@ -1443,6 +1497,7 @@ post('/admin/session-series', admin, ({ body }) => {
   const created_ids: string[] = []
   for (const item of valid) {
     const s = insert('sessions', {
+      ...demoWindow({ ...windowPolicy, starts_at:item.starts_at }),
       series_id: createdSeries.id,
       course_id: body.course_id,
       scheduled_teacher_id: body.scheduled_teacher_id,
@@ -2781,7 +2836,7 @@ function demoEnrollCohort(cohortId: string, studentId: string, previewOnly: bool
     const clonedCards = structuredClone(cards)
     let totalPts = 0n, totalVal = 0n
     const sessionPreviews = sessions.map(sess => {
-      const p = planBooking(studentId, sess, clonedCards, true)
+      const p = planBooking(studentId, sess, clonedCards, true, true)
       for (const a of p.allocations) {
         const c = clonedCards.find(x => x.id === a.card_id)!
         c.balance_points = (minor(c.balance_points) - minor(a.points)).toString()
@@ -2792,7 +2847,7 @@ function demoEnrollCohort(cohortId: string, studentId: string, previewOnly: bool
     })
     return { cohort_id: cohort.id, session_count: sessions.length, total_points_charged: totalPts.toString(), total_value_charged_minor: totalVal.toString(), sessions: sessionPreviews }
   }
-  const bookings = sessions.map(sess => confirmBooking(studentId, sess, cards, true))
+  const bookings = sessions.map(sess => confirmBooking(studentId, sess, cards, true, true))
   const totalPts = bookings.reduce((acc, b) => acc + minor(b.points_charged), 0n)
   const totalVal = bookings.reduce((acc, b) => acc + minor(b.value_charged_minor), 0n)
   const enrollment = insert('cohort-enrollments', {
@@ -3107,7 +3162,7 @@ function demoListSlots(ctx: Context) {
       for (let minute = Number(period.start_minute); minute + Number(course.duration_minutes) <= period.end_minute; minute += 30) {
         const start = midnight + minute * 60000, end = start + course.duration_minutes * 60000
         const key = instructor.id + ':' + start
-        if (found.has(key) || start <= Date.now() || !demoTeacherFree(instructor, start, end)) continue
+        if (found.has(key) || start <= Date.now() || !demoTeacherFree(instructor, start, end) || demoBookingState({ ...demoWindowPolicy(course), starts_at:new Date(start).toISOString() })) continue
         const free = rooms.filter(room => demoRoomFree(room, start, end)).map(room => ({ id: room.id, name: room.name, capacity: room.capacity }))
         if (rooms.length && !free.length) continue
         found.add(key)
@@ -3117,7 +3172,7 @@ function demoListSlots(ctx: Context) {
     }
   }
   slots.sort((a,b) => date(a.starts_at) - date(b.starts_at) || a.teacher_name.localeCompare(b.teacher_name, 'zh-TW'))
-  return { course: publicFields(course, ['id','name','category','duration_minutes','points_cost']), date: selectedDate, room_required: rooms.length > 0, slots }
+  return { course: publicFields(course, ['id','name','category','duration_minutes','points_cost',...bookingPolicyKeys]), date: selectedDate, room_required: rooms.length > 0, slots }
 }
 read('/public/appointments/courses', 'PUBLIC', () =>
   table('courses')
@@ -3141,7 +3196,7 @@ post('/appointments/book', st, ctx => {
   const rooms = demoOpenRooms()
   const chosen = rooms.find(item => (!ctx.body.room_id || item.id === ctx.body.room_id) && demoRoomFree(item, start, end))
   if (!chosen && (rooms.length || ctx.body.room_id)) throw new DemoError(409, 'NO_ROOM_AVAILABLE')
-  const session = insert('sessions', { course_id: course.id, room_id: chosen?.id ?? null, scheduled_teacher_id: instructor.id, actual_teacher_id: instructor.id,
+  const session = insert('sessions', { ...demoWindow({ ...demoWindowPolicy(course), starts_at:ctx.body.starts_at }), course_id: course.id, room_id: chosen?.id ?? null, scheduled_teacher_id: instructor.id, actual_teacher_id: instructor.id,
     starts_at: new Date(start).toISOString(), ends_at: new Date(end).toISOString(), capacity: 1, cancel_hours: 12, status: 'PUBLISHED' })
   const booking = confirmBooking(student(ctx), session)
   return { session: { ...session, booked_count: 1 }, booking }

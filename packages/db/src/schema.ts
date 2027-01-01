@@ -130,6 +130,10 @@ function autoCancelColumns() {
   auto_cancel_hours:integer("auto_cancel_hours"),
   auto_cancel_days_before:integer("auto_cancel_days_before"),
   auto_cancel_minute:integer("auto_cancel_minute"),
+  booking_open_mode:text("booking_open_mode").notNull().default("IMMEDIATE"),
+  booking_open_days_before:integer("booking_open_days_before"),
+  booking_open_minute:integer("booking_open_minute"),
+  booking_close_minutes_before:integer("booking_close_minutes_before").notNull().default(0),
  }
 }
 export const courses = pgTable("courses", {
@@ -217,6 +221,8 @@ export const session_series = pgTable("session_series", {
 export const class_sessions = pgTable("class_sessions", {
  ...autoCancelColumns(),
  auto_cancel_at:timestamp("auto_cancel_at",{withTimezone:true,precision:3}),
+ booking_open_at:timestamp("booking_open_at",{withTimezone:true}),
+ booking_close_at:timestamp("booking_close_at",{withTimezone:true}),
   series_id: uuid("series_id"),
   session_kind: text("session_kind").notNull().default("REGULAR"),
   cohort_id: uuid("cohort_id"),
@@ -273,6 +279,8 @@ export const card_plans = pgTable("card_plans", {
     withTimezone: true,
     precision: 3,
   }),
+  max_sales: integer("max_sales"),
+  per_student_max_sales: integer("per_student_max_sales"),
   first_time_only: boolean("first_time_only").notNull().default(false),
   active: boolean("active").notNull(),
 });
