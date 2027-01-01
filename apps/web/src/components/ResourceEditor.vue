@@ -50,6 +50,7 @@ async function deleteRow() {
     <Feedback :busy="busy" :error="error" :notice="notice" />
     <slot name="filters" :rows="items" />
     <DataTable searchable v-if="!busy || items.length" :rows="visible" :columns="columns">
+      <template v-if="$slots.name" #name="{ row }"><slot name="name" :row="row as Row" /></template>
       <template v-if="$slots.toolbar" #toolbar="{ rows }"><slot name="toolbar" :rows="rows as Row[]" /></template>
       <template #actions="{ row }">
         <button v-if="allowed(path + '/' + (row as Row).id, 'PATCH')" class="secondary small" @click="begin(row as Row)">編輯</button>

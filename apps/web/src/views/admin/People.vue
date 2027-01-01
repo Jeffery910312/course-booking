@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import PersonLabel from '../../components/PersonLabel.vue'
 import { computed, onMounted, ref } from 'vue'
 import { get, write } from '../../api/client'
 import type { Row } from '../../api/types'
@@ -34,7 +35,7 @@ function exportPeople(rows:Row[]) {
   const notes = user.value?.roles.some(role=>role==='ADMIN' || role==='OPS_ADMIN') && !user.value.roles.includes('FINANCE_ADMIN')
   const optional = [['phone','電話'],['health_note','傷病備註'],['admin_note','內部備註']].filter(([key]) => (key==='phone'||notes) && rows.some(row=>Object.hasOwn(row,key)))
   downloadCsv('學生名冊.csv',['姓名','會員編號','電子郵件','狀態','標籤',...optional.map(([,label])=>label)],rows.map(row=>
-    [String(row.name ?? ''),String(row.member_no ?? ''),String(row.email ?? ''),statusLabel(String(row.status ?? '')),tagsOf(row).join('、'),...optional.map(([key])=>String(row[key] ?? ''))]))
+    [String(row.real_name || row.name || ''),String(row.member_no ?? ''),String(row.email ?? ''),statusLabel(String(row.status ?? '')),tagsOf(row).join('、'),...optional.map(([key])=>String(row[key] ?? ''))]))
 }
 const tabs = computed(() => [
   ...(roster.value ? [{ id: 'students', name: '學生' }, { id: 'teachers', name: '老師' }] : []),
@@ -49,7 +50,7 @@ const copied = ref(false)
 const replayed = ref(false)
 const { busy, error, notice, run } = useAction()
 const { command, confirm, post } = useCommand()
-const common: Field[] = [textField('name', '姓名'), { ...textField('phone', '電話', true), maxlength: 240, emptyValue: null }]
+const common: Field[] = [{ ...textField('name', '本名'), maxlength: 120 }, { ...textField('nickname', '暱稱（選填）', true), maxlength: 60, emptyValue: '' }, { ...textField('phone', '電話', true), maxlength: 240, emptyValue: null }]
 const note = (key: string, label: string, hint?: string): Field => ({ key, label, hint, type: 'textarea', optional: true, maxlength: 4000, emptyValue: '' })
 const editFields = computed<Field[]>(() => tab.value === 'teachers' ? [...common, note('specialties', '專長簡介')] : [
   ...common,
@@ -151,7 +152,8 @@ async function copyCode() {
 <template>
   <div class="tabs"><button v-for="item in tabs" :key="item.id" type="button" :class="{ active: tab === item.id }" @click="tab = item.id; if (tab === 'claims') refresh()">{{ item.name }}</button></div>
   <Feedback v-if="notice" :busy="false" error="" :notice="notice" />
-  <ResourceEditor v-if="tab === 'students' || tab === 'teachers'" :key="tab" :title="tab === 'students' ? '學生名冊' : '老師名冊'" :path="'/admin/' + tab" :fields="fields" :edit-fields="editFields" :prepare="preparePerson" :filter-rows="filterPeople" :columns="{ ...(tab === 'students' ? { member_no: '會員編號' } : { specialties: '專長' }), name: '姓名', email: '電子郵件', phone: '電話', status: '狀態' }">
+  <ResourceEditor v-if="tab === 'students' || tab === 'teachers'" :key="tab" :title="tab === 'students' ? '學生名冊' : '老師名冊'" :path="'/admin/' + tab" :fields="fields" :edit-fields="editFields" :prepare="preparePerson" :filter-rows="filterPeople" :columns="{ ...(tab === 'students' ? { member_no: '會員編號' } : { specialties: '專長' }), name: '本名／暱稱', email: '電子郵件', phone: '電話', status: '狀態' }">
+    <template #name="{ row }"><PersonLabel :person="row" :name="String(row.name)" /></template>
     <template v-if="tab === 'students'" #filters="{rows}"><div class="actions" aria-label="學員標籤快篩">
       <button v-for="[key,count] in [['',rows.length] as const,...tagCounts(rows)]" :key="key" class="chip" :class="{selected:tag===key}" :aria-pressed="tag===key" @click="tag=key">{{ key || '全部' }}（{{ count }}）</button>
     </div></template>

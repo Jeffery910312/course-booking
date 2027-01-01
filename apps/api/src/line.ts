@@ -104,14 +104,12 @@ function verifyOAuthCookie(
   }
 }
 
-const userProfileSelect =
-  "select u.id,u.email,t.id teacher_id,d.id student_id,array(select r.code from user_roles ur join roles r on r.id=ur.role_id where ur.user_id=u.id) roles from users u left join teachers t on t.user_id=u.id left join students d on d.user_id=u.id";
-
 async function loadSessionUser(s: Sql, sid: string | undefined) {
   if (!sid) return null;
   const row = await s.maybe(
-    userProfileSelect.replace("select u.id", "select a.csrf,u.id") +
-      " join auth_sessions a on a.user_id=u.id where a.token_hash=$1 and a.expires_at>now() and u.status='ACTIVE'",
+    `select a.csrf,u.id,array(select r.code from user_roles ur join roles r on r.id=ur.role_id where ur.user_id=u.id) roles
+     from users u join auth_sessions a on a.user_id=u.id
+     where a.token_hash=$1 and a.expires_at>now() and u.status='ACTIVE'`,
     digest(sid),
   );
   if (!row) return null;
@@ -581,6 +579,7 @@ export function line(
     path: string,
     write: boolean,
   ) => boolean,
+  getProfile: (s: Sql, id: string) => Promise<Record<string, unknown>>,
 ) {
   const secure =
     process.env.NODE_ENV === "production" ||
@@ -591,6 +590,51 @@ export function line(
       timeWindow: "1 minute",
     },
   };
+
+  async function login(
+    verified: NonNullable<Awaited<ReturnType<typeof verifyLineIdToken>>>,
+    ip: string,
+    action: string,
+    reason: string,
+  ) {
+    return tx(async (s) => {
+      const identity = await s.maybe(
+        `select e.id,e.user_id from users u join external_identities e on e.user_id=u.id
+         where e.provider='LINE' and e.provider_subject=$1 and u.status='ACTIVE'
+         for share of u for update of e`,
+        verified.sub,
+      );
+      if (!identity) return null;
+      // LINE can omit either field when refreshing a previously linked profile.
+      await s.rows(
+        `update external_identities set display_name=coalesce($2,display_name),
+           picture_url=coalesce($3,picture_url)
+         where id=$1 and (($2::text is not null and display_name is distinct from $2)
+                      or ($3::text is not null and picture_url is distinct from $3))`,
+        identity.id,
+        verified.display_name,
+        verified.picture_url,
+      );
+      const user = await getProfile(s, identity.user_id);
+      const sid = token();
+      const csrfToken = token();
+      await s.rows(
+        "insert into auth_sessions(user_id,token_hash,csrf,expires_at) values($1,$2,$3,now()+interval '12 hours')",
+        identity.user_id,
+        digest(sid),
+        csrfToken,
+      );
+      await s.insert("audit_logs", {
+        actor_id: identity.user_id,
+        action,
+        ip,
+        epoch: epoch(),
+        reason,
+        detail: { provider: "LINE", mode: "login" },
+      });
+      return { user, sid, csrfToken };
+    }, true);
+  }
 
   route("GET", "/auth/line/config", "PUBLIC", empty, async () => {
     const cfg = lineConfig();
@@ -839,31 +883,12 @@ export function line(
       }
 
       // mode === 'login'
-      const loginResult = await tx(async (s) => {
-        const user = await s.maybe(
-          userProfileSelect +
-            " join external_identities e on e.user_id=u.id where e.provider='LINE' and e.provider_subject=$1 and u.status='ACTIVE' for share of u",
-          verified.sub,
-        );
-        if (!user) return null;
-        const sid = token();
-        const csrfToken = token();
-        await s.rows(
-          "insert into auth_sessions(user_id,token_hash,csrf,expires_at) values($1,$2,$3,now()+interval '12 hours')",
-          user.id,
-          digest(sid),
-          csrfToken,
-        );
-        await s.insert("audit_logs", {
-          actor_id: user.id,
-          action: "GET /auth/line/callback",
-          ip: clientIp(r),
-          epoch: epoch(),
-          reason: "LINE_LOGIN",
-          detail: { provider: "LINE", mode: "login" },
-        });
-        return { user, sid, csrfToken };
-      }, true);
+      const loginResult = await login(
+        verified,
+        clientIp(r),
+        "GET /auth/line/callback",
+        "LINE_LOGIN",
+      );
 
       if (!loginResult) {
         if (wantsHtml) {
@@ -973,31 +998,12 @@ export function line(
       }
 
       // mode === 'login'
-      const loginResult = await tx(async (s) => {
-        const user = await s.maybe(
-          userProfileSelect +
-            " join external_identities e on e.user_id=u.id where e.provider='LINE' and e.provider_subject=$1 and u.status='ACTIVE' for share of u",
-          verified.sub,
-        );
-        if (!user) return null;
-        const sid = token();
-        const csrfToken = token();
-        await s.rows(
-          "insert into auth_sessions(user_id,token_hash,csrf,expires_at) values($1,$2,$3,now()+interval '12 hours')",
-          user.id,
-          digest(sid),
-          csrfToken,
-        );
-        await s.insert("audit_logs", {
-          actor_id: user.id,
-          action: "POST /auth/line/liff",
-          ip: clientIp(r),
-          epoch: epoch(),
-          reason: "LINE_LIFF_LOGIN",
-          detail: { provider: "LINE", mode: "login" },
-        });
-        return { user, sid, csrfToken };
-      }, true);
+      const loginResult = await login(
+        verified,
+        clientIp(r),
+        "POST /auth/line/liff",
+        "LINE_LIFF_LOGIN",
+      );
 
       if (!loginResult) {
         return reply.code(401).send({
@@ -1044,6 +1050,11 @@ export function line(
   route("DELETE", "/me/line", "ANY", empty, async ({ s, u }) => {
     await s.rows(
       "delete from external_identities where user_id=$1 and provider='LINE'",
+      u.id,
+    );
+    await s.rows(
+      `update users set avatar_mode=case when avatar_data_url is not null then 'CUSTOM' else 'DEFAULT' end
+       where id=$1 and avatar_mode='LINE'`,
       u.id,
     );
     return { unlinked: true };

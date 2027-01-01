@@ -1,5 +1,5 @@
 import { ref } from 'vue'
-import type { SessionDTO } from '@booking/shared'
+import type { WebSession } from './types'
 import { needsReauth } from './financeRoutes'
 
 const messages: Record<string, string> = {
@@ -43,6 +43,9 @@ const messages: Record<string, string> = {
   INTERNAL: '伺服器暫時無法處理。若剛送出操作，請使用相同資料重試。',
   NETWORK: '連線中斷或逾時。若剛送出操作，請使用相同資料重試。',
   CANCELLED: '已取消密碼驗證。',
+  INVALID_AVATAR_IMAGE: '頭像格式或大小不符，請選擇有效的 PNG、JPEG 或 WebP 圖片。',
+  AVATAR_IMAGE_REQUIRED: '請先上傳自訂頭像。',
+  LINE_AVATAR_UNAVAILABLE: '目前無法取得 LINE 頭像，請確認 LINE 已設定個人照片。',
   LINE_NOT_LINKED: '此 LINE 帳號尚未綁定本系統，請先以 Email 登入後於「我的帳戶」綁定 LINE。',
   LINE_NOT_CONFIGURED: '系統尚未完成 LINE 登入設定，請聯絡管理員。',
   INVALID_STATE: 'LINE 驗證狀態已逾時或無效，請重新操作。',
@@ -77,11 +80,11 @@ let csrfToken: string | undefined
 let sessionUserId: string | undefined
 let prompt: Prompt | undefined
 let sessionLost: (() => void) | undefined
-let sessionChanged: ((session: SessionDTO) => void) | undefined
+let sessionChanged: ((session: WebSession) => void) | undefined
 interface Operation { key: string; pending?: Promise<unknown>; uncertain?: boolean }
 const operations = new Map<string, Operation>()
 
-export function configureClient(options: { reauth: Prompt; onUnauthorized: () => void; onSessionChanged?: (session: SessionDTO) => void }) {
+export function configureClient(options: { reauth: Prompt; onUnauthorized: () => void; onSessionChanged?: (session: WebSession) => void }) {
   prompt = options.reauth
   sessionLost = options.onUnauthorized
   sessionChanged = options.onSessionChanged
@@ -179,7 +182,7 @@ async function execute<T>(path: string, method: WriteMethod, body: string, key?:
         continue
       }
       if (error instanceof RequestError && error.code === 'CSRF' && !csrfRefreshed) {
-        const fresh = await get<SessionDTO>('/me')
+        const fresh = await get<WebSession>('/me')
         if (sessionUserId && fresh.user.id !== sessionUserId) {
           sessionChanged?.(fresh)
           throw new RequestError('CONFLICT', 409, '登入帳號已變更，請重新確認操作。')

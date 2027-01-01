@@ -1,11 +1,12 @@
 <script setup lang="ts">
+import PersonLabel from '../components/PersonLabel.vue'
 import { computed, onMounted, ref } from 'vue'
 import { RouterLink, useRoute } from 'vue-router'
 import { ArrowRight, CalendarDays, Clock3, CreditCard, Plus, Search, Ticket } from 'lucide-vue-next'
 import QRCode from 'qrcode'
 import type { OrderPreviewDTO } from '@booking/shared'
 import { get, RequestError, write } from '../api/client'
-import type { Booking, Card, CardPlan, Cohort, CohortEnrollPreview, LedgerEntry, MyCohortEnrollment, Order, Preview, Room, Session, SpecialClass, Waitlist } from '../api/types'
+import type { Booking, Card, CardPlan, Cohort, CohortEnrollPreview, Instructor, LedgerEntry, MyCohortEnrollment, Order, Preview, Room, Session, SpecialClass, Waitlist } from '../api/types'
 import BookingWindowNotice from '../components/BookingWindowNotice.vue'
 import PlanLimitBadges from '../components/PlanLimitBadges.vue'
 import { bookingState, useBookingClock } from '../lib/bookingWindow'
@@ -28,7 +29,7 @@ import Modal from '../components/Modal.vue'
 import { dateTime, localInput, money, points, shortId, statusLabel, sum, taipeiISO } from '../lib/format'
 import { matchesRoom, minuteLabel, remainingSeats, roomName, roomOptions, taipeiDay } from '../lib/calendar'
 import { autoCancelNotice } from '../lib/autoCancel'
-import { useAction } from '../lib/state'
+import { useAction, user } from '../lib/state'
 
 const route = useRoute()
 const demo = import.meta.env.VITE_DEMO_MODE === 'true'
@@ -45,6 +46,7 @@ const teacherFilter = ref('')
 const categoryFilter = ref('')
 const onlyAvailable = ref(false)
 const courses = ref<{ id: string; category: string }[]>([])
+const faculty = ref(new Map<string, Instructor>())
 const teacherName = (item: Session) => item.teacher_name || item.guest_teacher_name || ''
 const teacherKey = (item: Session) => item.actual_teacher_id || teacherName(item)
 const courseCategories = computed(() => new Map(courses.value.map(item => [item.id, item.category])))
@@ -138,6 +140,7 @@ async function refresh() {
     if (['home', 'find', 'cards'].includes(page.value)) tasks.push(get<Card[]>('/me/cards').then(value => { cards.value = value }))
     if (['home', 'find', 'bookings'].includes(page.value)) tasks.push(get<Session[]>('/sessions').then(value => { sessions.value = value }))
     if (page.value === 'find') {
+      tasks.push(get<Instructor[]>('/public/teachers').then(rows => { faculty.value = new Map(rows.map(item => [item.id, item])) }))
       tasks.push(get<{ id: string; category: string }[]>('/courses').then(value => { courses.value = value }).catch(() => {}))
       tasks.push(get<Room[]>('/rooms').then(value => { rooms.value = value }).catch(() => {}))
       tasks.push(get<Cohort[]>('/cohorts').then(value => { cohorts.value = value }).catch(() => {}))
@@ -382,7 +385,7 @@ function cancelMyOrder(order: Order) {
     <template v-if="page === 'home'">
       <WaiverCard />
       <section class="hero">
-        <div><BrandMark /><h2>我的學習</h2></div>
+        <div><BrandMark /><h2 class="wrap">{{ user?.display_name || user?.real_name }}，歡迎回來</h2></div>
         <div><span>可用點數</span><strong>{{ points(balance) }}</strong></div>
         <div class="hero-meta"><div><span>待核銷點數</span><b>{{ points(reserved) }}</b></div><div><span>最早到期</span><b>{{ dateTime(expiry) }}</b><small v-if="dueSoon.length">{{ dueSoon.length }} 張即將到期</small></div></div>
         <CreditCard class="hero-icon" :size="160" :stroke-width="0.65" />
@@ -422,7 +425,8 @@ function cancelMyOrder(order: Order) {
         <article v-for="session in visibleSessions" :key="session.id" class="panel session-card">
           <div class="section-head"><span class="quiet"><CalendarDays :size="16" /> {{ dateTime(session.starts_at) }}</span><Badge :value="session.status" /></div>
           <h2>{{ session.special_title || session.name }}</h2>
-          <p>結束 {{ dateTime(session.ends_at) }} · {{ session.room_name }}<template v-if="session.teacher_name"> · {{ session.teacher_name }}</template></p>
+          <p>結束 {{ dateTime(session.ends_at) }} · {{ session.room_name }}</p>
+          <PersonLabel v-if="session.teacher_name" :person="faculty.get(session.actual_teacher_id)" :name="session.teacher_name" />
           <p v-if="autoCancelNotice(session)" class="message warning">{{ autoCancelNotice(session) }}</p>
           <div class="section-head"><strong>{{ points(session.points_cost) }}</strong><span class="quiet">剩餘 {{ remainingSeats(session) }} / {{ session.capacity }} 席</span></div>
           <BookingWindowNotice :window="session" :now="bookingNow" />
@@ -573,12 +577,14 @@ function cancelMyOrder(order: Order) {
     </template>
 
     <Modal v-if="sessionDetails" :title="sessionDetails.special_title || sessionDetails.name" @close="sessionDetails = undefined">
-      <p>{{ dateTime(sessionDetails.starts_at) }}（台北） · {{ teacherName(sessionDetails) }} · {{ sessionDetails.room_name }}</p>
+      <p>{{ dateTime(sessionDetails.starts_at) }}（台北） · {{ sessionDetails.room_name }}</p>
+      <PersonLabel v-if="teacherName(sessionDetails)" :person="faculty.get(sessionDetails.actual_teacher_id)" :name="teacherName(sessionDetails)" />
       <BookingWindowNotice :window="sessionDetails" :now="bookingNow" />
       <div class="actions end"><button type="button" class="primary" :disabled="bookingState(sessionDetails, bookingNow) !== 'open'" @click="selectSession(sessionDetails); sessionDetails = undefined">{{ remainingSeats(sessionDetails) ? '預約' : '加入候補' }}</button></div>
     </Modal>
     <Modal v-if="full && selectedSession" title="場次已額滿" :locked="busy" @close="full = false; error = ''">
       <p><strong>{{ selectedSession.name }}</strong> · {{ dateTime(selectedSession.starts_at) }}</p>
+      <PersonLabel v-if="teacherName(selectedSession)" :person="faculty.get(selectedSession.actual_teacher_id)" :name="teacherName(selectedSession)" />
       <p>{{ roomName(selectedSession, rooms) }} · {{ points(selectedSession.points_cost) }}</p>
       <p v-if="autoCancelNotice(selectedSession)" class="message warning">{{ autoCancelNotice(selectedSession) }}</p>
       <Feedback :busy="busy" :error="error" />
@@ -588,6 +594,7 @@ function cancelMyOrder(order: Order) {
     <CheckinCode v-if="checkinBooking" :key="checkinBooking.id" :id="checkinBooking.id" :title="sessionName(checkinBooking.session_id, checkinBooking)" @close="checkinBooking = undefined" />
   <Modal v-if="preview" title="確認課程預約" :locked="busy" @close="preview = undefined">
       <p><strong>{{ sessionName(preview.session_id) }}</strong> · {{ dateTime(preview.starts_at) }}</p>
+      <PersonLabel v-if="selectedSession && teacherName(selectedSession)" :person="faculty.get(selectedSession.actual_teacher_id)" :name="teacherName(selectedSession)" />
       <p v-if="selectedSession">教室 · {{ roomName(selectedSession, rooms) }}</p>
       <p v-if="autoCancelNotice(selectedSession)" class="message warning">{{ autoCancelNotice(selectedSession) }}</p>
       <p>共使用 <strong>{{ points(preview.points_charged) }}</strong>，免費取消至 <strong>{{ dateTime(preview.free_cancel_until) }}</strong>。</p>

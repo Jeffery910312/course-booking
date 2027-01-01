@@ -10,8 +10,6 @@ const hexColor = z
 const studioFields = z.strictObject({
   studio_name: z.string().trim().min(1).max(60),
   studio_subtitle: z.string().trim().max(120),
-  logo_style: z.enum(["BRAND", "LOTUS", "SPARK", "STUDIO", "MONOGRAM"]),
-  logo_text: z.string().trim().max(8),
   theme_preset: z.enum([
     "FOREST",
     "TERRACOTTA",
@@ -43,7 +41,7 @@ const template = z.strictObject({
 export function settings(route: Route) {
   route("GET", "/public/settings", "PUBLIC", empty, ({ s }) =>
     s.one(
-      `select ${columns.join(",")},updated_at from studio_settings where id=1`,
+      `select ${columns.join(",")},logo_style,logo_text,updated_at from studio_settings where id=1`,
     ),
   );
   route("GET", "/admin/settings", "ADMIN", empty, ({ s }) =>

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import PersonLabel from '../../components/PersonLabel.vue'
 import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { savedStudio } from '../../lib/branding'
@@ -555,9 +556,9 @@ function autoCancel() {
       <Feedback :busy="rosterBusy" :error="detailRosterLoad.error.value || detailRosterAction.error.value" :notice="detailRosterAction.notice.value" />
       <p v-if="!detailStudents.length && !rosterBusy" class="quiet">此場次尚無預約學員。</p>
       <div v-for="item in detailStudents" :key="item.booking_id" class="section-head">
-        <div><strong>{{ item.name }}</strong> <small v-if="item.member_no">{{ item.member_no }}</small><span v-if="item.is_first_visit" class="badge good">🌟 初次到訪</span><p v-if="item.health_note" class="message warning wrap">⚠️ {{ item.health_note }}</p></div>
+        <div><PersonLabel :person="item" :name="item.name" /> <small v-if="item.member_no">{{ item.member_no }}</small><span v-if="item.is_first_visit" class="badge good">🌟 初次到訪</span><p v-if="item.health_note" class="message warning wrap">⚠️ {{ item.health_note }}</p></div>
         <button v-if="detail.status === 'PUBLISHED' && Date.parse(detail.starts_at) > Date.now() && (!item.status || item.status === 'CONFIRMED') && allowed('/admin/bookings/' + item.booking_id + '/cancel', 'POST')" class="secondary small" @click="cancelTarget = item">代取消</button>
-        <select v-if="detail.status === 'PUBLISHED'" :aria-label="item.name + ' 點名狀態'" v-model="detailChoices[item.booking_id]" class="inline-select" :disabled="rosterBusy">
+        <select v-if="detail.status === 'PUBLISHED'" :aria-label="(item.real_name || item.name) + ' 點名狀態'" v-model="detailChoices[item.booking_id]" class="inline-select" :disabled="rosterBusy">
           <option value="" disabled>未選擇</option>
           <option value="ATTENDED">出席</option>
           <option value="NO_SHOW">未到</option>

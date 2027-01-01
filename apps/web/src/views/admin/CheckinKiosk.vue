@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import PersonLabel from '../../components/PersonLabel.vue'
 import { nextTick, onMounted, onUnmounted, ref } from 'vue'
 import { get } from '../../api/client'
 import type { CheckinBoard, CheckinResult } from '../../api/types'
@@ -7,9 +8,8 @@ import CheckinScanner from '../../components/CheckinScanner.vue'
 import Feedback from '../../components/Feedback.vue'
 import { dateTime } from '../../lib/format'
 import { prepareCheckinSound } from '../../lib/sound'
-import { useLatestRequest } from '../../lib/state'
+import { selfCheckin as kiosk, useLatestRequest } from '../../lib/state'
 
-const kiosk = ref(false)
 const sound = ref(true)
 const scanner = ref<InstanceType<typeof CheckinScanner>>()
 const board = ref<CheckinBoard>()
@@ -40,7 +40,9 @@ function checked(result: CheckinResult) {
   if (!kiosk.value) { void refresh(); return }
   clearFeedback()
   const { already_checked_in, masked_name, course_name, room_name, teacher_name, starts_at } = result
-  response.value = { already_checked_in, masked_name, course_name, room_name, teacher_name, starts_at }
+  // A single-character name cannot be partially masked.
+  const publicName = result.kiosk && masked_name?.includes('○') ? masked_name : '○'
+  response.value = { already_checked_in, masked_name: publicName, course_name, room_name, teacher_name, starts_at }
   timeout = window.setTimeout(clearFeedback,4000)
 }
 function failed(message: string) {
@@ -84,7 +86,7 @@ onMounted(() => {
     if (!kiosk.value && clock.value.getSeconds() % 30 === 0 && !state.busy.value) void refresh()
   },1000)
 })
-onUnmounted(() => { restoreScreen(); clearFeedback(); window.clearInterval(interval); state.reset() })
+onUnmounted(() => { kiosk.value = false; restoreScreen(); clearFeedback(); window.clearInterval(interval); state.reset() })
 </script>
 
 <template>
@@ -111,7 +113,7 @@ onUnmounted(() => { restoreScreen(); clearFeedback(); window.clearInterval(inter
       </section>
       <section class="panel stack"><h2>今日最近 15 筆報到紀錄</h2>
         <p v-if="!board.recent_checkins.length" class="quiet">目前沒有報到紀錄。</p>
-        <article v-for="item in board.recent_checkins" :key="item.booking_id" class="session-progress"><strong>{{ item.student_name }} {{ item.member_no }}</strong><p>{{ dateTime(item.checked_at) }} · {{ item.course_name }}<template v-if="item.room_name"> · {{ item.room_name }}</template></p></article>
+        <article v-for="item in board.recent_checkins" :key="item.booking_id" class="session-progress"><PersonLabel :person="item" :name="item.student_name" size="xs" /> <small>{{ item.member_no }}</small><p>{{ dateTime(item.checked_at) }} · {{ item.course_name }}<template v-if="item.room_name"> · {{ item.room_name }}</template></p></article>
       </section>
     </div>
   </div>

@@ -632,8 +632,10 @@ it("public projections exclude PII and cancellations release unpaid holds and fl
     );
     if (path === "teachers")
       expect(Object.keys(rows[0]).sort()).toEqual([
+        "avatar_url",
         "id",
         "name",
+        "nickname",
         "specialties",
       ]);
     if (path === "card-plans")

@@ -24,7 +24,7 @@ const pageSize = 25
 const indexed = computed(() => props.searchable ? props.rows.map(row => ({
   row, text: Object.keys(props.columns).flatMap(key => {
     const value = read(row, key)
-    return [String(value ?? ''), printable(value, key)]
+    return [String(value ?? ''), printable(value, key), ...(key === 'name' ? [read(row, 'real_name'), read(row, 'nickname')] : [])]
   }).join(' ').normalize('NFKC').toLowerCase(),
 })) : [])
 const filtered = computed(() => {
@@ -46,7 +46,8 @@ watch(pages, count => { page.value = Math.min(page.value, count) })
     <thead><tr><th v-for="(name, key) in columns" :key="key">{{ name }}</th><th v-if="$slots.actions">操作</th></tr></thead>
     <tbody><tr v-for="(row, index) in visible" :key="String(read(row, 'id') ?? index) + '-' + index">
       <td v-for="(_, key) in columns" :key="key">
-        <Badge v-if="['status','result','sale_status'].includes(key) && read(row, key)" :value="String(read(row, key))" :sale-status="key === 'sale_status'" />
+        <slot v-if="key === 'name' && $slots.name" name="name" :row="row" />
+        <Badge v-else-if="['status','result','sale_status'].includes(key) && read(row, key)" :value="String(read(row, key))" :sale-status="key === 'sale_status'" />
         <details v-else-if="read(row, key) != null && typeof read(row, key) === 'object'"><summary>查看內容</summary><pre>{{ printable(read(row, key), key) }}</pre></details>
         <template v-else>{{ printable(read(row, key), key) }}</template>
       </td>

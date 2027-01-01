@@ -1,4 +1,4 @@
-# Course Booking v0.8.0 後端 API 合約
+# Course Booking v0.8.1 後端 API 合約
 
 本版單一營運組織，單筆訂單一張卡。所有路徑以 `/api/v1` 開頭，健康檢查除外。前端部署使用同源相對路徑。Vite 開發時將 /api 與 /health proxy 到 http://127.0.0.1:3000。API 偵測到 apps/web/dist/index.html 時同埠提供 SPA，前端更新後重啟後端。
 
@@ -95,7 +95,7 @@ const result = await fetch('/api/v1/bookings', {
 |---|---|
 | GET /public/sessions | 已發布且未開課的有效場次。含場次 ID、時間、容量、剩餘席位、課程／教室／師資名稱、點數及適用的特別課和早鳥欄位 |
 | GET /public/card-plans | 啟用且在販售期間的 GENERAL 方案。含名稱、價格、點數、分類、啟用與效期設定、新客限制、販售起訖及配額欄位。售罄方案仍可查詢 |
-| GET /public/teachers | 啟用師資的 `id,name,specialties` |
+| GET /public/teachers | 啟用師資的 `id,name,nickname,specialties,avatar_url`，共五欄。`name` 為老師本名，回應不含 email、phone 或其他私密欄位 |
 | GET /public/cohorts | OPEN 且有未來已發布場次的期班。含簡介、課程／師資／教室、容量、報名截止、價格、剩餘席位及精簡 `sessions[]` |
 | GET /public/special-classes | 已發布且未開課的特別課。含簡介、客座師資、時間、課程／教室、點數、直購／早鳥價與剩餘席位 |
 | GET /public/waiver | 目前啟用的電子切結書 `{id,version,title,content,created_at}` |
@@ -108,14 +108,14 @@ const result = await fetch('/api/v1/bookings', {
 |---|---|---|
 | GET /public/settings | 公開 | 無 query。每來源 IP 120 次／分鐘。回傳下列 14 個欄位與 `updated_at` |
 | GET /admin/settings | ADMIN、SYSTEM_ADMIN、OPS_ADMIN、FINANCE_ADMIN | 無 query。回傳完整設定，包含 `id=1`、`updated_at`、`updated_by`。尚無操作人時 `updated_by=null` |
-| PATCH /admin/settings | ADMIN、SYSTEM_ADMIN | 嚴格 JSON，至少提供一個白名單欄位。只更新送出的欄位，回傳完整設定 |
+| PATCH /admin/settings | ADMIN、SYSTEM_ADMIN | 嚴格 JSON，至少提供一個可寫欄位，共 12 個。只更新送出的欄位，回傳完整設定 |
 
 | 欄位 | 格式與限制 | 預設 |
 |---|---|---|
 | `studio_name` | 字串，1–60 字元 | 日常教室 |
 | `studio_subtitle` | 字串，最多 120 字元 | 課程預約與教室營運 |
-| `logo_style` | `BRAND`、`LOTUS`、`SPARK`、`STUDIO`、`MONOGRAM` | `BRAND` |
-| `logo_text` | 字串，最多 8 字元 | 空字串 |
+| `logo_style` | 唯讀，固定 `BRAND` | `BRAND` |
+| `logo_text` | 唯讀，固定空字串 | 空字串 |
 | `theme_preset` | `FOREST`、`TERRACOTTA`、`OCEAN`、`PLUM`、`SLATE`、`ESPRESSO`、`CUSTOM` | `FOREST` |
 | `custom_primary_hex` | `#RRGGBB` 或 `null` | `null` |
 | `custom_accent_hex` | `#RRGGBB` 或 `null` | `null` |
@@ -126,6 +126,8 @@ const result = await fetch('/api/v1/bookings', {
 | `business_hours` | 字串，最多 200 字元 | 空字串 |
 | `announcement_banner` | 字串，最多 240 字元 | 空字串 |
 | `booking_cancel_hours_default` | 整數，0–720 小時 | 12 |
+
+Migration 021 將官方品牌圖標固定為 `logo_style='BRAND'`、`logo_text=''`，並以資料庫 `studio_logo_locked` 約束鎖定。公開及管理端 GET 保留兩個欄位以維持相容。PATCH 白名單排除兩個欄位，即使送入固定值也回 400 `INVALID`。
 
 文字欄位會去除首尾空白。色碼須有 `#` 加六位十六進位字元，儲存前轉大寫。傳 `null` 可清除色碼。合併既有設定與本次修改後，若主題為 `CUSTOM`，必須有 `custom_primary_hex`。切換至自訂主題時可沿用已儲存的主色，輔色可為 `null`。若缺主色，回 400 `CUSTOM_THEME_COLOR_REQUIRED`。空物件、未知欄位或不符格式的值回 400 `INVALID`。
 
@@ -146,8 +148,9 @@ const result = await fetch('/api/v1/bookings', {
 
 |方法及路徑|權限|輸入 → 回應|
 |---|---|---|
-|POST /auth/login|公開|email,password → {user,csrfToken}，user 含 id,email,roles[],teacher_id,student_id|
+|POST /auth/login|公開|email,password → `{user,csrfToken}`，`user` 見[帳號本名、暱稱與頭像](#帳號本名暱稱與頭像)|
 |GET /me|U|同登入回應|
+|PATCH /me/account|U|部分更新本人 `{real_name?,nickname?,avatar_mode?,avatar_data_url?}`，回 `{user}`|
 |POST /auth/logout|U|{} → {ok:true}|
 |POST /auth/logout-all|U|{} → `{ok,revoked_sessions}`，撤銷本人所有登入工作階段|
 |POST /me/password|U|`{current_password,new_password}`，新密碼 12–256 字元。須 CSRF 與 Idempotency-Key → `{ok,revoked_sessions}`，撤銷其他裝置工作階段，保留目前裝置|
@@ -158,10 +161,10 @@ const result = await fetch('/api/v1/bookings', {
 |GET /admin/claims|A|待認領申請 [{user_id,email,created_at}]|
 |POST /admin/claims/:id/issue|F|:id 是 user_id，reason → {code}，櫃檯私下交付一次性碼，有效 15 分鐘，重發使舊碼失效。同 Key 再送只回 {issued:true,code:null}，未保存明碼，遺失需換 Key 重新核發|
 |POST /auth/claim/verify|公開|code,password（12–256 字元）→ {ok:true}，再登入|
-|GET /admin/students、/admin/teachers|A|名冊含 id,user_id,name,email,phone,status|
-|POST /admin/students、/admin/teachers|A|email,name,phone? → {id,user_id,name,...}，待認領|
-|PATCH /admin/students/:id、/admin/teachers/:id|A|name,phone? → 名冊主檔列|
-|GET /me/profile、PATCH /me/profile|S|查詢本人資料，或部分更新 `{health_note?,emergency_contact_name?,emergency_contact_phone?,birth_date?}`|
+|GET /admin/students、/admin/teachers|A|名冊含 `id,user_id,name,email,phone,status,real_name,nickname,avatar_mode,avatar_url,line_linked,line_picture_url`|
+|POST /admin/students、/admin/teachers|A|`{email,name,nickname?,phone?,...}`，`name` 為本名。建立待認領帳號，回名冊主檔列|
+|PATCH /admin/students/:id、/admin/teachers/:id|A|`{name?,nickname?,phone?,...}` → 更新並回名冊主檔列|
+|GET /me/profile、PATCH /me/profile|S|查詢本人資料，或部分更新 `{health_note?,emergency_contact_name?,emergency_contact_phone?,birth_date?}`。回應含本名、暱稱與頭像欄位|
 |GET /admin/students/:id/profile|A|學員名片、LINE 綁定狀態、眷屬、課卡、點數摘要、近期預約／訂單與期班；帳務金額僅具財務讀權限可見，傷病及緊急聯絡資料僅具營運讀權限可見|
 |POST /admin/students/:id/dependents、DELETE /admin/dependents/:id|A|新增 `{name,relationship?,notes?}` 或刪除指定眷屬|
 |GET /teachers/me/schedule|T|原排班或實際排班場次列（含課程 name、room_id、room_name）|
@@ -171,18 +174,42 @@ const result = await fetch('/api/v1/bookings', {
 
 **360° 學員檔案**回傳 `{student,line_linked,dependents,cards,points_summary,bookings,orders,cohort_enrollments,waiver}`。近期預約最多 50 筆、訂單最多 30 筆。ADMIN／OPS_ADMIN 可讀傷病、緊急聯絡、生日、管理備註、標籤及眷屬備註。ADMIN／FINANCE_ADMIN 可讀課卡、預約與訂單金額。欄位依角色省略，接收端須容許缺欄。本人 `/me/profile` 可讀自己的個人資料及 LINE 綁定狀態，PATCH 只接受表列的四個本人欄位。後台學生名冊新增／編輯另支援 `member_no,admin_note,tags` 與前述本人欄位。
 
+管理端名冊、360° 檔案的 `student` 與本人 `/me/profile` 都回傳 `name,real_name,nickname,avatar_mode,avatar_url,line_linked,line_picture_url`。名冊及 360° 檔案以本名為主，暱稱與頭像輔助辨識。管理端建立或修改名冊時，`nickname` 去除首尾空白後最多 60 字元，寫入使用者帳號。PATCH 省略暱稱時保留原值，傳空字串可清除。主檔的 `name` 由資料庫觸發器同步到帳號本名。名冊 POST／PATCH 回傳主檔列，完整頭像投影由 GET 提供。
+
+### 帳號本名、暱稱與頭像
+
+`GET /me`、密碼登入、會員註冊及 LINE／LIFF 登入的 JSON 回應均在 `user` 物件中提供 `id,email,roles,teacher_id,student_id` 與下列欄位。
+
+| 欄位 | 規格 |
+|---|---|
+| `real_name` | 本名。帳號欄位為空時依序取學員本名、老師本名或 Email 的 @ 前段 |
+| `nickname`、`display_name` | 暱稱可為空字串。`display_name` 優先顯示非空白暱稱，其次顯示本名 |
+| `avatar_mode`、`avatar_url` | 模式為 `DEFAULT`、`CUSTOM` 或 `LINE`。自訂模式回已儲存的 Data URL，LINE 模式回符合 HTTPS 條件的頭像網址，預設或沒有可用網址時回 `null` |
+| `line_linked`、`line_picture_url` | 是否已綁定 LINE，以及 LINE 身分紀錄的原始圖片網址，缺值時網址為 `null`。顯示頭像時使用解析後的 `avatar_url` |
+
+`PATCH /me/account` 開放任何已登入角色（`ANY`），需帶 `X-CSRF-Token` 與 `Idempotency-Key`，成功寫入 `audit_logs`。嚴格 JSON 至少包含一欄。`real_name` 去除首尾空白後須為 1–120 字元，修改時同步該帳號的 `students.name`／`teachers.name`。`nickname` 去除首尾空白後最多 60 字元，空字串可清除。
+
+`avatar_data_url` 省略時保留原圖，傳 `null` 清除。上傳新圖時若省略 `avatar_mode`，自動切換至 `CUSTOM`。單獨切換模式會保留已存的自訂圖，可再切回。後端只接受 PNG、JPEG 或 WebP 的 Base64 Data URL，驗證宣告格式與二進位檔頭（Magic Bytes）、Base64 正規編碼及 128 KiB（131,072 bytes）解碼上限，也限制完整字串至 200,000 字元。SVG、GIF 及任意外部 URL 均拒絕。
+
+| 狀態 | 錯誤碼 | 觸發條件 |
+|---|---|---|
+| 400 | `INVALID_AVATAR_IMAGE` | Data URL 格式、編碼或檔頭不符，或超過大小上限 |
+| 400 | `AVATAR_IMAGE_REQUIRED` | 更新後為 `CUSTOM`，但沒有自訂圖 |
+| 409 | `LINE_NOT_LINKED` | 更新後為 `LINE`，但帳號未綁定 LINE |
+| 409 | `LINE_AVATAR_UNAVAILABLE` | 已綁定 LINE，但沒有可解析的 HTTPS 頭像網址 |
+
 ### 會員自助註冊與電子健康切結書
 
 | 方法及路徑 | 權限 | 輸入與回應 |
 |---|---|---|
 | GET /public/waiver | 公開 | 回目前啟用的模板 `{id,version,title,content,created_at}` |
-| POST /auth/register | 公開 | 嚴格 JSON `{email,password,name,phone?,health_note?,emergency_contact_name?,emergency_contact_phone?,waiver_accepted,waiver_version?}`。成功建立帳號、學員、簽署與登入工作階段，設定 `sid` Cookie，回 `{user,student,waiver,waiver_version,csrf,csrfToken}` |
+| POST /auth/register | 公開 | 嚴格 JSON `{email,password,name,nickname?,phone?,health_note?,emergency_contact_name?,emergency_contact_phone?,waiver_accepted,waiver_version?}`。`name` 為本名。成功建立帳號、學員、簽署與登入工作階段，設定 `sid` Cookie，回 `{user,student,waiver,waiver_version,csrf,csrfToken}` |
 | GET /me/waiver | S | 回 `{current,signed,needs_signing}`。`current` 為目前模板，`signed` 為最近一次簽署紀錄或 `null`。最近一次版本與目前版本不同或尚未簽署時，`needs_signing=true` |
 | POST /me/waiver/sign | S | 嚴格 JSON `{version}`，正整數且須等於目前模板版本。帶 CSRF 與冪等鍵。回簽署紀錄，同一學員同一版本重簽會沿用原紀錄 |
 | GET /admin/waiver-templates | ADMIN、SYSTEM_ADMIN、OPS_ADMIN | 無 query。依版本由新到舊回傳 `[{id,created_at,version,title,content,active,signed_count}]`，`signed_count` 為該模板的簽署紀錄數（JSON 整數） |
 | POST /admin/waiver-templates | ADMIN、SYSTEM_ADMIN | 嚴格 JSON `{title,content}`。去除首尾空白後，標題須為 1–120 字元、內容 10–20,000 字元。帶 CSRF 與冪等鍵，回新模板，含 `active=true` 與 `signed_count=0` |
 
-自助註冊每個來源 IP 每分鐘最多 10 次，超過回 429。設定 `ALLOW_SELF_REGISTRATION=false` 時回 403 `REGISTRATION_DISABLED`，未設定時開放。註冊只授予 `STUDENT` 角色，無需既有登入、CSRF 或冪等鍵。Email 轉小寫，重複回 409 `EMAIL_EXISTS`。密碼 12–256 字元，姓名去除首尾空白後為 1–240 字元。電話與兩個緊急聯絡欄可省略或為 `null`，字串去除首尾空白後最多 240 字元。傷病備註可省略，字串去除首尾空白後最多 4,000 字元。
+自助註冊每個來源 IP 每分鐘最多 10 次，超過回 429。設定 `ALLOW_SELF_REGISTRATION=false` 時回 403 `REGISTRATION_DISABLED`，未設定時開放。註冊只授予 `STUDENT` 角色，無需既有登入、CSRF 或冪等鍵。Email 轉小寫，重複回 409 `EMAIL_EXISTS`。密碼 12–256 字元，本名去除首尾空白後為 1–120 字元，暱稱最多 60 字元且省略時為空字串。電話與兩個緊急聯絡欄可省略或為 `null`，字串去除首尾空白後最多 240 字元。傷病備註可省略，字串去除首尾空白後最多 4,000 字元。
 
 `waiver_accepted` 必須是布林 `true`。`waiver_version` 省略時簽署交易當下的啟用版本，應送出使用者實際閱讀的版本。註冊或補簽若遇版本變更，回 409 `WAIVER_VERSION_MISMATCH`，重新載入切結書並請會員確認。簽署紀錄含 `id,created_at,student_id,template_id,version,content_digest,agreed_at,ip`，保存模板內容摘要、簽署時間與來源 IP。
 
@@ -430,7 +457,7 @@ CSV 一律用 UTF-8 字串放入 JSON，最多 5000 列，整體請求上限 4 M
 |GET /admin/sessions/:id/waitlist|A|依候補順序列出場次候補，帶學員聯絡資料|
 |POST /admin/sessions/:id/waitlist|A|`{student_id,reason}` → 代排候補，遵循該場次的名額及截止規則|
 |DELETE /admin/waitlist/:id|A|`{reason?}` → 移除 WAITING 候補，回 CANCELLED|
-|GET /teachers/me/sessions/:id/students|T|本人實際授課名單，含 `booking_id,name,member_no,health_note,status,is_first_visit,is_first_with_teacher`|
+|GET /teachers/me/sessions/:id/students|T|本人實際授課名單，含 `booking_id,name,real_name,nickname,avatar_url,member_no,health_note,status,is_first_visit,is_first_with_teacher`。`name` 與 `real_name` 提供本名，暱稱及頭像輔助辨識|
 |POST /teachers/me/sessions/:id/attendance|T|`{records:[{booking_id,status}]}`，ATTENDED 或 NO_SHOW，開課後可登記，完課前可修改 → `{count}`|
 |POST /teachers/me/sessions/:id/complete|T|{}，下課後且所有人已點名 → 不可變計薪快照|
 |GET /admin/sessions/:id/students|A|管理端場次名單，欄位同老師端|
@@ -461,9 +488,9 @@ allocations[] 含 card_id,points,amount_minor,remaining_points,activate,valid_fr
 
 掃碼會鎖定並核對已確認預約、已發布場次與學員帳號。只能在開課前 45 分鐘起至下課時間（含）報到。格式或簽章無效回 400 `INVALID_CHECKIN_TOKEN`，過期回 400 `CHECKIN_TOKEN_EXPIRED`，太早或下課後分別回 409 `CHECKIN_TOO_EARLY`／`SESSION_ENDED`。首次報到寫入 ATTENDED 並記錄點名者，既有 NO_SHOW 可更正為 ATTENDED。重掃已為 ATTENDED 的紀錄會回 `already_checked_in=true`。
 
-一般報到成功回 `{checked_in,already_checked_in,booking_id,session_id,student_id,student_name,masked_name,member_no,health_note,is_first_visit,course_name,room_name,teacher_name,starts_at,ends_at}`。`checked_in=true`，`is_first_visit` 口徑與場次名單相同，`teacher_name` 為實際授課老師，未指定教室時 `room_name=null`。姓名遮罩先去除首尾空白，單字保留，雙字只保留首字，三字以上保留首尾字，其餘以「○」取代。
+一般報到成功回 `{checked_in,already_checked_in,booking_id,session_id,student_id,student_name,real_name,nickname,avatar_url,masked_name,member_no,health_note,is_first_visit,course_name,room_name,teacher_name,starts_at,ends_at}`。老師及櫃檯以本名辨識學員。`checked_in=true`，`is_first_visit` 口徑與場次名單相同，`teacher_name` 為實際授課老師，未指定教室時 `room_name=null`。姓名遮罩先去除首尾空白，單字保留，雙字只保留首字，三字以上保留首尾字，其餘以「○」取代。
 
-管理端送 `kiosk: true` 時，伺服器回 `kiosk: true`，將 `student_name` 設為與 `masked_name` 相同的遮罩姓名，固定回 `health_note: null` 與 `is_first_visit: false`，並省略 `student_id`、`member_no`。報到狀態、預約及場次 ID、課程、教室、老師與起訖時間保留。櫃檯省略 `kiosk` 或傳 `false` 時，回一般報到結果。
+管理端送 `kiosk: true` 時，伺服器回 `kiosk: true`，將 `student_name` 設為與 `masked_name` 相同的遮罩姓名（如「王○明」），固定回 `health_note: null` 與 `is_first_visit: false`，並省略 `real_name`、`nickname`、`avatar_url`、`member_no`、`student_id`。報到狀態、預約及場次 ID、課程、教室、老師與起訖時間保留。櫃檯省略 `kiosk` 或傳 `false` 時，回一般報到結果。
 
 今日進度以伺服器的台北日曆日期 `taipei_date`（YYYY-MM-DD）為準。
 
@@ -472,9 +499,9 @@ allocations[] 含 card_id,points,amount_minor,remaining_points,activate,valid_fr
 | `sessions` | 台北今日開始且未取消的場次，依 `starts_at,id` 升序。各列含 `id,course_name,special_title,teacher_name,room_name,starts_at,ends_at,status,capacity,booked_count,checked_in_count,window_open` |
 | `sessions[].checked_in_count` | 該場次狀態為 `CONFIRMED` 或 `ATTENDED`、且點名紀錄為 `ATTENDED` 的預約數，JSON 整數 |
 | `sessions[].window_open` | 僅 `PUBLISHED` 場次在課前 45 分鐘至下課時間（兩端皆含）為 `true` |
-| `recent_checkins` | 台北今日建立、目前為 `ATTENDED` 的最近 15 筆點名紀錄，限有效預約與未取消場次。依 `checked_at,booking_id` 降序，欄位為 `booking_id,session_id,course_name,room_name,student_name,masked_name,member_no,checked_at` |
+| `recent_checkins` | 台北今日建立、目前為 `ATTENDED` 的最近 15 筆點名紀錄，限有效預約與未取消場次。依 `checked_at,booking_id` 降序，欄位為 `booking_id,session_id,course_name,room_name,student_name,real_name,nickname,avatar_url,masked_name,member_no,checked_at` |
 
-`checked_at` 取點名紀錄的建立時間，後續更正點名狀態時沿用原時間。今日進度 API 仍回傳真實姓名與會員編號，學員可見看板只顯示 `masked_name`，並將原始最近報到清單限制在櫃檯介面。設備設定見[現場 QR 掃碼報到設備與自助看板](operations.md#現場-qr-掃碼報到設備與自助看板)。
+`checked_at` 取點名紀錄的建立時間，後續更正點名狀態時沿用原時間。今日進度 API 含真實姓名、暱稱、頭像與會員編號，原始最近報到清單供櫃檯查閱，學員可見畫面的姓名只使用 `masked_name`。設備設定見[現場 QR 掃碼報到設備與自助看板](operations.md#現場-qr-掃碼報到設備與自助看板)。
 
 ### 一對一私教自助預約
 
@@ -615,10 +642,12 @@ allocations[] 含 card_id,points,amount_minor,remaining_points,activate,valid_fr
 |GET /auth/line/callback|公開|LINE OAuth 回呼（驗簽與 state，失敗回 400 `INVALID_STATE`）；`mode=link` 綁定（撞綁回 409）；`mode=login` 僅允許已綁定且 ACTIVE 帳號登入（未綁定回 401 `LINE_NOT_LINKED` 或瀏覽器導向 `/?line=unlinked`），成功設 `sid` Cookie（`?format=json` 回 `{user,csrf_token,csrfToken}`，否則 302 `/?line=login_ok`）|
 |POST /auth/line/liff|公開（link 需登入+CSRF）|`{id_token,mode?}` → 驗證 LINE `id_token`，`link` 綁定（撞綁 409），`login` 核發 `sid` Cookie 與 `{user,csrf_token,csrfToken}`（未綁定 401 `LINE_NOT_LINKED`）|
 |GET /me/line|U|{} → `{linked,provider:'LINE',display_name,picture_url,linked_at,login_enabled,liff_enabled,messaging_enabled}`|
-|DELETE /me/line|U|{} → 解除本人 LINE 綁定 `{unlinked:true}`|
+|DELETE /me/line|U|{} → 解除本人 LINE 綁定 `{unlinked:true}`。若目前為 `LINE` 頭像模式，有自訂圖則退回 `CUSTOM`，否則退回 `DEFAULT`|
 |GET /admin/line/status|A|{} → LINE 啟用狀態、已綁定人數 `linked_users_count` 與各狀態通知計數 `notifications`|
 |GET /admin/notifications|A|query `status?,limit?`（預設 50 上限 200）→ 通知佇列列（含使用者 `email`）|
 |POST /admin/notifications/dispatch|A|`{limit?}` → 掃描 24h/2h 上課提醒與 7d/3d 課卡到期並於 DB transaction 外派送 LINE Push（帶 `X-Line-Retry-Key`），未設定 token 時保留 `PENDING` 回 `{configured:false,...}`|
+
+LINE OAuth 與 LIFF 登入成功時會以已驗證的 LINE 資料刷新綁定紀錄的 `display_name` 與 `picture_url`。LINE 省略欄位時保留既有值。登入 JSON 回應的 `user` 採用[帳號本名、暱稱與頭像](#帳號本名暱稱與頭像)投影。LINE 的顯示名稱與系統帳號的本名及暱稱各自保留。
 
 ## 公告系統
 

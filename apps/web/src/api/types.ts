@@ -1,4 +1,23 @@
-import type { AllocationDTO, BankMatch, CouponSnapshot, OrderDTO, PreviewDTO } from '@booking/shared'
+import type { WebRole } from '../lib/permissions'
+import type { Principal, SessionDTO, AllocationDTO, BankMatch, CouponSnapshot, OrderDTO, PreviewDTO } from '@booking/shared'
+
+export interface PersonIdentity {
+  real_name?: string
+  nickname?: string
+  avatar_url?: string | null
+}
+export interface Instructor extends PersonIdentity { id: string; name: string; specialties?: string }
+export interface User extends Omit<Principal, 'roles'> {
+  roles: WebRole[]
+  real_name: string
+  nickname: string
+  display_name: string
+  avatar_mode: 'DEFAULT' | 'CUSTOM' | 'LINE'
+  avatar_url: string | null
+  line_linked: boolean
+  line_picture_url: string | null
+}
+export type WebSession = Omit<SessionDTO, 'user'> & { user: User }
 
 export interface Card {
   root_payment_id?: string | null
@@ -172,7 +191,7 @@ export interface Match extends BankMatch {
   last5: string | null
   reference: string
 }
-export interface Attendance {
+export interface Attendance extends PersonIdentity {
   booking_id: string
   name: string
   status: string | null
@@ -227,7 +246,7 @@ export interface HealthRun {
   issues?: { rule_code: string; entity_id: string | null; details: unknown }[]
   created_at?: string
 }
-export type Row = Record<string, unknown> & { id: string }
+export type Row = Record<string, unknown> & PersonIdentity & { id: string }
 export interface Room { id: string; name: string; capacity: number; active?: boolean; status?: string }
 
 export type SeriesConflictReason = 'PAST_SESSION' | 'TIME_OFF' | 'UNAVAILABLE' | 'TEACHER_CONFLICT' | 'ROOM_CONFLICT'
@@ -692,7 +711,7 @@ export interface WaiverTemplate { id: string; version: number; title: string; co
 export interface WaiverSignature { version: number; agreed_at: string }
 export interface WaiverStatus { current: WaiverTemplate; signed: WaiverSignature | null; needs_signing: boolean }
 export interface CheckinCode { token: string; compact_token?: string; starts_at: string; ends_at: string; expires_at: string; ttl_seconds: number }
-export interface CheckinResult {
+export interface CheckinResult extends PersonIdentity {
   checked_in: boolean
   masked_name: string
   room_name: string | null
@@ -701,7 +720,7 @@ export interface CheckinResult {
   already_checked_in: boolean
   student_name: string
   member_no?: string | null
-  health_note: string | null
+  health_note?: string | null
   is_first_visit: boolean
   course_name: string
   starts_at: string
@@ -733,5 +752,5 @@ export interface AppointmentSlots { course: { id: string; name: string }; date: 
 export interface CheckinBoard {
   taipei_date: string
   sessions: { id:string; course_name:string; special_title:string|null; teacher_name:string; room_name:string|null; starts_at:string; ends_at:string; booked_count:number; checked_in_count:number; window_open:boolean }[]
-  recent_checkins: { booking_id:string; course_name:string; room_name:string|null; student_name:string; member_no:string|null; checked_at:string }[]
+  recent_checkins: (PersonIdentity & { booking_id:string; course_name:string; room_name:string|null; student_name:string; member_no:string|null; checked_at:string })[]
 }

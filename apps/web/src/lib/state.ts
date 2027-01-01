@@ -1,13 +1,12 @@
 import { ref, shallowRef } from 'vue'
-import type { Principal, SessionDTO } from '@booking/shared'
+import type { User, WebSession } from '../api/types'
 import { configureClient, get, RequestError, setSession, write } from '../api/client'
 
 import { adminNavigation } from './navigation'
 import { canManage, isAdmin, type WebRole } from './permissions'
 
-type WebPrincipal = Omit<Principal, 'roles'> & { roles: WebRole[] }
-type WebSession = Omit<SessionDTO, 'user'> & { user: WebPrincipal }
-export const user = shallowRef<WebPrincipal>()
+export const user = shallowRef<User>()
+export const selfCheckin = ref(false)
 export const allowed = (path: string, method = 'GET') =>
   canManage(user.value?.roles ?? [], path, method !== 'GET')
 export async function refreshIdentity() { accept(await get<WebSession>('/me')) }
@@ -67,14 +66,14 @@ export function initialize() {
   return restoring
 }
 export async function register(body: Record<string, unknown>) {
-  accept(await write<SessionDTO>('/auth/register', body))
+  accept(await write<WebSession>('/auth/register', body))
   await refreshIdentity().catch(() => {})
 }
 export async function login(email: string, password: string) {
-  accept(await write<SessionDTO>('/auth/login', { email, password }))
+  accept(await write<WebSession>('/auth/login', { email, password }))
 }
 export async function loginWithLine(idToken: string) {
-  accept(await write<SessionDTO>('/auth/line/liff', { id_token: idToken, mode: 'login' }))
+  accept(await write<WebSession>('/auth/line/liff', { id_token: idToken, mode: 'login' }))
 }
 export async function logout() {
   identityRevision++

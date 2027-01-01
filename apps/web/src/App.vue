@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import Avatar from './components/Avatar.vue'
 import { loginDestination } from './router'
 import { computed, onMounted, onUnmounted, ref, watchEffect } from 'vue'
 import { RouterLink, RouterView, useRoute, useRouter } from 'vue-router'
@@ -13,7 +14,7 @@ import BrandMark from './components/BrandMark.vue'
 import QuickJump from './components/QuickJump.vue'
 import ReauthModal from './components/ReauthModal.vue'
 import ThemeCycle from './components/ThemeCycle.vue'
-import { defaultPath, initialize, sessionNotice, user } from './lib/state'
+import { defaultPath, initialize, sessionNotice, selfCheckin, user } from './lib/state'
 
 const route = useRoute()
 const router = useRouter()
@@ -84,7 +85,7 @@ onUnmounted(() => {
       </nav>
     </aside>
     <div class="workspace-body">
-      <header class="topbar">
+      <header v-if="!selfCheckin" class="topbar">
         <div class="topbar-inner">
           <button v-if="role === 'ADMIN'" class="icon-button mobile-menu" :aria-expanded="drawer" aria-label="開啟管理選單" @click="drawer = !drawer"><Menu /></button>
           <RouterLink v-if="role !== 'ADMIN'" class="brand" :to="links[0].path"><BrandMark /></RouterLink>
@@ -92,7 +93,10 @@ onUnmounted(() => {
           <div class="topbar-actions">
             <QuickJump v-if="role === 'ADMIN'" />
             <ThemeCycle />
-            <RouterLink class="role-pill" :to="role === 'ADMIN' ? '/admin/account' : links[4].path">{{ statusLabel(role === 'ADMIN' ? managementRoles.find(value => user?.roles.includes(value)) ?? role : role) }}視角</RouterLink>
+            <RouterLink v-if="user" class="role-pill" :to="role === 'ADMIN' ? '/admin/account' : links[4].path" :title="statusLabel(role === 'ADMIN' ? managementRoles.find(value => user?.roles.includes(value)) ?? role : role) + '視角 · 我的帳戶'">
+              <Avatar size="xs" :name="user.display_name || user.real_name || user.email" :src="user.avatar_url" alt="" />
+              <span>{{ user.display_name || user.real_name || user.email }}</span>
+            </RouterLink>
           </div>
         </div>
       </header>
@@ -123,4 +127,13 @@ onUnmounted(() => {
 
 <style scoped>
 .preview-banner { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .5rem 1rem; border-radius: 0; }
+.role-pill { gap:.45rem; padding-inline:.5rem .8rem; }
+.role-pill > span:last-child { overflow:hidden; text-overflow:ellipsis; max-width:min(22vw,12rem); }
+.topbar-inner .brand { min-width:0; }
+@media (max-width: 600px) {
+  .role-pill { padding-inline:.4rem; gap:.3rem; }
+  .role-pill > span:last-child { max-width:4.5em; }
+  .topbar-inner :deep(.brand-name) { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .topbar-inner :deep(.brand-mark) { min-width:0; }
+}
 </style>

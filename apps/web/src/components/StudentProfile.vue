@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import PersonLabel from './PersonLabel.vue'
 import { onMounted, ref } from 'vue'
 import { get, write } from '../api/client'
 import type { Row } from '../api/types'
@@ -48,9 +49,10 @@ onMounted(refresh)
 </script>
 
 <template>
-  <Modal :title="profile ? profile.student.name + ' · 360° 學員檔案' : '360° 學員檔案'" @close="$emit('close')">
+  <Modal title="360° 學員檔案" @close="$emit('close')">
     <Feedback :busy="load.busy.value" :error="load.error.value" />
     <template v-if="profile">
+      <PersonLabel :person="profile.student" :name="String(profile.student.name)" size="md" />
       <div class="tabs"><button v-for="(label, key) in tabs" :key="key" type="button" :class="{ active: tab === key }" @click="tab = key">{{ label }}</button></div>
       <dl v-if="tab === 'basic'" class="details">
         <dt>會員編號</dt><dd>{{ profile.student.member_no || '—' }}</dd><dt>電子郵件</dt><dd>{{ profile.student.email }}</dd><dt>電話</dt><dd>{{ profile.student.phone || '—' }}</dd>

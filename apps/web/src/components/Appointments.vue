@@ -1,8 +1,9 @@
 <script setup lang="ts">
+import PersonLabel from './PersonLabel.vue'
 import { computed, onMounted, ref, watch } from 'vue'
 import { RouterLink, useRoute } from 'vue-router'
 import { get, write } from '../api/client'
-import type { AppointmentSlot, AppointmentSlots } from '../api/types'
+import type { Instructor, AppointmentSlot, AppointmentSlots } from '../api/types'
 import { dateTime, points, today } from '../lib/format'
 import { dayParts, taipeiDay } from '../lib/calendar'
 import { useAction, useLatestRequest, user } from '../lib/state'
@@ -14,8 +15,8 @@ const props = defineProps<{ publicView?: boolean }>()
 const emit = defineEmits<{ booked: [] }>()
 const route = useRoute()
 type Course = { id: string; name: string; type: string }
-type Teacher = { id: string; name: string }
-const teachers = ref<Teacher[]>([])
+const teachers = ref<Instructor[]>([])
+const teacherMap = computed(() => new Map(teachers.value.map(item => [item.id, item])))
 const courses = ref<Course[]>([])
 const fromQuery = (key: string) => typeof route.query[key] === 'string' ? route.query[key] as string : ''
 const isId = (value: string) => /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(value)
@@ -50,7 +51,7 @@ onMounted(() => setup.run(async () => {
     props.publicView
       ? get<Course[]>('/public/appointments/courses')
       : get<Course[]>('/courses').then(rows => rows.filter(item => item.type === 'ONE_ON_ONE')),
-    get<Teacher[]>('/public/teachers'),
+    get<Instructor[]>('/public/teachers'),
   ])
   courses.value = options
   teachers.value = instructors
@@ -90,7 +91,7 @@ function book() {
     <div v-if="chosenDate?.slots.length" class="card-grid">
       <article v-for="slot in chosenDate.slots" :key="slot.teacher_id + slot.starts_at" class="panel stack">
         <strong>{{ dateTime(slot.starts_at) }} – {{ dateTime(slot.ends_at) }}</strong>
-        <p>{{ slot.teacher_name }} · {{ points(slot.points_cost) }}</p><p v-if="slot.teacher_specialties" class="quiet">{{ slot.teacher_specialties }}</p>
+        <PersonLabel :person="teacherMap.get(slot.teacher_id)" :name="slot.teacher_name" /><p>{{ points(slot.points_cost) }}</p><p v-if="slot.teacher_specialties" class="quiet">{{ slot.teacher_specialties }}</p>
         <p class="quiet">{{ slot.available_rooms.length ? '可用教室 · ' + slot.available_rooms.map(item => item.name).join('、') : '可不指定教室' }}</p>
         <div><RouterLink v-if="publicView" class="button primary small" :to="user?.roles.includes('STUDENT') ? destination : login">預約此時段</RouterLink><button v-else type="button" class="primary small" @click="open(slot)">選擇時段</button></div>
       </article>
@@ -103,7 +104,7 @@ function book() {
   </section>
   <Modal v-if="selected" title="確認私教預約" :locked="booking.busy.value" @close="selected = undefined">
     <form class="stack" @submit.prevent="book">
-      <p>{{ selected.teacher_name }} · {{ dateTime(selected.starts_at) }} · {{ points(selected.points_cost) }}</p>
+      <PersonLabel :person="teacherMap.get(selected.teacher_id)" :name="selected.teacher_name" /><p>{{ dateTime(selected.starts_at) }} · {{ points(selected.points_cost) }}</p>
       <label v-if="selected.available_rooms.length">教室<select v-model="room"><option value="">自動指派</option><option v-for="item in selected.available_rooms" :key="item.id" :value="item.id">{{ item.name }}</option></select></label>
       <Feedback :busy="booking.busy.value" :error="booking.error.value" />
       <div><button type="submit" class="primary" :disabled="booking.busy.value">確認預約並扣點</button></div>

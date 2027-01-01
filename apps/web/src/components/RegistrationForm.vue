@@ -7,7 +7,7 @@ import Feedback from './Feedback.vue'
 import WaiverTerms from './WaiverTerms.vue'
 
 const emit = defineEmits<{ registered: [] }>()
-const form = reactive({ name: '', email: '', password: '', phone: '', health_note: '', emergency_contact_name: '', emergency_contact_phone: '' })
+const form = reactive({ name: '', nickname: '', email: '', password: '', phone: '', health_note: '', emergency_contact_name: '', emergency_contact_phone: '' })
 const accepted = ref(false)
 const waiver = ref<WaiverTemplate>()
 const action = useAction()
@@ -22,7 +22,7 @@ function submit() {
   return action.run(async () => {
     try {
       await register({
-        name: form.name.trim(), email: form.email.trim(), password: form.password,
+        name: form.name.trim(), nickname: form.nickname.trim(), email: form.email.trim(), password: form.password,
         phone: form.phone.trim() || null, health_note: form.health_note.trim(),
         emergency_contact_name: form.emergency_contact_name.trim() || null,
         emergency_contact_phone: form.emergency_contact_phone.trim() || null,
@@ -41,7 +41,8 @@ function submit() {
 <template>
   <h1>新會員註冊</h1>
   <form class="stack" @submit.prevent="submit">
-    <label>姓名<input v-model.trim="form.name" autocomplete="name" maxlength="240" required /></label>
+    <label>本名（必填，供老師點名與核帳使用）<input v-model.trim="form.name" autocomplete="name" maxlength="120" required /></label>
+    <label>暱稱（選填）<input v-model.trim="form.nickname" autocomplete="nickname" maxlength="60" /></label>
     <label>電子郵件<input v-model.trim="form.email" autocomplete="email" type="email" required /></label>
     <label>密碼（至少 12 字元）<input v-model="form.password" autocomplete="new-password" type="password" minlength="12" maxlength="256" required /></label>
     <label>手機（選填）<input v-model.trim="form.phone" autocomplete="tel" type="tel" maxlength="240" /></label>

@@ -12,8 +12,8 @@ export const presets = [
 export interface StudioSettings {
   studio_name: string
   studio_subtitle: string
-  logo_style: 'BRAND' | 'LOTUS' | 'SPARK' | 'STUDIO' | 'MONOGRAM'
-  logo_text: string
+  logo_style: 'BRAND'
+  logo_text: ''
   theme_preset: typeof presets[number][0] | 'CUSTOM'
   custom_primary_hex: string | null
   custom_accent_hex: string | null
@@ -37,13 +37,17 @@ export const studio = computed(() => preview.value ?? saved.value)
 export const savedStudio = computed(() => saved.value)
 export const isStudioPreview = computed(() => Boolean(preview.value))
 let generation = 0
+function lockLogo(settings: StudioSettings): StudioSettings {
+  return { ...settings, logo_style: 'BRAND', logo_text: '' }
+}
 export function saveStudioSettings(value: StudioSettings) {
   generation++
-  saved.value = Object.fromEntries(Object.keys(studioDefaults).map(key => [key, value[key as keyof StudioSettings]])) as unknown as StudioSettings
+  const settings = Object.fromEntries(Object.keys(studioDefaults).map(key => [key, value[key as keyof StudioSettings]])) as unknown as StudioSettings
+  saved.value = lockLogo(settings)
   clearStudioPreview()
 }
 export function previewStudioSettings(draft: StudioSettings) {
-  preview.value = { ...draft, studio_name: draft.studio_name.trim() || saved.value.studio_name }
+  preview.value = { ...lockLogo(draft), studio_name: draft.studio_name.trim() || saved.value.studio_name }
 }
 export function clearStudioPreview() { preview.value = undefined }
 export async function loadStudioSettings() {

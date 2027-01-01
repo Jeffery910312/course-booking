@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import PersonLabel from './PersonLabel.vue'
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { demoCheckinToken, RequestError, write } from '../api/client'
 import type { CheckinResult } from '../api/types'
@@ -132,9 +133,9 @@ async function fillDemo() {
 <template>
   <button v-if="!inline" type="button" class="secondary" @click="open = true">掃描報到 QR</button>
   <component :is="inline ? 'div' : Modal" v-if="inline || open" v-bind="inline ? {} : { title:'現場掃碼報到', locked:busy }" @close="close">
-    <div v-if="result" class="stack">
+    <div v-if="!kiosk && result" class="stack">
       <div v-if="result.health_note" class="message warning"><strong>⚠️ 傷病／健康備註</strong><p class="wrap">{{ result.health_note }}</p></div>
-      <div class="section-head"><strong>{{ result.student_name }} {{ result.member_no }}</strong><span v-if="result.is_first_visit" class="badge good">🌟 初次到訪</span></div>
+      <div class="section-head"><PersonLabel :person="result" :name="result.student_name" size="md" /><small>{{ result.member_no }}</small><span v-if="result.is_first_visit" class="badge good">🌟 初次到訪</span></div>
       <p class="message success" role="status">{{ result.already_checked_in ? '先前已報到（冪等）' : '報到成功' }} · {{ result.course_name }} · {{ dateTime(result.starts_at) }} · {{ result.teacher_name }}<template v-if="result.room_name"> · {{ result.room_name }}</template></p>
     </div>
     <form class="stack" :aria-busy="busy" @submit.prevent="submit">

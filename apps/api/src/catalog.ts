@@ -1,4 +1,5 @@
 import { underMinimum } from "./cohorts.ts";
+import { avatarProjection, lineIdentityJoin } from "./bookings.ts";
 import {
   z,
   date,
@@ -112,12 +113,14 @@ const selfFields = z.strictObject({
   emergency_contact_phone: contact,
   birth_date: date.nullable().optional(),
 });
+const profileIdentity = `u.nickname,u.avatar_mode,${avatarProjection},
+  ei.user_id is not null as line_linked,ei.picture_url as line_picture_url`;
 const studentInfo = `d.id,d.name,d.member_no,u.email,u.phone,u.status,
- exists(select from external_identities e where e.user_id=d.user_id and e.provider='LINE') line_linked`;
+  coalesce(nullif(btrim(u.real_name),''),d.name) as real_name,${profileIdentity}`;
 const personalInfo =
   "d.health_note,d.emergency_contact_name,d.emergency_contact_phone,d.birth_date";
 const studentJoin =
-  " from students d join users u on u.id=d.user_id where d.id=$1";
+  ` from students d join users u on u.id=d.user_id ${lineIdentityJoin} where d.id=$1`;
 const canSeeNotes = (roles: readonly string[]) =>
   roles.includes("ADMIN") || roles.includes("OPS_ADMIN");
 
@@ -144,6 +147,7 @@ function profiles(route: Route) {
     const base = "/admin/" + table;
     const shape = z.strictObject({
       name: str,
+      nickname: z.string().trim().max(60).optional(),
       phone: contact,
       ...(table === "teachers"
         ? { specialties: note.optional() }
@@ -160,18 +164,20 @@ function profiles(route: Route) {
           ? "a.id,a.user_id,a.name,a.member_no,a.created_at"
           : "a.*";
       return s.rows(`select ${fields},u.email,u.phone,u.status,
+        coalesce(nullif(btrim(u.real_name),''),a.name) as real_name,${profileIdentity},
         array(select r.code from user_roles ur join roles r on r.id=ur.role_id where ur.user_id=u.id order by r.code) roles
-        from ${table} a join users u on a.user_id=u.id where u.status<>'ARCHIVED'`);
+        from ${table} a join users u on a.user_id=u.id ${lineIdentityJoin} where u.status<>'ARCHIVED'`);
     });
     route(
       "POST",
       base,
       "ADMIN",
       shape.extend({ email: z.email().toLowerCase() }),
-      async ({ s }, { email, phone, ...fields }) => {
+      async ({ s }, { email, phone, nickname, ...fields }) => {
         const u = await s.insert("users", {
           email,
           phone: phone || null,
+          nickname,
           status: "PENDING_CLAIM",
         });
         await s.rows(
@@ -187,14 +193,19 @@ function profiles(route: Route) {
       base + "/:id",
       "ADMIN",
       shape.partial(),
-      async ({ s, ref }, { phone, ...fields }) => {
+      async ({ s, ref }, { phone, nickname, ...fields }) => {
+        // Account edits also lock the user before updating the profile and its name trigger.
+        const { user_id } = await s.one(
+          `select a.user_id from ${table} a join users u on a.user_id=u.id
+           where a.id=$1 for update of u`,
+          ref,
+        );
         const a = await updatePerson(s, table, ref, fields);
-        if (phone !== undefined)
-          await s.rows(
-            "update users set phone=$2 where id=$1",
-            a.user_id,
-            phone || null,
-          );
+        if (phone !== undefined || nickname !== undefined)
+          await updatePerson(s, "users", user_id, {
+            ...(phone === undefined ? {} : { phone: phone || null }),
+            ...(nickname === undefined ? {} : { nickname }),
+          });
         return a;
       },
     );
@@ -438,7 +449,9 @@ export function catalog(route: Route) {
   );
   route("GET", "/public/teachers", "PUBLIC", empty, ({ s }) =>
     s.rows(
-      "select id,name,specialties from teachers where active order by name,id",
+      `select a.id,a.name,u.nickname,a.specialties,${avatarProjection}
+       from teachers a join users u on u.id=a.user_id ${lineIdentityJoin}
+       where a.active order by a.name,a.id`,
     ),
   );
 

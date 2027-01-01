@@ -1,4 +1,5 @@
 import { allocate, calculateCouponDiscount, formatUnits, twqr, units, type OrderPreviewDTO, type Principal, type Role } from '@booking/shared'
+import { validAvatarData } from '../lib/avatar.ts'
 import { studioDefaults, validHex } from '../lib/branding.ts'
 import Papa from 'papaparse'
 import { canManage, managementRoles, roleCodes } from '../lib/permissions.ts'
@@ -45,7 +46,34 @@ function insert(entity: string, data: Data): Row {
   return value
 }
 function remove(entity: string, id: string) { tables[entity] = table(entity).filter(item => item.id !== id) }
-const principal = (account: Row): Principal => ({
+const demoPicture = import.meta.env.BASE_URL + 'icon-192.png'
+function identity(account: Row) {
+  const line = table('line-identities').find(item => item.user_id === account.id)
+  const real_name = account.real_name || text(account.email).split('@')[0]
+  const nickname = account.nickname ?? ''
+  const avatar_mode = account.avatar_mode ?? 'DEFAULT'
+  const avatar_url = avatar_mode === 'CUSTOM' ? account.avatar_data_url : avatar_mode === 'LINE' ? line?.picture_url : null
+  return { real_name, nickname, avatar_mode, avatar_url: avatar_url ?? null,
+    line_linked: Boolean(line), line_picture_url: line?.picture_url ?? null }
+}
+function rosterIdentity(person: Row) {
+  const { real_name, nickname, avatar_url } = identity(row('accounts', person.user_id))
+  return { real_name, nickname, avatar_url }
+}
+function setNames(account: Row, name: unknown, nickname: unknown) {
+  if (name !== undefined) {
+    assert(typeof name === 'string' && name.trim().length > 0 && name.trim().length <= 120, '本名須為 1 到 120 字。')
+    account.real_name = name.trim()
+    if (account.student_id) row('students', account.student_id).name = account.real_name
+    if (account.teacher_id) row('teachers', account.teacher_id).name = account.real_name
+  }
+  if (nickname !== undefined) {
+    assert(typeof nickname === 'string' && nickname.trim().length <= 60, '暱稱最多 60 字。')
+    account.nickname = nickname.trim()
+  }
+}
+const principal = (account: Row) => ({
+  ...identity(account), display_name: account.nickname || account.real_name || text(account.email).split('@')[0],
   id: account.id, email: account.email, roles: account.roles,
   student_id: account.student_id ?? null, teacher_id: account.teacher_id ?? null,
 })
@@ -59,7 +87,7 @@ let signingSequence: number
 
 function person(entity: 'students' | 'teachers', name: string, email: string, active: boolean, phone?: string) {
   if (table('accounts').some(item => item.email === email)) conflict('電子郵件已存在。')
-  const account = insert('accounts', { email, roles: [entity === 'students' ? 'STUDENT' : 'TEACHER'], status: active ? 'ACTIVE' : 'PENDING_CLAIM', password: active ? password : null })
+  const account = insert('accounts', { email, real_name: name, roles: [entity === 'students' ? 'STUDENT' : 'TEACHER'], status: active ? 'ACTIVE' : 'PENDING_CLAIM', password: active ? password : null })
   const profile = insert(entity, { user_id: account.id, name, email, phone: phone ?? null, status: account.status })
   account[entity === 'students' ? 'student_id' : 'teacher_id'] = profile.id
   return profile
@@ -72,13 +100,13 @@ export function resetDemo() {
   csrf = undefined
   replay = new Map()
   signingSequence = 0
-  const adminAcc = insert('accounts', { email: 'admin@demo.test', roles: ['ADMIN'], password, status: 'ACTIVE' })
-  for (const [email, role] of [['ops@demo.test', 'OPS_ADMIN'], ['finance@demo.test', 'FINANCE_ADMIN'], ['system@demo.test', 'SYSTEM_ADMIN']]) {
-    insert('accounts', { email, roles: [role], password, status: 'ACTIVE' })
+  const adminAcc = insert('accounts', { email: 'admin@demo.test', real_name: '張雅雯', nickname: '小雅', roles: ['ADMIN'], password, status: 'ACTIVE' })
+  for (const [email, role, real_name, nickname] of [['ops@demo.test', 'OPS_ADMIN','黃俐文','小文'], ['finance@demo.test', 'FINANCE_ADMIN','吳靜怡','靜靜'], ['system@demo.test', 'SYSTEM_ADMIN','蔡志遠','阿遠']]) {
+    insert('accounts', { email, real_name, nickname, roles: [role], password, status: 'ACTIVE' })
   }
-  const t = person('teachers', '陳老師', 'teacher@demo.test', true)
-  const t2 = person('teachers', '李老師', 'teacher2@demo.test', true)
-  const t3 = person('teachers', '周老師', 'teacher3@demo.test', true)
+  const t = person('teachers', '陳怡安', 'teacher@demo.test', true)
+  const t2 = person('teachers', '李家榮', 'teacher2@demo.test', true)
+  const t3 = person('teachers', '周雨柔', 'teacher3@demo.test', true)
   const s = person('students', '林小明', 'student@demo.test', true)
   const s2 = person('students', '王小華', 'student2@demo.test', true)
   insert('waiver-templates', { version: 1, title: '教室安全與健康切結書', content: '請於上課前告知授課老師既有傷病與身體不適，並遵循老師的安全指引。\n\n課程中如感到不適，請立即停止並告知老師。請遵守個別課程公告的預約、取消與報到規範。\n\n預覽模式僅供試用，請勿輸入真實健康資訊。', active: true })
@@ -202,10 +230,15 @@ export function resetDemo() {
     status: 'PENDING_REVIEW', bank_account_id: 'demo-012', needs_refund_review: true, last5: '03190', transfer_at: clock() })
   insert('bank', { tx_date: day(), amount_minor: '179900', last5: '09500', reference: 'DEMO-UNALLOCATED-01', matched_order_id: null })
   insert('notifications', { user_id: s.user_id, event_type: 'CLASS_REMINDER_24H', status: 'FAILED', title: '課前通知重送示範', body: '示範待重送的課程提醒。', attempts: 1, dedupe_key: 'demo-wave6-retry' })
-  insert('line-identities', {
-    user_id: s.user_id, provider: 'LINE', provider_subject: 'U-demo-student-1',
-    display_name: '林小晴 (LINE)', picture_url: null, linked_at: clock(),
-  })
+  for (const [profile, nickname] of [[t, '安安老師'], [t2, '阿榮老師'], [t3, '柔柔老師'], [s, '小明同學'], [s2, '小華']] as const) {
+    row('accounts', profile.user_id).nickname = nickname
+  }
+  for (const account of table('accounts').filter(value => value.nickname)) {
+    insert('line-identities', {
+      user_id: account.id, provider: 'LINE', provider_subject: 'U-demo-' + account.id,
+      display_name: account.nickname + ' (LINE)', picture_url: demoPicture, linked_at: clock(),
+    })
+  }
   insert('announcements', {
     title: '本月師資薪資核對與代課登錄提醒',
     body: '請各位老師於每月最後一個工作日前確認完課點名與代課異動，以利帳務團隊準時試算與核定薪資單。',
@@ -560,6 +593,26 @@ const auth = () => ({ user: principal(row('accounts', loginId)), csrfToken: csrf
 for (const key of ['live','writer']) read('/health/' + key, 'PUBLIC', () => ok)
 read('/health/ready', 'PUBLIC', () => ({ ok: true, writer: true, state: 'ACTIVE' }))
 read('/me', 'USER', auth)
+on('PATCH', '/me/account', 'USER', ({ actor, body }) => {
+  const keys = Object.keys(body)
+  assert(keys.length && keys.every(key => ['real_name','nickname','avatar_mode','avatar_data_url'].includes(key)), '帳戶欄位無效。')
+  const account = row('accounts', actor!.id)
+  const data = body.avatar_data_url
+  if (data != null && !validAvatarData(data)) invalid('INVALID_AVATAR_IMAGE')
+  const nextData = data === undefined ? account.avatar_data_url : data
+  const mode = body.avatar_mode === undefined ? (data != null ? 'CUSTOM' : account.avatar_mode ?? 'DEFAULT') : body.avatar_mode
+  assert(mode === 'CUSTOM' || mode === 'LINE' || mode === 'DEFAULT', '頭像來源無效。')
+  if (mode === 'CUSTOM' && !nextData) invalid('AVATAR_IMAGE_REQUIRED')
+  if (mode === 'LINE') {
+    const current = identity(account)
+    if (!current.line_linked) conflict('LINE_NOT_LINKED')
+    if (current.line_picture_url !== demoPicture) conflict('LINE_AVATAR_UNAVAILABLE')
+  }
+  setNames(account, body.real_name, body.nickname)
+  account.avatar_mode = mode
+  account.avatar_data_url = nextData
+  return { user: principal(account) }
+})
 post('/auth/login', 'PUBLIC', ({ body }) => {
   const account = table('accounts').find(item => item.email === text(body.email).toLowerCase() && item.status === 'ACTIVE')
   if (!account || account.password !== body.password) throw new DemoError(401, 'UNAUTHORIZED')
@@ -637,16 +690,17 @@ post('/auth/line/liff', 'PUBLIC', ({ body }) => {
       : account.teacher_id ? table('teachers').find(x => x.id === account.teacher_id) : undefined
     const displayName = (profile?.name ? text(profile.name) : text(account.email).split('@')[0]) + ' (LINE)'
     if (existing) {
-      Object.assign(existing, { display_name: displayName, linked_at: clock() })
-      return { linked: true, provider: 'LINE', display_name: existing.display_name, picture_url: null, linked_at: existing.linked_at }
+      Object.assign(existing, { display_name: displayName, picture_url: demoPicture, linked_at: clock() })
+      return { linked: true, provider: 'LINE', display_name: existing.display_name, picture_url: demoPicture, linked_at: existing.linked_at }
     }
     const created = insert('line-identities', {
       user_id: account.id, provider: 'LINE', provider_subject: 'U-demo-' + account.id,
-      display_name: displayName, picture_url: null, linked_at: clock(),
+      display_name: displayName, picture_url: demoPicture, linked_at: clock(),
     })
-    return { linked: true, provider: 'LINE', display_name: created.display_name, picture_url: null, linked_at: created.linked_at }
+    return { linked: true, provider: 'LINE', display_name: created.display_name, picture_url: demoPicture, linked_at: created.linked_at }
   }
-  const identity = table('line-identities').find(item => item.provider_subject === 'U-demo-student-1') ?? table('line-identities')[0]
+  const demoStudent = table('accounts').find(item => item.email === 'student@demo.test')
+  const identity = table('line-identities').find(item => item.user_id === demoStudent?.id)
   if (!identity) throw new DemoError(401, 'LINE_NOT_LINKED', 'LINE account is not linked')
   const account = table('accounts').find(item => item.id === identity.user_id && item.status === 'ACTIVE')
   if (!account) throw new DemoError(401, 'LINE_NOT_LINKED', 'LINE account is not linked')
@@ -663,6 +717,8 @@ read('/me/line', 'USER', ({ actor }) => {
   }
 })
 on('DELETE', '/me/line', 'USER', ({ actor }) => {
+  const account = row('accounts', actor!.id)
+  if (account.avatar_mode === 'LINE') account.avatar_mode = account.avatar_data_url ? 'CUSTOM' : 'DEFAULT'
   tables['line-identities'] = table('line-identities').filter(x => x.user_id !== actor!.id)
   return { unlinked: true }
 })
@@ -845,14 +901,17 @@ read('/public/cohorts', 'PUBLIC', () => demoListCohorts(true).map(item => ({
 })))
 read('/public/special-classes', 'PUBLIC', () => demoListSpecials(true).map(item => publicFields(item, [...publicSessionFields, ...basicPublicPricing, 'course_name', 'teacher_name', 'room_name', 'special_title', 'special_description', 'guest_teacher_name', 'active_holds', 'remaining_seats'])))
 read('/public/card-plans', 'PUBLIC', () => availablePlans().reverse().map(item => publicFields(withSaleDates(item), ['id', 'name', 'plan_kind', 'price_minor', 'grant_points', 'category', 'activation_mode', 'valid_days', 'valid_months', 'activation_days', 'fixed_from', 'fixed_until', 'first_time_only', 'sale_starts_at', 'sale_ends_at', 'max_sales', 'per_student_max_sales', 'sold_count', 'remaining_sales'])))
-read('/public/teachers', 'PUBLIC', () => table('teachers').filter(item => item.active !== false).map(item => publicFields(item, ['id', 'name', 'specialties'])))
+read('/public/teachers', 'PUBLIC', () => table('teachers').filter(item => item.active !== false).map(item => {
+  const { nickname, avatar_url } = rosterIdentity(item)
+  return { ...publicFields(item, ['id', 'name', 'specialties']), nickname, avatar_url }
+}))
 
 const selfProfileFields = ['health_note', 'emergency_contact_name', 'emergency_contact_phone', 'birth_date']
 const basicProfileFields = ['id', 'name', 'member_no', 'email', 'phone', 'status']
 const showFinance = (ctx: Context) => ctx.actor?.roles.some(role => ['ADMIN', 'FINANCE_ADMIN'].includes(role))
 const showHealth = (ctx: Context) => ctx.actor?.roles.some(role => ['ADMIN', 'OPS_ADMIN'].includes(role))
 function publicStudentProfile(pupil: Row, includeHealth: boolean) {
-  return { ...publicFields(pupil, basicProfileFields), ...(includeHealth ? Object.fromEntries(selfProfileFields.map(key => [key, pupil[key] ?? null])) : {}), line_linked: only('line-identities', 'user_id', pupil.user_id).length > 0 }
+  return { ...publicFields(pupil, basicProfileFields), ...(includeHealth ? Object.fromEntries(selfProfileFields.map(key => [key, pupil[key] ?? null])) : {}), ...identity(row('accounts', pupil.user_id)) }
 }
 read('/me/profile', st, ctx => publicStudentProfile(row('students', student(ctx)), true))
 on('PATCH', '/me/profile', st, ctx => {
@@ -1357,10 +1416,16 @@ for (const entity of ['students', 'teachers'] as const) {
   read('/admin/' + entity, admin, ctx => table(entity).map(item => {
     const account = row('accounts', item.user_id)
     const details = entity === 'students' && !showHealth(ctx) ? publicFields(item, [...basicProfileFields, 'user_id', 'created_at']) : item
-    return { ...details, status: account.status, roles: account.roles }
+    return { ...details, ...identity(account), status: account.status, roles: account.roles }
   }))
-  post('/admin/' + entity, admin, ({ body }) => Object.assign(person(entity, text(body.name), text(body.email).toLowerCase(), false), personFields(body)))
-  on('PATCH', '/admin/' + entity + '/:id', admin, ({ args, body }) => Object.assign(row(entity, args[0]), personFields(body)))
+  function savePerson(profile: Row, body: Data) {
+    Object.assign(profile, personFields(body))
+    const account = row('accounts', profile.user_id)
+    setNames(account, body.name, body.nickname)
+    return { ...profile, ...identity(account) }
+  }
+  post('/admin/' + entity, admin, ({ body }) => savePerson(person(entity, text(body.name), text(body.email).toLowerCase(), false), body))
+  on('PATCH', '/admin/' + entity + '/:id', admin, ({ args, body }) => savePerson(row(entity, args[0]), body))
 }
 post('/admin/sessions/:id/substitute', admin, ({ args, body }) => {
   const session = row('sessions', args[0])
@@ -1773,7 +1838,7 @@ read('/admin/sessions/:id/students', admin, ({ args }) => {
 function demoRoster(session: Row) {
   return sessionBookings(session.id).map(item => {
     const pupil = row('students', item.student_id)
-    return { booking_id: item.id, name: pupil.name, member_no: pupil.member_no, health_note: pupil.health_note,
+    return { ...rosterIdentity(pupil), booking_id: item.id, name: pupil.name, member_no: pupil.member_no, health_note: pupil.health_note,
       is_first_visit: !only('bookings', 'student_id', pupil.id).some(previous => previous.status === 'ATTENDED' && date(previous.starts_at) < date(session.starts_at) && row('sessions', previous.session_id).status === 'COMPLETED'),
       status: session.status === 'COMPLETED' ? item.status : item.attendance_status ?? null }
   })
@@ -3033,6 +3098,7 @@ post('/auth/register', 'PUBLIC', ({ body }) => {
   Object.assign(pupil, { health_note: text(body.health_note), emergency_contact_name: body.emergency_contact_name ?? null, emergency_contact_phone: body.emergency_contact_phone ?? null })
   const waiver = signDemoWaiver(pupil.id, current.version)
   const account = row('accounts', pupil.user_id)
+  setNames(account, body.name, body.nickname)
   account.password = body.password
   loginId = account.id
   csrf = uuid()
@@ -3080,12 +3146,12 @@ function scanDemoCheckin(ctx: Context, teacherOnly: boolean) {
   const masked_name = demoMaskName(pupil.name)
   const result = { checked_in:true, already_checked_in, booking_id:booking.id, session_id:session.id,
     course_name:info.name, room_name:info.room_name, teacher_name:info.teacher_name, masked_name, starts_at:session.starts_at, ends_at:session.ends_at }
-  if (!teacherOnly && ctx.body.kiosk === true) return { ...result, kiosk:true, student_name:masked_name, health_note:null, is_first_visit:false }
-  return { ...result, student_id:pupil.id, student_name:pupil.name, member_no:pupil.member_no ?? null, health_note:pupil.health_note ?? '', is_first_visit }
+  if (!teacherOnly && ctx.body.kiosk === true) return { ...result, kiosk:true, student_name:masked_name, is_first_visit:false }
+  return { ...result, ...rosterIdentity(pupil), student_id:pupil.id, student_name:pupil.name, member_no:pupil.member_no ?? null, health_note:pupil.health_note ?? '', is_first_visit }
 }
 function demoMaskName(value: string) {
   const chars = [...value.trim()]
-  if (chars.length < 2) return chars.join('')
+  if (chars.length < 2) return '○'
   return chars.length === 2 ? chars[0] + '○' : chars[0] + '○'.repeat(chars.length - 2) + chars.at(-1)
 }
 read('/admin/checkin/today', admin, () => {
@@ -3102,7 +3168,7 @@ read('/admin/checkin/today', admin, () => {
     .sort((a,b) => date(b.checked_at) - date(a.checked_at)).slice(0,15).map(item => {
       const info = sessionInfo(row('sessions',item.session_id))
       const pupil = row('students',item.student_id)
-      return { booking_id:item.id, session_id:item.session_id, course_name:info.name, room_name:info.room_name, student_name:pupil.name,
+      return { ...rosterIdentity(pupil), booking_id:item.id, session_id:item.session_id, course_name:info.name, room_name:info.room_name, student_name:pupil.name,
         member_no:pupil.member_no ?? null, masked_name:demoMaskName(pupil.name), checked_at:item.checked_at }
     })
   return { taipei_date:today, sessions, recent_checkins }
@@ -3239,13 +3305,13 @@ function publicStudio() {
 read('/public/settings','PUBLIC',publicStudio)
 read('/admin/settings',admin,() => table('studio-settings')[0])
 on('PATCH','/admin/settings',admin,({ body, actor }) => {
+  assert(!('logo_style' in body || 'logo_text' in body), '教室官方圖標已鎖定，不可修改。')
   const current = table('studio-settings')[0]
   const changes = Object.fromEntries(Object.keys(studioDefaults).filter(key => key in body).map(key => [key, typeof body[key] === 'string' ? body[key].trim() : body[key]]))
   const next = { ...current,...changes }
-  const limits = { studio_subtitle:120, logo_text:8, contact_phone:60, contact_address:200, business_hours:200, announcement_banner:240 }
+  const limits = { studio_subtitle:120, contact_phone:60, contact_address:200, business_hours:200, announcement_banner:240 }
   for (const [key,limit] of Object.entries(limits)) assert(typeof next[key] === 'string' && next[key].length <= limit, '設定文字長度超過上限。')
   assert(['FOREST','TERRACOTTA','OCEAN','PLUM','SLATE','ESPRESSO','CUSTOM'].includes(next.theme_preset), '主題代碼無效。')
-  assert(['BRAND','LOTUS','SPARK','STUDIO','MONOGRAM'].includes(next.logo_style), '標誌樣式無效。')
   assert(['AUTO','LIGHT','DARK'].includes(next.default_color_mode), '預設色彩模式無效。')
   assert(['ROUNDED','BALANCED','SHARP'].includes(next.border_radius_style), '圓角風格無效。')
   if (next.theme_preset === 'CUSTOM' && !validHex(next.custom_primary_hex)) throw new DemoError(400,'INVALID','CUSTOM_THEME_COLOR_REQUIRED')

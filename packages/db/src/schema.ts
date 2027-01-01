@@ -52,6 +52,10 @@ export const users = pgTable("users", {
   status: text("status").notNull(),
   batch_id: uuid("batch_id"),
   credential_version: integer("credential_version").notNull().default(1),
+  real_name: text("real_name").notNull().default(""),
+  nickname: text("nickname").notNull().default(""),
+  avatar_mode: text("avatar_mode").notNull().default("DEFAULT"),
+  avatar_data_url: text("avatar_data_url"),
 });
 export const roles = pgTable("roles", {
   id: uuid("id").defaultRandom().primaryKey(),

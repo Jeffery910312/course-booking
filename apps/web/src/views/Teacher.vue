@@ -1,7 +1,8 @@
 <script setup lang="ts">
+import PersonLabel from '../components/PersonLabel.vue'
 import { computed, onMounted, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { CalendarDays, ClipboardCheck, Wallet } from 'lucide-vue-next'
+import { CalendarDays, Wallet } from 'lucide-vue-next'
 import { get, write } from '../api/client'
 import type { Attendance, Estimate, Room, Row, Session, Statement as PayStatement } from '../api/types'
 import Account from '../components/Account.vue'
@@ -207,10 +208,10 @@ function showStatement(summary: PayStatement) {
           <div class="section-head"><h2>學生名單</h2><button v-if="selected.status === 'PUBLISHED' && users.length" class="secondary small" :disabled="busy" @click="markAllAttended">全部標記出席</button><Badge :value="selected.status" /></div>
           <p v-if="Date.now() < Date.parse(selected.starts_at)" class="quiet">開課後即可送出點名。</p>
           <Empty v-if="!users.length" text="此場次沒有學生名單" />
-          <article v-for="item in users" :key="item.booking_id" class="session-row">
-            <ClipboardCheck :size="20" /><div><strong>{{ item.name }}</strong> <small v-if="item.member_no">{{ item.member_no }}</small><span v-if="item.is_first_visit" class="badge good">🌟 初次到訪</span><p v-if="item.health_note" class="message warning wrap">⚠️ 教學安全備註 · {{ item.health_note }}</p></div>
+          <article v-for="item in users" :key="item.booking_id" class="section-head">
+            <div><PersonLabel :person="item" :name="item.name" /> <small v-if="item.member_no">{{ item.member_no }}</small><span v-if="item.is_first_visit" class="badge good">🌟 初次到訪</span><p v-if="item.health_note" class="message warning wrap">⚠️ 教學安全備註 · {{ item.health_note }}</p></div>
             <label v-if="selected.status === 'PUBLISHED'" class="inline-select">
-              <span class="sr-only">{{ item.name }} 點名狀態</span>
+              <span class="sr-only">{{ item.real_name || item.name }} 點名狀態</span>
               <select v-model="choices[item.booking_id]" :disabled="busy"><option value="" disabled>未選擇</option><option value="ATTENDED">出席</option><option value="NO_SHOW">未到</option></select>
             </label>
             <Badge v-else :value="item.status || 'CONFIRMED'" />

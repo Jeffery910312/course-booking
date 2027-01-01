@@ -22,6 +22,15 @@ import { validity, expire, cards } from "./cards.ts";
 import { snapshot } from "./payroll.ts";
 import { enqueueNotification } from "./line.ts";
 
+export const lineIdentityJoin =
+  "left join external_identities ei on ei.user_id=u.id and ei.provider='LINE'";
+export const avatarProjection = `case
+  when u.avatar_mode='CUSTOM' then u.avatar_data_url
+  when u.avatar_mode='LINE' and ei.picture_url ~ '^https://' then ei.picture_url
+  else null end as avatar_url`;
+const studentIdentity = `coalesce(nullif(btrim(u.real_name),''),d.name) as real_name,
+  u.nickname,${avatarProjection}`;
+
 const checkinTtl = 300;
 const checkinLeadMinutes = 45;
 const checkinFallback = randomBytes(32);
@@ -154,9 +163,11 @@ function checkinRoutes(route: Route) {
       if (role === "TEACHER") owned(session.actual_teacher_id === u.teacher_id);
       const student = await s.one(
         `select b.student_id, d.name as student_name, d.member_no, d.health_note,
+         ${studentIdentity},
          not exists(select from bookings h where h.student_id=b.student_id
            and h.status='ATTENDED' and h.starts_at<b.starts_at) as is_first_visit
          from bookings b join students d on d.id=b.student_id
+         join users u on u.id=d.user_id ${lineIdentityJoin}
          where b.id=$1 and b.session_id=$2 and d.user_id=$3 and b.status='CONFIRMED'
          for update of b`,
         payload.bid, payload.sid, payload.uid,
@@ -211,13 +222,15 @@ function checkinRoutes(route: Route) {
       where a.status<>'CANCELLED' and a.starts_at>=d.day_start and a.starts_at<d.day_end
     ), recent as (
       select b.id as booking_id,a.id as session_id,c.name as course_name,
-        r.name as room_name,st.name as student_name,st.member_no,ar.created_at as checked_at
-      from bounds d cross join attendance_records ar
+        r.name as room_name,d.name as student_name,d.member_no,ar.created_at as checked_at,
+        ${studentIdentity}
+      from bounds day cross join attendance_records ar
       join bookings b on b.id=ar.booking_id join class_sessions a on a.id=b.session_id
-      join courses c on c.id=a.course_id join students st on st.id=b.student_id
+      join courses c on c.id=a.course_id join students d on d.id=b.student_id
+      join users u on u.id=d.user_id ${lineIdentityJoin}
       left join rooms r on r.id=a.room_id
       where ar.status='ATTENDED' and b.status in ('CONFIRMED','ATTENDED')
-        and a.status<>'CANCELLED' and ar.created_at>=d.day_start and ar.created_at<d.day_end
+        and a.status<>'CANCELLED' and ar.created_at>=day.day_start and ar.created_at<day.day_end
       order by ar.created_at desc,b.id desc limit 15
     )
     select taipei_date,
@@ -767,10 +780,13 @@ export function bookings(route: Route) {
       role === "ADMIN" ? "/admin/sessions/:id" : "/teachers/me/sessions/:id";
     route("GET", base + "/students", role, empty, async ({ s, u, ref }) =>
       s.rows(
-        `select b.id booking_id,d.name,d.member_no,d.health_note,r.status,
+        `select b.id booking_id,d.name,d.member_no,d.health_note,r.status,${studentIdentity},
          not exists(select from bookings h where h.student_id=d.id and h.status='ATTENDED' and h.starts_at<a.starts_at) is_first_visit,
          not exists(select from bookings h join class_sessions past on past.id=h.session_id where h.student_id=d.id and h.status='ATTENDED' and h.starts_at<a.starts_at and past.actual_teacher_id=a.actual_teacher_id) is_first_with_teacher
-         from class_sessions a join bookings b on b.session_id=a.id join students d on d.id=b.student_id left join attendance_records r on r.booking_id=b.id where a.id=$1 and ($3::boolean or a.actual_teacher_id=$2) and b.status in ('CONFIRMED','ATTENDED','NO_SHOW')`,
+         from class_sessions a join bookings b on b.session_id=a.id join students d on d.id=b.student_id
+         join users u on u.id=d.user_id ${lineIdentityJoin}
+         left join attendance_records r on r.booking_id=b.id
+         where a.id=$1 and ($3::boolean or a.actual_teacher_id=$2) and b.status in ('CONFIRMED','ATTENDED','NO_SHOW')`,
         ref,
         u.teacher_id,
         role === "ADMIN",

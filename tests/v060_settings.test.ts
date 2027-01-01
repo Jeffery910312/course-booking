@@ -112,6 +112,8 @@ it("publishes only the public settings fields and enforces the anonymous read li
   const initial = await request({}, publicStudio);
   expect(initial).toMatchObject({
     studio_name: "日常教室",
+    logo_style: "BRAND",
+    logo_text: "",
     theme_preset: "FOREST",
     booking_cancel_hours_default: 12,
   });
@@ -211,13 +213,24 @@ it("validates all input before persisting, including an explicit null on a custo
   );
 });
 
+it("locks the official brand icon in both the API and PostgreSQL", async () => {
+  for (const patch of [{ logo_style: "MONOGRAM" }, { logo_text: "MG" }])
+    expect((await request(admin, studio, patch, 400)).error).toBe("INVALID");
+  for (const sql of [
+    "update studio_settings set logo_style='MONOGRAM' where id=1",
+    "update studio_settings set logo_text='MG' where id=1",
+  ])
+    await expect(pool.query(sql)).rejects.toMatchObject({
+      code: "23514",
+      constraint: "studio_logo_locked",
+    });
+});
+
 it("merges admin and system changes, normalizes hex and audits each write only once", async () => {
   const before = await request(admin, studio);
   const config = {
     studio_name: "  微光教室  ",
     studio_subtitle: "瑜伽與呼吸",
-    logo_style: "MONOGRAM",
-    logo_text: "MG",
     theme_preset: "PLUM",
     custom_primary_hex: " #ab10cf ",
     default_color_mode: "DARK",

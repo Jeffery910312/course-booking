@@ -20,7 +20,6 @@ const info = [
   ['studio_name','教室名稱',60], ['studio_subtitle','教室副標',120], ['contact_phone','聯絡電話',60],
   ['contact_address','教室地址',200], ['business_hours','營業時間',200], ['announcement_banner','公開頁歡迎公告',240],
 ] as const
-const logos = [['BRAND','原版標誌'],['LOTUS','花朵'],['SPARK','星光'],['STUDIO','教室'],['MONOGRAM','文字縮寫']] as const
 const colors = [['custom_primary_hex','自訂主色'],['custom_accent_hex','自訂輔色']] as const
 const loading = useAction(), saving = useAction(), publishing = useAction(), versions = useAction()
 type Template = { id:string; version:number; title:string; content:string; active:boolean; created_at:string; signed_count:number }
@@ -45,7 +44,7 @@ function load() {
 onMounted(load)
 function save() {
   return saving.run(async () => {
-    const payload = copy(draft)
+    const { logo_style, logo_text, ...payload } = copy(draft)
     if (payload.theme_preset === 'CUSTOM' && !validHex(payload.custom_primary_hex)) throw new Error('請輸入有效自訂主色（#RRGGBB）。')
     if ([payload.custom_primary_hex,payload.custom_accent_hex].some(value => value !== null && !validHex(value))) throw new Error('自訂色請使用 #RRGGBB。')
     payload.booking_cancel_hours_default = Number(payload.booking_cancel_hours_default)
@@ -70,8 +69,7 @@ function publish() {
       <fieldset class="stack settings-fields" :disabled="!edit || saving.busy.value">
         <div class="form-grid">
           <label v-for="[key,label,max] in info" :key="key">{{ label }}<input v-model="draft[key]" :maxlength="max" :required="key === 'studio_name'" /></label>
-          <label>標誌樣式<select v-model="draft.logo_style"><option v-for="[id,label] in logos" :key="id" :value="id">{{ label }}</option></select></label>
-          <label v-if="draft.logo_style === 'MONOGRAM'">縮寫文字<input v-model="draft.logo_text" maxlength="8" /></label>
+          <p class="quiet">教室官方圖標已鎖定，不可修改。</p>
           <label>免費取消預設（小時）<input v-model.number="draft.booking_cancel_hours_default" type="number" required min="0" max="720" step="1" /></label>
           <label>預設色彩模式<select v-model="draft.default_color_mode"><option value="AUTO">跟隨系統</option><option value="LIGHT">淺色</option><option value="DARK">深色</option></select></label>
           <label>圓角風格<select v-model="draft.border_radius_style"><option value="ROUNDED">溫潤圓角</option><option value="BALANCED">平衡現代</option><option value="SHARP">俐落商務</option></select></label>

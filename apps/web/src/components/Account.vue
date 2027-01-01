@@ -1,11 +1,13 @@
 <script setup lang="ts">
+import Avatar from './Avatar.vue'
 import { computed, onMounted, ref } from 'vue'
 import { useRoute, useRouter, RouterLink } from 'vue-router'
 import { LogOut } from 'lucide-vue-next'
 import { get, write } from '../api/client'
 import { inLine, liffToken } from '../lib/liff'
-import type { LineConfig, MyLineStatus } from '../api/types'
-import { logout, rolePaths, useAction, user } from '../lib/state'
+import { processAvatarFile } from '../lib/avatar'
+import type { User, LineConfig, MyLineStatus } from '../api/types'
+import { logout, refreshIdentity, rolePaths, useAction, user } from '../lib/state'
 import { dateTime, statusLabel } from '../lib/format'
 import WaiverCard from './WaiverCard.vue'
 import HealthProfile from './HealthProfile.vue'
@@ -19,6 +21,36 @@ const demoMode = import.meta.env.VITE_DEMO_MODE === 'true'
 const { busy, error, run } = useAction()
 const lineAction = useAction()
 const pwdAction = useAction()
+const profileAction = useAction()
+const realName = ref(user.value?.real_name ?? '')
+const nickname = ref(user.value?.nickname ?? '')
+const upload = ref<HTMLInputElement>()
+const labels = { DEFAULT: '預設頭像', CUSTOM: '自訂頭像', LINE: 'LINE 頭像' }
+const updating = computed(() => profileAction.busy.value || lineAction.busy.value)
+async function updateProfile(body: Record<string, unknown>) {
+  const { user: updated } = await write<{ user: User }>('/me/account', body, 'PATCH')
+  if (user.value?.id === updated.id) user.value = updated
+}
+function saveNames() {
+  return profileAction.run(async () => {
+    if (!realName.value.trim()) throw new Error('請填寫本名。')
+    await updateProfile({ real_name: realName.value.trim(), nickname: nickname.value.trim() })
+  }, '個人資料已儲存。')
+}
+function selectAvatar(mode: 'LINE' | 'DEFAULT') {
+  return profileAction.run(() => updateProfile({ avatar_mode: mode }), '已更新為' + labels[mode] + '。')
+}
+function uploadAvatar() {
+  const file = upload.value?.files?.[0]
+  if (!file || !upload.value) return
+  upload.value.value = ''
+  const id = user.value?.id
+  return profileAction.run(async () => {
+    const data = await processAvatarFile(file)
+    if (!id || user.value?.id !== id) return
+    await updateProfile({ avatar_mode: 'CUSTOM', avatar_data_url: data })
+  }, '已更新自訂頭像。')
+}
 const lineStatus = ref<MyLineStatus>()
 const confirmUnlink = ref(false)
 const confirmLogoutAll = ref(false)
@@ -41,25 +73,25 @@ const currentLineBanner = computed<{ tone: 'success' | 'error'; text: string } |
 
 const lineCallbackBanner = ref(currentLineBanner.value)
 
+async function syncLine() {
+  await refreshIdentity()
+  lineStatus.value = await get<MyLineStatus>('/me/line')
+}
+
 function loadLine() {
   return lineAction.run(async () => {
-    lineStatus.value = await get<MyLineStatus>('/me/line')
+    if (lineCallbackBanner.value?.tone === 'success') await syncLine()
+    else lineStatus.value = await get<MyLineStatus>('/me/line')
   })
 }
 
 function bindLine() {
   return lineAction.run(async () => {
-    if (demoMode) {
-      await write('/auth/line/liff', { id_token: 'demo-line-link', mode: 'link' })
-      lineStatus.value = await get<MyLineStatus>('/me/line')
-      lineAction.notice.value = '已完成 LINE 帳號綁定。'
-      return
-    }
-    const config = inLine() ? await get<LineConfig>('/auth/line/config').catch(() => undefined) : undefined
-    const token = await liffToken(config)
+    const config = !demoMode && inLine() ? await get<LineConfig>('/auth/line/config').catch(() => undefined) : undefined
+    const token = demoMode ? 'demo-line-link' : await liffToken(config)
     if (token) {
       await write('/auth/line/liff', { id_token: token, mode: 'link' })
-      lineStatus.value = await get<MyLineStatus>('/me/line')
+      await syncLine()
       lineAction.notice.value = '已完成 LINE 帳號綁定。'
       return
     }
@@ -75,7 +107,8 @@ function unlinkLine() {
   return lineAction.run(async () => {
     await write('/me/line', {}, 'DELETE')
     confirmUnlink.value = false
-    lineStatus.value = await get<MyLineStatus>('/me/line')
+    profileAction.notice.value = ''
+    await syncLine()
     lineAction.notice.value = '已解除 LINE 帳號綁定。'
   })
 }
@@ -118,6 +151,29 @@ onMounted(() => {
 
 <template>
   <header class="page-head"><h1>我的帳戶</h1></header>
+  <section v-if="user" class="panel stack narrow">
+    <h2>個人資料與頭像</h2>
+    <div class="profile-preview">
+      <Avatar :name="user.display_name || user.real_name || user.email" :src="user.avatar_url" size="lg" />
+      <div class="wrap"><h3>{{ user.real_name }}</h3><p>{{ user.nickname ? '暱稱：' + user.nickname : '尚未設定暱稱' }}</p><span class="badge">{{ labels[user.avatar_mode] }}</span></div>
+    </div>
+    <div class="actions">
+      <input ref="upload" class="avatar-file" hidden type="file" accept="image/png,image/jpeg,image/webp" aria-label="選擇頭像檔案" :disabled="updating" @change="uploadAvatar" />
+      <button class="secondary small" :disabled="updating" @click="upload?.click()">上傳自訂頭像</button>
+      <button class="secondary small" :disabled="updating || !user.line_linked || !user.line_picture_url || user.avatar_mode === 'LINE'" @click="selectAvatar('LINE')">沿用 LINE 頭像</button>
+      <button class="secondary small" :disabled="updating || user.avatar_mode === 'DEFAULT'" @click="selectAvatar('DEFAULT')">恢復預設頭像</button>
+    </div>
+    <small class="quiet">支援 PNG、JPEG、WebP，最大 10 MB。上傳時會自動裁切中央正方形。</small>
+    <small v-if="!user.line_linked" class="quiet">如要沿用 LINE 頭像，請先於下方綁定 LINE 帳號。</small>
+    <small v-else-if="!user.line_picture_url" class="quiet">LINE 未提供個人照片，請先於 LINE 設定頭像。</small>
+    <form class="stack" @submit.prevent="saveNames">
+      <label>本名（必填，管理端與老師點名一律顯示本名）<input v-model.trim="realName" required maxlength="120" autocomplete="name" :disabled="updating" /></label>
+      <label>暱稱（選填，前台招呼優先顯示）<input v-model.trim="nickname" maxlength="60" autocomplete="nickname" :disabled="updating" /></label>
+      <Feedback :busy="profileAction.busy.value" :error="profileAction.error.value" :notice="profileAction.notice.value" />
+      <div><button class="primary" type="submit" :disabled="updating">儲存個人資料</button></div>
+    </form>
+  </section>
+
   <section v-if="user" class="panel stack narrow">
     <div><span class="quiet">登入電子郵件</span><h2 class="wrap">{{ user.email }}</h2></div>
     <span class="quiet">{{ user.roles.length > 1 ? '切換角色視角' : '角色' }}</span>
@@ -164,7 +220,7 @@ onMounted(() => {
           v-if="!lineStatus.linked && (demoMode || lineStatus.login_enabled || (lineStatus.liff_enabled && inLine()))"
           type="button"
           class="line-btn"
-          :disabled="lineAction.busy.value"
+          :disabled="updating"
           @click="bindLine"
         >
           綁定 LINE 帳號
@@ -174,7 +230,7 @@ onMounted(() => {
           v-if="lineStatus.linked"
           type="button"
           class="danger"
-          :disabled="lineAction.busy.value"
+          :disabled="updating"
           @click="confirmUnlink = true"
         >
           解除 LINE 綁定
@@ -204,3 +260,10 @@ onMounted(() => {
     </div>
   </Modal>
 </template>
+
+<style scoped>
+.avatar-file { display:none; }
+.profile-preview { display:flex; align-items:center; gap:1.25rem; }
+.profile-preview > div { min-width:0; }
+.profile-preview p { margin:.25rem 0; color:var(--muted); }
+</style>

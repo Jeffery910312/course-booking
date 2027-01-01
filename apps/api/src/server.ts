@@ -304,6 +304,10 @@ async function insertSession(
 
 // Only expose known business codes. Database diagnostics stay internal.
 const businessCodes = new Set([
+  "INVALID_AVATAR_IMAGE",
+  "AVATAR_IMAGE_REQUIRED",
+  "LINE_NOT_LINKED",
+  "LINE_AVATAR_UNAVAILABLE",
   "PLAN_SOLD_OUT",
   "PLAN_STUDENT_LIMIT",
   "BOOKING_NOT_OPEN_YET",
@@ -322,8 +326,55 @@ const businessCodes = new Set([
   "EMAIL_EXISTS",
   "WAIVER_VERSION_MISMATCH",
 ]);
-const profile =
-  "select u.id,u.email,u.password_hash,u.credential_version,t.id teacher_id,d.id student_id,array(select r.code from user_roles ur join roles r on r.id=ur.role_id where ur.user_id=u.id) roles from users u left join teachers t on t.user_id=u.id left join students d on d.user_id=u.id ";
+const realName = `coalesce(nullif(btrim(u.real_name),''),nullif(btrim(d.name),''),
+  nullif(btrim(t.name),''),split_part(u.email,'@',1))`;
+const profile = `u.id,u.email,t.id teacher_id,d.id student_id,
+  array(select r.code from user_roles ur join roles r on r.id=ur.role_id where ur.user_id=u.id) roles,
+  ${realName} real_name,u.nickname,coalesce(nullif(btrim(u.nickname),''),${realName}) display_name,
+  u.avatar_mode,ei.id is not null line_linked,ei.picture_url line_picture_url,
+  case when u.avatar_mode='CUSTOM' then u.avatar_data_url
+       when u.avatar_mode='LINE' and ei.picture_url ~ '^https://' then ei.picture_url end avatar_url
+  from users u left join teachers t on t.user_id=u.id left join students d on d.user_id=u.id
+  left join external_identities ei on ei.user_id=u.id and ei.provider='LINE'`;
+const getProfile = (s: Sql, userId: string) =>
+  s.one(`select ${profile} where u.id=$1`, userId);
+const sessionProfile = `select a.csrf,u.password_hash,u.credential_version,${profile}
+  join auth_sessions a on a.user_id=u.id
+  where a.token_hash=$1 and a.expires_at>now() and u.status='ACTIVE'`;
+
+const accountName = z.string().trim().min(1).max(120);
+const nickname = z.string().trim().max(60);
+const accountPatch = z
+  .strictObject({
+    real_name: accountName.optional(),
+    nickname: nickname.optional(),
+    avatar_mode: z.enum(["DEFAULT", "CUSTOM", "LINE"]).optional(),
+    avatar_data_url: z
+      .string()
+      .max(200000, "INVALID_AVATAR_IMAGE")
+      .nullable()
+      .optional(),
+  })
+  .refine((b) => Object.keys(b).length > 0);
+
+function validateAvatarDataUrl(dataUrl: string) {
+  const match = /^data:image\/(png|jpeg|webp);base64,([A-Za-z0-9+/=]+)$/.exec(
+    dataUrl,
+  );
+  if (!match) fail("INVALID", 400, "INVALID_AVATAR_IMAGE");
+  const [, type, encoded] = match;
+  const buf = Buffer.from(encoded, "base64");
+  const validHeader =
+    (type === "png" &&
+      buf.subarray(0, 8).equals(Buffer.from("89504e470d0a1a0a", "hex"))) ||
+    (type === "jpeg" &&
+      buf.subarray(0, 3).equals(Buffer.from("ffd8ff", "hex"))) ||
+    (type === "webp" &&
+      buf.subarray(0, 4).equals(Buffer.from("RIFF")) &&
+      buf.subarray(8, 12).equals(Buffer.from("WEBP")));
+  if (!validHeader || buf.length > 131072 || buf.toString("base64") !== encoded)
+    fail("INVALID", 400, "INVALID_AVATAR_IMAGE");
+}
 export async function build() {
   const trustProxy = process.env.TRUST_PROXY === "false" ? false : "loopback";
   const app = Fastify({
@@ -378,6 +429,14 @@ export async function build() {
     return payload;
   });
   app.setErrorHandler((err: any, req, reply) => {
+    if (
+      err instanceof z.ZodError &&
+      err.issues.some((i) => i.message === "INVALID_AVATAR_IMAGE")
+    )
+      return reply.code(400).send({
+        error: "INVALID_AVATAR_IMAGE",
+        message: "INVALID_AVATAR_IMAGE",
+      });
     if (err instanceof Failure)
       return reply.code(err.status).send({
         error: businessCodes.has(err.message) ? err.message : err.code,
@@ -385,7 +444,8 @@ export async function build() {
       });
     if (
       err instanceof z.ZodError ||
-      (err.code === "23514" && err.constraint === "sessions_booking_window_order") ||
+      (err.code === "23514" &&
+        err.constraint === "sessions_booking_window_order") ||
       err?.code?.startsWith?.("22") ||
       err instanceof RangeError ||
       err.code?.startsWith?.("CSV_")
@@ -513,11 +573,7 @@ export async function build() {
           async (s) => {
             const record = anon
               ? {}
-              : await s.maybe(
-                  profile.replace("select u.id", "select a.csrf,u.id") +
-                    " join auth_sessions a on a.user_id=u.id where a.token_hash=$1 and a.expires_at>now() and u.status='ACTIVE'",
-                  digest(r.cookies.sid || ""),
-                );
+              : await s.maybe(sessionProfile, digest(r.cookies.sid || ""));
             if (!record) fail("UNAUTHORIZED", 401);
             const { csrf, password_hash, credential_version, ...u } = record;
             const waive =
@@ -548,7 +604,11 @@ export async function build() {
               write &&
               !anon &&
               !(await s.maybe(
-                "select from users u join auth_sessions a on a.user_id=u.id where u.id=$1 and u.status='ACTIVE' and u.credential_version=$2 and a.token_hash=$3 and a.expires_at>clock_timestamp() for share of u",
+                "select from users u join auth_sessions a on a.user_id=u.id where u.id=$1 and u.status='ACTIVE' and u.credential_version=$2 and a.token_hash=$3 and a.expires_at>clock_timestamp()" +
+                  (path === "/me/account" ||
+                  (method === "DELETE" && path === "/me/line")
+                    ? " for update of u"
+                    : " for share of u"),
                 u.id,
                 credential_version,
                 digest(r.cookies.sid || ""),
@@ -681,7 +741,8 @@ export async function build() {
   const registration = z.strictObject({
     email,
     password,
-    name: str,
+    name: accountName,
+    nickname: nickname.optional(),
     phone: contact,
     health_note: z.string().trim().max(4000).optional(),
     emergency_contact_name: contact,
@@ -712,11 +773,13 @@ export async function build() {
           "WAIVER_VERSION_MISMATCH",
         );
         const account = await s.maybe(
-          `insert into users(email,password_hash,phone,status) values($1,$2,$3,'ACTIVE')
+          `insert into users(email,password_hash,phone,status,real_name,nickname) values($1,$2,$3,'ACTIVE',$4,$5)
           on conflict(email) do nothing returning id,email`,
           b.email,
           passwordHash,
           b.phone || null,
+          b.name,
+          b.nickname ?? "",
         );
         if (!account) fail("CONFLICT", 409, "EMAIL_EXISTS");
         await s.one(
@@ -744,14 +807,8 @@ export async function build() {
             waiver_version: current.version,
           },
         });
-        const user = {
-          ...account,
-          student_id: student.id,
-          teacher_id: null,
-          roles: ["STUDENT"],
-        };
         return {
-          user,
+          user: await getProfile(s, account.id),
           student,
           waiver,
           waiver_version: current.version,
@@ -791,7 +848,10 @@ export async function build() {
       // Step 1: read-only lookup outside write transaction
       const row = await tx(
         (s) =>
-          s.maybe(profile + " where u.email=$1 and u.status='ACTIVE'", b.email),
+          s.maybe(
+            "select id,password_hash,credential_version from users where email=$1 and status='ACTIVE'",
+            b.email,
+          ),
         false,
       );
 
@@ -813,21 +873,20 @@ export async function build() {
       }
 
       clearLoginFailure(b.email);
-      const { password_hash: _, credential_version, ...user } = row;
       const sid = token(),
         csrfToken = token();
-      await tx(async (s) => {
+      const user = await tx(async (s) => {
         if (
           !(await s.maybe(
             "select from users where id=$1 and status='ACTIVE' and credential_version=$2 for share",
-            user.id,
-            credential_version,
+            row.id,
+            row.credential_version,
           ))
         )
           fail("UNAUTHORIZED", 401);
-        await insertSession(s, user.id, sid, csrfToken);
+        await insertSession(s, row.id, sid, csrfToken);
         await s.insert("audit_logs", {
-          actor_id: user.id,
+          actor_id: row.id,
           action: "POST /auth/login",
           ip: clientIp(r),
           epoch: epoch(),
@@ -836,6 +895,7 @@ export async function build() {
             request_hash: digest(json(["POST", r.url, { email: b.email }])),
           },
         });
+        return getProfile(s, row.id);
       }, true);
 
       reply.setCookie("sid", sid, { ...cookieOpts, maxAge: 43200 });
@@ -852,6 +912,53 @@ export async function build() {
       )
     ).csrf,
   }));
+
+  route("PATCH", "/me/account", "ANY", accountPatch, async ({ s, u }, b) => {
+    const old = await s.one(
+      "select real_name,nickname,avatar_mode,avatar_data_url from users where id=$1 for update",
+      u.id,
+    );
+    if (b.avatar_data_url != null) validateAvatarDataUrl(b.avatar_data_url);
+    const nextMode =
+      b.avatar_mode ?? (b.avatar_data_url != null ? "CUSTOM" : old.avatar_mode);
+    const nextData =
+      b.avatar_data_url === undefined ? old.avatar_data_url : b.avatar_data_url;
+    if (nextMode === "CUSTOM" && !nextData)
+      fail("INVALID", 400, "AVATAR_IMAGE_REQUIRED");
+    if (nextMode === "LINE") {
+      const linked = await s.maybe(
+        "select picture_url from external_identities where user_id=$1 and provider='LINE' for share",
+        u.id,
+      );
+      if (!linked) fail("CONFLICT", 409, "LINE_NOT_LINKED");
+      if (
+        !linked.picture_url?.startsWith("https://") ||
+        !URL.canParse(linked.picture_url)
+      )
+        fail("CONFLICT", 409, "LINE_AVATAR_UNAVAILABLE");
+    }
+    await s.rows(
+      "update users set real_name=$2,nickname=$3,avatar_mode=$4,avatar_data_url=$5 where id=$1",
+      u.id,
+      b.real_name ?? old.real_name,
+      b.nickname ?? old.nickname,
+      nextMode,
+      nextData,
+    );
+    if (b.real_name !== undefined) {
+      await s.rows(
+        "update students set name=$2 where user_id=$1",
+        u.id,
+        b.real_name,
+      );
+      await s.rows(
+        "update teachers set name=$2 where user_id=$1",
+        u.id,
+        b.real_name,
+      );
+    }
+    return { user: await getProfile(s, u.id) };
+  });
 
   const changePasswordBody = z.strictObject({
     current_password: z.string().min(1).max(256),
@@ -873,11 +980,7 @@ export async function build() {
       );
 
       const pre = await tx(async (s) => {
-        const rec = await s.maybe(
-          profile.replace("select u.id", "select a.csrf,u.id") +
-            " join auth_sessions a on a.user_id=u.id where a.token_hash=$1 and a.expires_at>now() and u.status='ACTIVE'",
-          sidHash,
-        );
+        const rec = await s.maybe(sessionProfile, sidHash);
         if (!rec) fail("UNAUTHORIZED", 401);
         if (rec.csrf !== r.headers["x-csrf-token"]) fail("CSRF", 403);
         const prev = await s.maybe(
@@ -1158,7 +1261,7 @@ export async function build() {
     refunds,
   ])
     register(route);
-  line(route, app, canManage);
+  line(route, app, canManage, getProfile);
   const root = fileURLToPath(new URL("../../web/dist/", import.meta.url));
   if (existsSync(root + "index.html")) {
     await app.register(spa, { root });
