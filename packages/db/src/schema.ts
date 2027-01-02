@@ -323,6 +323,7 @@ export const orders = pgTable("orders", {
  session_ids_snapshot: uuid("session_ids_snapshot").array(),
  expected_points_snapshot:bigint("expected_points_snapshot",{mode:"bigint"}),
  hold_expires_at:timestamp("hold_expires_at",{withTimezone:true,precision:3}),
+ payment_due_at:timestamp("payment_due_at",{withTimezone:true}),
  cancelled_at:timestamp("cancelled_at",{withTimezone:true,precision:3}),
  cancel_reason:text("cancel_reason"),
  subtotal_minor:bigint("subtotal_minor",{mode:"bigint"}).notNull(),
@@ -831,6 +832,9 @@ export const cohorts = pgTable("cohorts", {
   room_id: uuid("room_id"),
   capacity: integer("capacity").notNull(),
   min_students: integer("min_students").notNull().default(0),
+  max_leave_count: integer("max_leave_count").notNull().default(0),
+  makeup_valid_days: integer("makeup_valid_days").notNull().default(30),
+  makeup_category: text("makeup_category"),
   pricing_mode: text("pricing_mode").notNull().default("HYBRID"),
   total_points: bigint("total_points", { mode: "bigint" }).notNull(),
   direct_price_minor: bigint("direct_price_minor", { mode: "bigint" }),
@@ -1002,4 +1006,72 @@ export const studio_settings = pgTable("studio_settings", {
     .notNull()
     .defaultNow(),
   updated_by: uuid("updated_by").references(() => users.id),
+});
+
+export const receipt_sequences = pgTable("receipt_sequences", {
+  period_ym: text("period_ym").primaryKey(),
+  last_seq: integer("last_seq").notNull().default(0),
+});
+export const order_receipts = pgTable("order_receipts", {
+  id: uuid("id").defaultRandom().primaryKey(),
+  created_at: timestamp("created_at", { withTimezone: true, precision: 3 })
+    .notNull()
+    .defaultNow(),
+  receipt_no: text("receipt_no").notNull(),
+  order_id: uuid("order_id").notNull(),
+  payment_id: uuid("payment_id").notNull(),
+  issued_at: timestamp("issued_at", { withTimezone: true, precision: 3 }).notNull(),
+  buyer_title: text("buyer_title").notNull().default(""),
+  buyer_tax_id: text("buyer_tax_id").notNull().default(""),
+  studio_snapshot: jsonb("studio_snapshot").notNull(),
+  student_snapshot: jsonb("student_snapshot").notNull(),
+  order_snapshot: jsonb("order_snapshot").notNull(),
+  payment_snapshot: jsonb("payment_snapshot").notNull(),
+  reprint_count: integer("reprint_count").notNull().default(0),
+});
+export const password_reset_tokens = pgTable("password_reset_tokens", {
+  id: uuid("id").defaultRandom().primaryKey(),
+  created_at: timestamp("created_at", { withTimezone: true, precision: 3 })
+    .notNull()
+    .defaultNow(),
+  user_id: uuid("user_id").notNull(),
+  token_hash: text("token_hash").notNull(),
+  expires_at: timestamp("expires_at", { withTimezone: true, precision: 3 }).notNull(),
+  used_at: timestamp("used_at", { withTimezone: true, precision: 3 }),
+  requested_ip: text("requested_ip").notNull().default(""),
+});
+export const cohort_leave_requests = pgTable("cohort_leave_requests", {
+  id: uuid("id").defaultRandom().primaryKey(),
+  created_at: timestamp("created_at", { withTimezone: true, precision: 3 })
+    .notNull()
+    .defaultNow(),
+  cohort_id: uuid("cohort_id").notNull(),
+  cohort_enrollment_id: uuid("cohort_enrollment_id").notNull(),
+  booking_id: uuid("booking_id").notNull(),
+  student_id: uuid("student_id").notNull(),
+  source_card_id: uuid("source_card_id"),
+  points_released: bigint("points_released", { mode: "bigint" }).notNull(),
+  value_released_minor: bigint("value_released_minor", { mode: "bigint" }).notNull(),
+  makeup_category: text("makeup_category"),
+  makeup_expires_at: timestamp("makeup_expires_at", { withTimezone: true }).notNull(),
+  status: text("status").notNull().default("APPROVED"),
+  makeup_booking_id: uuid("makeup_booking_id"),
+  redeemed_at: timestamp("redeemed_at", { withTimezone: true, precision: 3 }),
+  reason: text("reason").notNull().default(""),
+  requested_by: uuid("requested_by").notNull(),
+});
+export const substitute_requests = pgTable("substitute_requests", {
+  id: uuid("id").defaultRandom().primaryKey(),
+  created_at: timestamp("created_at", { withTimezone: true, precision: 3 })
+    .notNull()
+    .defaultNow(),
+  session_id: uuid("session_id").notNull(),
+  requester_teacher_id: uuid("requester_teacher_id").notNull(),
+  proposed_teacher_id: uuid("proposed_teacher_id"),
+  assigned_teacher_id: uuid("assigned_teacher_id"),
+  status: text("status").notNull().default("PENDING"),
+  reason: text("reason").notNull(),
+  reviewer_id: uuid("reviewer_id"),
+  review_note: text("review_note").notNull().default(""),
+  reviewed_at: timestamp("reviewed_at", { withTimezone: true, precision: 3 }),
 });

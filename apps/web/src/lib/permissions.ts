@@ -3,7 +3,7 @@ export const roleCodes = [...managementRoles, 'TEACHER', 'STUDENT'] as const
 export type WebRole = typeof roleCodes[number] | 'KIOSK'
 
 export const isAdmin = (roles: readonly string[] = []) => managementRoles.some(role => roles.includes(role))
-const operations = new Set('courses analytics checkin teacher-courses bookings waitlist dependents rooms sessions session-series cohorts special-classes students teachers availability time-offs price-rules announcements claims notifications'.split(' '))
+const operations = new Set('courses analytics checkin teacher-courses bookings waitlist dependents rooms sessions substitute-requests cohort-leaves session-series cohorts special-classes students teachers availability time-offs price-rules announcements claims notifications'.split(' '))
 const financial = new Set('pay-rules payroll-runs payroll-statements accounting accounting-periods erp analytics reconciliation-runs refunds bank orders cards card-plans coupons ledger'.split(' '))
 const system = new Set('users notifications claims audit-logs parallel migrations line settings waiver-templates'.split(' '))
 export function canManage(roles: readonly string[], path: string, write = false, waive = false) {

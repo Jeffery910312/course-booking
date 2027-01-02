@@ -7,6 +7,7 @@ import QRCode from 'qrcode'
 import type { OrderPreviewDTO } from '@booking/shared'
 import { get, RequestError, write } from '../api/client'
 import type { Booking, Card, CardPlan, Cohort, CohortEnrollPreview, Instructor, LedgerEntry, MyCohortEnrollment, Order, Preview, Room, Session, SpecialClass, Waitlist } from '../api/types'
+import CohortLeaves from '../components/CohortLeaves.vue'
 import BookingWindowNotice from '../components/BookingWindowNotice.vue'
 import PlanLimitBadges from '../components/PlanLimitBadges.vue'
 import { bookingState, useBookingClock } from '../lib/bookingWindow'
@@ -121,8 +122,8 @@ const visibleSessions = computed(() => {
     .map(session => ({ ...session, room_name: roomName(session, rooms.value), teacher_name: teacherName(session) }))
     .sort((a, b) => Date.parse(a.starts_at) - Date.parse(b.starts_at))
 })
-function sessionName(id: string, item?: Pick<Booking, 'special_title' | 'course_name'>) {
-  return item?.special_title || item?.course_name || sessionMap.value.get(id)?.special_title || sessionMap.value.get(id)?.name || '場次 #' + shortId(id)
+function sessionName(id: string, item?: Pick<Booking, 'special_title' | 'course_name' | 'cohort_name'>) {
+  return item?.special_title || item?.cohort_name || item?.course_name || sessionMap.value.get(id)?.special_title || sessionMap.value.get(id)?.name || '場次 #' + shortId(id)
 }
 
 function eventFor(item: Booking): CalendarEvent {
@@ -259,9 +260,31 @@ function join(session: Session) {
     await refresh()
   })
 }
+const late = ref(false)
+const leaveTarget = ref<Booking>()
+const leaveReason = ref('')
+const leavesRevision = ref(0)
+function requestLeave(item: Booking) {
+  return run(async () => {
+    await write('/bookings/' + item.id + '/cohort-leave', { reason: leaveReason.value.trim() })
+    leaveTarget.value = undefined
+    leavesRevision.value++
+    notice.value = '請假成功，請至我的補課權益選擇場次。'
+    await refresh()
+  })
+}
 function cancel(item: Booking) {
   return run(async () => {
-    const result = await write<Booking>('/bookings/' + item.id + '/cancel')
+    let result: Booking
+    try {
+      result = await write<Booking>('/bookings/' + item.id + '/cancel', { accept_late_cancel: late.value })
+    } catch (cause) {
+      if (cause instanceof RequestError && cause.code === 'LATE_CANCEL_CONFIRM_REQUIRED') {
+        late.value = true
+        return
+      }
+      throw cause
+    }
     cancelBooking.value = undefined
     notice.value = result.status === 'LATE_CANCEL' ? '已逾期取消，點數已核銷。' : '已取消，點數已退回原課卡。'
     await refresh()
@@ -277,6 +300,23 @@ function viewLedger(card: Card) {
   chosenCard.value = card
   ledger.value = []
   return ledgerLoad.load(() => get<LedgerEntry[]>('/me/cards/' + card.id + '/ledger'), rows => { ledger.value = rows })
+}
+function pending(order: Order) {
+  return ['PENDING_PAYMENT', 'PENDING_REVIEW'].includes(order.status)
+}
+function deadline(order: Order) {
+  const due = order.hold_expires_at || order.payment_due_at
+  if (!due || !pending(order)) return ''
+  const remaining = Math.ceil((Date.parse(due) - bookingNow.value) / 1000)
+  const countdown = remaining > 0 ? '剩 ' + Math.floor(remaining / 3600) + ' 小時 ' + Math.floor(remaining % 3600 / 60) + ' 分 ' + remaining % 60 + ' 秒' : '已到期，請洽櫃檯確認'
+  return (order.hold_expires_at ? '名額保留至 ' : '付款截止 ') + dateTime(due) + ' · ' + countdown
+}
+function reopen(order: Order) {
+  return run(async () => {
+    const payment = await get<Partial<Order>>('/me/orders/' + order.id + '/payment-info')
+    Object.assign(order, payment)
+    await showCheckout(order)
+  })
 }
 async function showCheckout(order: Order) {
   checkout.value = order
@@ -525,11 +565,13 @@ function cancelMyOrder(order: Order) {
         <button type="button" :class="{ active: bookingTab === 'waiting' }" @click="bookingTab = 'waiting'">候補中</button>
         <button type="button" :class="{ active: bookingTab === 'history' }" @click="bookingTab = 'history'">歷史紀錄</button>
       </div>
+      <CohortLeaves :key="leavesRevision" :sessions="sessions" :bookings="bookings" @changed="refresh" />
       <section v-if="bookingTab !== 'waiting'" class="panel stack"><h2>{{ bookingTab === 'upcoming' ? '即將上課' : '歷史預約' }}</h2>
         <Empty v-if="!(bookingTab === 'upcoming' ? upcoming : history).length && !load.busy.value" text="沒有預約紀錄" />
         <article v-for="item in bookingTab === 'upcoming' ? upcoming : history" :key="item.id" class="session-row">
-          <CalendarDays :size="21" /><div><h3>{{ sessionName(item.session_id, item) }}</h3><p>{{ dateTime(item.starts_at) }}<template v-if="item.room_name"> · {{ item.room_name }}</template> · {{ points(item.points_charged) }}</p><small>免費取消至 {{ dateTime(item.free_cancel_until) }}</small></div>
-          <div class="row-end"><Badge :value="item.status" /><button v-if="item.status === 'CONFIRMED' && Date.parse(item.ends_at) > Date.now()" class="primary small" @click="checkinBooking = item">現場報到 QR</button><button v-if="bookingTab === 'upcoming' && Date.parse(item.starts_at) > Date.now()" class="secondary small" :disabled="busy" @click="cancelBooking = item; error = ''">取消預約</button></div>
+          <CalendarDays :size="21" /><div><h3>{{ sessionName(item.session_id, item) }}</h3><p>{{ dateTime(item.starts_at) }}<template v-if="item.room_name"> · {{ item.room_name }}</template> · {{ points(item.points_charged) }}</p><small>{{ item.cohort_name && !item.can_cancel ? '期班請假期限' : '免費取消至' }} {{ dateTime(item.free_cancel_until) }}</small></div>
+          <div class="row-end"><Badge :value="item.status" /><button v-if="item.status === 'CONFIRMED' && Date.parse(item.ends_at) > Date.now()" class="primary small" @click="checkinBooking = item">現場報到 QR</button><button v-if="item.can_cancel && Date.parse(item.starts_at) > bookingNow" class="secondary small" :disabled="busy" @click="late = Date.now() > Date.parse(item.free_cancel_until); cancelBooking = item; error = ''">取消預約</button>
+            <button v-if="item.can_request_leave && Date.parse(item.free_cancel_until) >= bookingNow" class="secondary small" :disabled="busy" @click="leaveTarget = item; leaveReason = ''; error = ''">申請期班請假</button></div>
           <CalendarExport v-if="bookingTab === 'upcoming'" class="booking-calendar" :event="eventFor(item)" />
         </article>
       </section>
@@ -569,12 +611,14 @@ function cancelMyOrder(order: Order) {
           <Empty v-if="!orders.length && !load.busy.value" text="目前沒有訂單" />
           <article v-for="order in orders" :key="order.id" class="session-row">
             <CreditCard :size="21" /><div><h3>{{ order.plan_name || ('訂單 #' + shortId(order.id)) }}</h3><p>應付金額 {{ money(order.total_minor) }} · 實收金額 {{ order.paid_amount_minor == null ? '—' : money(order.paid_amount_minor) }}</p>
+              <p v-if="order.receipt_no">{{ order.receipt_no }}</p>
+              <p v-if="deadline(order)" class="badge warning">{{ deadline(order) }}</p>
               <p>{{ paymentLabel(order) }} · {{ dateTime(order.created_at) }}</p>
               <span v-if="order.needs_refund_review" class="badge warning">待退費審查，請洽櫃檯</span><p v-if="order.coupon_code">原價 {{ money(order.subtotal_minor) }} · 折抵 {{ money(-BigInt(order.discount_minor)) }} · {{ order.coupon_code }}</p><small v-if="order.last5">末五碼 {{ order.last5 }} · {{ dateTime(order.transfer_at) }}</small></div>
             <div class="row-end"><Badge :value="order.status" />
               <div class="actions">
                 <button v-if="order.status === 'FULFILLED'" class="secondary small" @click="receiptId = order.id">收據</button>
-                <button v-if="order.status === 'PENDING_PAYMENT' && order.bank_account_id" class="secondary small" @click="order.twqr ? showCheckout(order) : report(order)">{{ order.twqr ? '查看付款資訊' : '回報轉帳' }}</button>
+                <button v-if="pending(order)" :disabled="busy" class="secondary small" @click="reopen(order)">查看轉帳 QR</button>
                 <button v-if="!order.needs_refund_review && order.status === 'PENDING_PAYMENT'" class="danger small" :disabled="busy" @click="cancelOrderTarget = order; error = ''">取消未付訂單</button>
               </div>
             </div>
@@ -617,11 +661,17 @@ function cancelMyOrder(order: Order) {
       <div class="actions end"><button class="secondary" :disabled="busy" @click="preview = undefined">返回</button><button class="primary" :disabled="busy || (selectedSession && bookingState(selectedSession, bookingNow) !== 'open')" @click="book">確認預約</button></div>
     </Modal>
 
+    <Modal v-if="leaveTarget" title="申請期班請假" :locked="busy" @close="leaveTarget = undefined">
+      <p>{{ sessionName(leaveTarget.session_id,leaveTarget) }} · {{ dateTime(leaveTarget.starts_at) }}</p>
+      <p>請假將釋出原座位並退回點數，使用一次請假額度。補課需於期限內另行預約。</p>
+      <label>事由（選填）<textarea v-model="leaveReason" maxlength="500"></textarea></label>
+      <Feedback :error="error" /><button class="primary" :disabled="busy" @click="requestLeave(leaveTarget)">確認請假</button>
+    </Modal>
     <Modal v-if="cancelBooking" title="取消預約" :locked="busy" @close="cancelBooking = undefined">
       <p>{{ sessionName(cancelBooking.session_id) }} · {{ dateTime(cancelBooking.starts_at) }}</p>
-      <p v-if="Date.now() > Date.parse(cancelBooking.free_cancel_until)" class="message warning">已超過免費取消時間，取消後點數將立即核銷。</p>
+      <p v-if="late" class="message warning">已超過免費取消期限，繼續取消將依規定扣點。</p>
       <p v-else>免費取消至 {{ dateTime(cancelBooking.free_cancel_until) }}。期限內取消，點數退回原課卡。</p>
-      <Feedback :busy="busy" :error="error" /><div class="actions end"><button class="secondary" :disabled="busy" @click="cancelBooking = undefined">保留預約</button><button class="danger" :disabled="busy" @click="cancel(cancelBooking)">確認取消</button></div>
+      <Feedback :busy="busy" :error="error" /><div class="actions end"><button class="secondary" :disabled="busy" @click="cancelBooking = undefined">保留預約</button><button class="danger" :disabled="busy" @click="cancel(cancelBooking)">{{ late ? '同意扣點並取消' : '確認取消' }}</button></div>
     </Modal>
 
     <Modal v-if="chosenCard" title="不可變點數流水" @close="closeLedger">
@@ -649,15 +699,18 @@ function cancelMyOrder(order: Order) {
     <Modal v-if="checkout" title="訂單付款資訊" @close="checkout = undefined">
       <p>訂單 #{{ shortId(checkout.id) }} · 應付 <strong>{{ money(checkout.total_minor) }}</strong></p>
       <p v-if="checkout.coupon_code">原價 {{ money(checkout.subtotal_minor) }} · 折抵 {{ money(-BigInt(checkout.discount_minor)) }} · {{ checkout.coupon_code }}</p>
+      <p v-if="deadline(checkout)" class="badge warning">{{ deadline(checkout) }}</p>
+      <p v-if="checkout.status === 'PENDING_REVIEW'" class="message warning">轉帳審核中，請勿重複付款。</p>
+      <p v-if="checkout.bank_account">原收款帳號（{{ checkout.bank_code }}）{{ checkout.bank_account }}</p>
       <template v-if="checkout.twqr">
         <p v-if="demo" class="message warning">示範 TWQR 採用虛構收款帳號。請勿轉帳，可直接回報示範末五碼。</p>
         <img v-if="qr" class="qr-code" :src="qr" alt="TWQR 轉帳 QR Code" width="276" height="276" />
         <p v-if="qrIssue" class="message warning">{{ qrIssue }}</p>
         <p v-if="!demo" class="quiet">請用銀行 App 掃描 TWQR，核對帳號及應付金額。銀行可能收取跨行手續費。</p>
         <details><summary>查看原始 TWQR</summary><code class="wrap">{{ checkout.twqr }}</code></details>
-        <div class="actions end"><button class="primary" @click="report(checkout)">已轉帳，回報末五碼</button></div>
+        <div class="actions end"><button v-if="checkout.status === 'PENDING_PAYMENT'" class="primary" @click="report(checkout)">已轉帳，回報末五碼</button></div>
       </template>
-      <p v-else>請持訂單編號至櫃檯以現金付款。課卡會在櫃檯核帳後開通。</p>
+      <p v-else>此訂單無可用轉帳碼，請持訂單編號洽櫃檯確認付款方式。</p>
     </Modal>
 
     <Modal v-if="cohortPreview && selectedCohort" :title="'確認期班報名 — ' + selectedCohort.name" :locked="busy" @close="cohortPreview = undefined; selectedCohort = undefined">

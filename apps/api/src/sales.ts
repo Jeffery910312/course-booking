@@ -21,6 +21,7 @@ import {
   type Sql,
 } from "./core.ts";
 import { validity } from "./cards.ts";
+import { promoteReleasedSeats } from "./refunds.ts";
 import { enqueueNotification } from "./line.ts";
 import { fulfillCohortOrder, fulfillSpecialSessionOrder } from "./cohorts.ts";
 export const csv = z.strictObject({
@@ -117,20 +118,26 @@ async function cancelOrder(c: Ctx, admin: boolean, reason: string) {
     "ORDER_NOT_CANCELLABLE",
   );
   c.before = old;
-  return finishCancellation(s, ref, reason);
+  return finishCancellation(c, reason);
 }
 
 // Caller has locked the order and validated the requested disposition.
-async function finishCancellation(s: Sql, ref: string, reason: string) {
+async function finishCancellation(c: Ctx, reason: string) {
+  const { s, ref } = c;
   const o = await s.one(
     "update orders set status='CANCELLED',needs_refund_review=false,cancelled_at=clock_timestamp(),cancel_reason=$2 where id=$1 returning *",
     ref,
     reason,
   );
-  await s.rows(
-    "update order_seat_holds set status='RELEASED' where order_id=$1 and status='ACTIVE'",
+  const released = await s.rows(
+    "update order_seat_holds set status='RELEASED' where order_id=$1 and status='ACTIVE' returning session_id",
     ref,
   );
+  if (released.length)
+    await promoteReleasedSeats(
+      c,
+      released.map((h) => h.session_id),
+    );
   if (o.coupon_id)
     await s.rows(
       `insert into coupon_releases(redemption_id,order_id,coupon_id,student_id,reason)
@@ -258,6 +265,7 @@ async function settle(
       card.id,
     );
   }
+  await issueReceipt(s, order);
   await enqueueNotification(s, {
     user_id: o.user_id,
     event_type: "ORDER_FULFILLED",
@@ -365,6 +373,7 @@ async function createOrder(c: Ctx, b: z.infer<typeof orderInput>) {
     coupon_code: coupon?.code,
     coupon_snapshot: coupon,
     bank_account_id: a?.key,
+    payment_due_at: new Date(Date.now() + 24 * 3600000),
   });
   await s.insert("order_items", {
     order_id: o.id,
@@ -389,80 +398,73 @@ async function forStudent(c: Ctx, student: string) {
   return { ...c, u: { ...c.u, student_id: target.id } };
 }
 
-async function loadReceipt(s: Sql, orderId: string, studentId?: string) {
-  const order = await s.one(
-    `select o.*, i.id item_id, i.plan_snapshot, st.name student_name,
-            st.member_no, u.email student_email, u.phone student_phone
-       from orders o
-       join order_items i on i.order_id=o.id
-       join students st on st.id=o.student_id
-       join users u on u.id=st.user_id
-      where o.id=$1 and ($2::uuid is null or o.student_id=$2)`,
+// Match the backfill in 023.sql. Allocate the monthly number in the payment
+// transaction so a failed fulfillment also rolls back the sequence increment.
+async function issueReceipt(s: Sql, orderId: string) {
+  await s.one(
+    `insert into order_receipts(receipt_no,order_id,payment_id,issued_at,
+       studio_snapshot,student_snapshot,order_snapshot,payment_snapshot)
+     select next_receipt_no(p.created_at),o.id,p.id,p.created_at,
+       jsonb_build_object('studio_name',ss.studio_name,'studio_subtitle',ss.studio_subtitle,
+         'contact_phone',ss.contact_phone,'contact_address',ss.contact_address,'business_hours',ss.business_hours),
+       jsonb_build_object('id',st.id,'name',st.name,'member_no',st.member_no,'email',u.email,'phone',u.phone),
+       jsonb_build_object('id',o.id,'created_at',o.created_at,'status',o.status,
+         'plan_name',coalesce(i.plan_snapshot->>'name',''),'plan_kind',coalesce(i.plan_snapshot->>'plan_kind','GENERAL'),
+         'subtotal_minor',o.subtotal_minor::text,'discount_minor',o.discount_minor::text,
+         'total_minor',o.total_minor::text,'coupon_code',o.coupon_code,
+         'cohort_id',o.cohort_id,'special_session_id',o.special_session_id),
+       jsonb_build_object('id',p.id,'method',p.method,'amount_minor',p.amount_minor::text,
+         'reference',p.reference,'paid_at',p.created_at::timestamptz(3),'last5',o.last5)
+     from orders o join payments p on p.order_id=o.id join order_items i on i.order_id=o.id
+     join students st on st.id=o.student_id join users u on u.id=st.user_id
+     join studio_settings ss on ss.id=1
+     where o.id=$1 and o.status='FULFILLED' returning id`,
+    orderId,
+  );
+}
+
+async function visibleOrder(s: Sql, orderId: string, studentId?: string) {
+  return s.one(
+    `select id,status,total_minor,bank_account_id,hold_expires_at,payment_due_at,last5,transfer_at
+       from orders where id=$1 and ($2::uuid is null or student_id=$2)`,
     orderId,
     studentId ?? null,
   );
-  if (order.status !== "FULFILLED") {
-    const code = "ORDER_NOT_FULFILLED";
-    throw Object.assign(new Failure(409, "CONFLICT", code), { code });
-  }
+}
 
+async function loadReceipt(s: Sql, orderId: string, studentId?: string) {
+  const order = await visibleOrder(s, orderId, studentId);
+  ensure(order.status === "FULFILLED", "ORDER_NOT_FULFILLED");
   const row = await s.one(
-    `select p.id payment_id, p.method, p.amount_minor, p.reference,
-            p.created_at paid_at, c.id card_id, c.status card_status,
-            c.original_points, c.balance_points, c.valid_from, c.expires_at,
-            c.activate_by, st.studio_name, st.studio_subtitle, st.contact_phone,
-            st.contact_address, st.business_hours, refunds.approved, refunds.paid
-       from payments p
-       join student_cards c on c.order_item_id=$2
-       join studio_settings st on st.id=1
+    `select rc.*,c.id card_id,c.status card_status,c.original_points,c.balance_points,
+            c.valid_from,c.expires_at,c.activate_by,refunds.approved,refunds.paid
+       from order_receipts rc join order_items i on i.order_id=rc.order_id
+       join student_cards c on c.order_item_id=i.id
        cross join lateral (
-         select coalesce(sum(amount_minor) filter (where status='APPROVED'), 0)::text approved,
-                coalesce(sum(amount_minor) filter (where status='PAID'), 0)::text paid
+         select coalesce(sum(amount_minor) filter (where status='APPROVED'),0)::text approved,
+                coalesce(sum(amount_minor) filter (where status='PAID'),0)::text paid
            from refund_requests
-          where payment_id=p.id and status in ('APPROVED','PAID')
+          where payment_id=rc.payment_id and status in ('APPROVED','PAID')
        ) refunds
-      where p.order_id=$1`,
+      where rc.order_id=$1`,
     order.id,
-    order.item_id,
   );
   const totalRefunded = BigInt(row.approved) + BigInt(row.paid);
   return {
-    receipt_no: "RCP-" + row.payment_id.slice(0, 8).toUpperCase(),
-    issued_at: row.paid_at,
-    studio: {
-      studio_name: row.studio_name,
-      studio_subtitle: row.studio_subtitle,
-      contact_phone: row.contact_phone,
-      contact_address: row.contact_address,
-      business_hours: row.business_hours,
-    },
+    receipt_no: row.receipt_no,
+    issued_at: row.issued_at,
+    buyer_title: row.buyer_title,
+    buyer_tax_id: row.buyer_tax_id,
+    reprint_count: row.reprint_count,
+    studio: row.studio_snapshot,
+    student: row.student_snapshot,
     order: {
-      id: order.id,
-      created_at: order.created_at,
-      status: order.status,
-      plan_name: order.plan_snapshot?.name ?? "",
-      plan_kind: order.plan_snapshot?.plan_kind ?? "GENERAL",
-      subtotal_minor: order.subtotal_minor,
-      discount_minor: order.discount_minor,
-      total_minor: order.total_minor,
-      coupon_code: order.coupon_code ?? null,
-      cohort_id: order.cohort_id ?? null,
-      special_session_id: order.special_session_id ?? null,
-    },
-    student: {
-      id: order.student_id,
-      name: order.student_name,
-      member_no: order.member_no ?? null,
-      email: order.student_email,
-      phone: order.student_phone ?? null,
+      ...row.order_snapshot,
+      created_at: new Date(row.order_snapshot.created_at),
     },
     payment: {
-      id: row.payment_id,
-      method: row.method,
-      amount_minor: row.amount_minor,
-      reference: row.reference,
-      paid_at: row.paid_at,
-      last5: order.last5 ?? null,
+      ...row.payment_snapshot,
+      paid_at: new Date(row.payment_snapshot.paid_at),
     },
     card: {
       id: row.card_id,
@@ -477,19 +479,78 @@ async function loadReceipt(s: Sql, orderId: string, studentId?: string) {
       approved_refund_minor: row.approved,
       paid_refund_minor: row.paid,
       total_refunded_minor: totalRefunded.toString(),
-      net_paid_minor: (BigInt(row.amount_minor) - totalRefunded).toString(),
+      net_paid_minor: (
+        BigInt(row.payment_snapshot.amount_minor) - totalRefunded
+      ).toString(),
     },
   };
 }
 
-export function sales(route: Route) {
-  route("GET", "/me/orders/:id/receipt", "STUDENT", empty, ({ s, u, ref }) => {
-    if (!u.student_id) fail("NOT_FOUND", 404);
-    return loadReceipt(s, ref, u.student_id);
-  });
-  route("GET", "/admin/orders/:id/receipt", "ADMIN", empty, ({ s, ref }) =>
-    loadReceipt(s, ref),
+const buyerInput = z
+  .strictObject({
+    buyer_title: z.string().trim().max(120).optional(),
+    buyer_tax_id: z.string().trim().optional(),
+  })
+  .refine((b) => b.buyer_title !== undefined || b.buyer_tax_id !== undefined);
+
+async function paymentInfo(s: Sql, orderId: string, studentId?: string) {
+  const o = await visibleOrder(s, orderId, studentId);
+  ensure(
+    o.status === "PENDING_PAYMENT" || o.status === "PENDING_REVIEW",
+    "ORDER_NOT_PAYABLE",
   );
+  // A replacement account would never match the bank key locked on this order.
+  const configured = bank();
+  const a = configured?.key === o.bank_account_id ? configured : null;
+  return {
+    order_id: o.id,
+    status: o.status,
+    total_minor: o.total_minor,
+    bank_code: a?.code ?? null,
+    bank_account: a?.account ?? null,
+    twqr: a ? twqr(a.code, a.account, BigInt(o.total_minor)) : null,
+    hold_expires_at: o.hold_expires_at,
+    payment_due_at: o.payment_due_at,
+    last5: o.last5,
+    transfer_at: o.transfer_at,
+  };
+}
+
+export function sales(route: Route) {
+  for (const [base, role] of [
+    ["/me/orders/:id", "STUDENT"],
+    ["/admin/orders/:id", "ADMIN"],
+  ] as const) {
+    function owner(c: Ctx) {
+      if (role === "ADMIN") return undefined;
+      return c.u.student_id || fail("NOT_FOUND", 404);
+    }
+    route("GET", base + "/receipt", role, empty, (c) =>
+      loadReceipt(c.s, c.ref, owner(c)),
+    );
+    route("GET", base + "/payment-info", role, empty, (c) =>
+      paymentInfo(c.s, c.ref, owner(c)),
+    );
+    route("PATCH", base + "/receipt/buyer", role, buyerInput, async (c, b) => {
+      if (b.buyer_tax_id && !/^\d{8}$/.test(b.buyer_tax_id))
+        fail("INVALID", 400, "INVALID_TAX_ID");
+      const studentId = owner(c);
+      const order = await visibleOrder(c.s, c.ref, studentId);
+      ensure(order.status === "FULFILLED", "ORDER_NOT_FULFILLED");
+      c.before = await c.s.one(
+        "select buyer_title,buyer_tax_id from order_receipts where order_id=$1 for update",
+        order.id,
+      );
+      await c.s.one(
+        `update order_receipts set buyer_title=coalesce($2,buyer_title),buyer_tax_id=coalesce($3,buyer_tax_id)
+         where order_id=$1 returning id`,
+        order.id,
+        b.buyer_title ?? null,
+        b.buyer_tax_id ?? null,
+      );
+      return loadReceipt(c.s, order.id, studentId);
+    });
+  }
   // Keep the existing coupon admin routes. Preview and all three checkout paths
   // use the release-aware quote until the coupon module can be consolidated.
   coupons((method, path, access, schema, fn) => {
@@ -532,8 +593,7 @@ export function sales(route: Route) {
       );
       c.before = old;
       return finishCancellation(
-        c.s,
-        c.ref,
+        c,
         "REFUND_REVIEW_" + b.resolution + ": " + b.reason,
       );
     },
@@ -582,8 +642,9 @@ export function sales(route: Route) {
   );
   route("GET", "/me/orders", "STUDENT", empty, async ({ s, u }) =>
     s.rows(
-      `select o.*,i.plan_snapshot->>'name' plan_name,pay.method payment_method,pay.amount_minor paid_amount_minor
+      `select o.*,i.plan_snapshot->>'name' plan_name,pay.method payment_method,pay.amount_minor paid_amount_minor,rc.receipt_no
        from orders o join order_items i on i.order_id=o.id left join payments pay on pay.order_id=o.id
+       left join order_receipts rc on rc.order_id=o.id
        where o.student_id=$1 order by o.created_at desc`,
       u.student_id,
     ),
@@ -591,9 +652,10 @@ export function sales(route: Route) {
   route("GET", "/admin/orders", "ADMIN", empty, async ({ s }) =>
     s.rows(
       `select o.*,i.plan_snapshot->>'name' plan_name,st.name student_name,st.member_no,u.email student_email,
-       pay.method payment_method,pay.amount_minor paid_amount_minor
+       pay.method payment_method,pay.amount_minor paid_amount_minor,rc.receipt_no
        from orders o join order_items i on i.order_id=o.id join students st on st.id=o.student_id
-       join users u on u.id=st.user_id left join payments pay on pay.order_id=o.id order by o.created_at desc`,
+       join users u on u.id=st.user_id left join payments pay on pay.order_id=o.id
+       left join order_receipts rc on rc.order_id=o.id order by o.created_at desc`,
     ),
   );
   route(

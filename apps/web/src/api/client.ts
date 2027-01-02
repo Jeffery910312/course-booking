@@ -3,6 +3,20 @@ import type { WebSession } from './types'
 import { needsReauth } from './financeRoutes'
 
 const messages: Record<string, string> = {
+  ALREADY_CHECKED_IN: '此預約已報到，無法取消或請假。',
+  SESSION_HAS_ATTENDANCE: '此場次已有點名紀錄，無法異動。',
+  LATE_CANCEL_CONFIRM_REQUIRED: '已超過免費取消期限，繼續取消將依規定扣點。',
+  LEAVE_LIMIT_REACHED: '本期可請假次數已用完。',
+  LEAVE_DEADLINE_PASSED: '已超過本堂課的請假期限。',
+  COHORT_LEAVE_NOT_ALLOWED: '這筆預約目前無法申請期班請假。',
+  MAKEUP_EXPIRED: '補課資格或所選時段已超過補課期限。',
+  MAKEUP_CATEGORY_MISMATCH: '所選課程不符合可補課分類。',
+  MAKEUP_ALREADY_REDEEMED: '此補課權益已使用，請重新整理。',
+  SUBSTITUTE_REQUEST_EXISTS: '此場次已有代課申請待審核。',
+  TEACHER_CONFLICT: '老師時段衝突或不符合授課資格，請重新選擇。',
+  INVALID_RESET_TOKEN: '重設碼無效、已使用或已過期，請重新申請。',
+  INVALID_TAX_ID: '統一編號須為 8 碼數字。',
+  ORDER_NOT_PAYABLE: '此訂單已無法付款，請重新整理訂單紀錄。',
   MIXED_REFUND_SOURCE: '兩張課卡的付款來源不一致，無法結轉。請由財務人員核對退款來源。',
   PRICE_CHANGED: '方案價格或折扣已變動，請重新試算確認金額後再收款',
   ATTENDANCE_CHANGED: '點名名單已被其他人更新，請重新載入並核對後再完課。',

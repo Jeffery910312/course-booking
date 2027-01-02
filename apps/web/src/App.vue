@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { waitingWorker, applyUpdate } from './lib/updates'
 import Avatar from './components/Avatar.vue'
 import { canView, loginDestination } from './router'
 import { computed, defineAsyncComponent, onMounted, onUnmounted, ref, watch, watchEffect } from 'vue'
@@ -148,6 +149,7 @@ onUnmounted(() => {
     <RouterView v-if="route.matched.length" :key="route.path" />
     <p v-else class="quiet" role="status">正在確認登入狀態…</p>
   </main>
+  <button v-if="waitingWorker" class="primary small update-button no-print" @click="applyUpdate">偵測到新版本，點此更新</button>
   <ReauthModal />
   </template>
 </template>

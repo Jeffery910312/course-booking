@@ -9,6 +9,7 @@ import CounterBooking from '../../components/CounterBooking.vue'
 import { get, write } from '../../api/client'
 import type { Attendance, Room, Row, SeriesCreateResult, SeriesPreview, Session, SessionSeries } from '../../api/types'
 import Badge from '../../components/Badge.vue'
+import Substitutions from '../../components/Substitutions.vue'
 import CalendarBoard from '../../components/CalendarBoard.vue'
 import Command from '../../components/Command.vue'
 import DataTable from '../../components/DataTable.vue'
@@ -414,6 +415,7 @@ function autoCancel() {
   <div class="tabs"><button v-for="item in [...sections, ...(allowed('/admin/teacher-courses') ? [pairingTab] : [])]" :key="item.key" type="button" :class="{ active: tab === item.key }" @click="changeTab(item.key)">{{ item.label }}</button></div>
   <Feedback :busy="busy" :error="error" :notice="notice" />
   <div v-if="tab === 'sessions' && allowed('/admin/checkin/scan', 'POST')" class="actions"><CheckinScanner :start-open="scanFromLink > 0" :key="String(scanFromLink)" endpoint="/admin/checkin/scan" @checked="detailId === $event.session_id && loadDetailStudents(detailId)" /></div>
+  <Substitutions v-if="tab === 'sessions' && allowed('/admin/substitute-requests')" admin @changed="reloadOptions" />
   <CalendarBoard v-if="tab === 'sessions'" :key="String(route.query.tab)" :initial-view="overdueOnly || route.query.tab === 'list' ? 'list' : undefined" :items="overdueOnly ? visible.filter(item => item.status === 'PUBLISHED' && Date.parse(item.ends_at) <= Date.now()) : visible" :rooms="roomColumns" :leaves="timeOffs" :label-for="isSubstitute" :color-for="colorFor" creatable
     @select="detailId = $event.id" @slot-click="editSession(undefined, $event)">
     <template #filters>

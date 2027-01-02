@@ -11,6 +11,7 @@ import Badge from '../components/Badge.vue'
 import CheckinScanner from '../components/CheckinScanner.vue'
 import CalendarBoard from '../components/CalendarBoard.vue'
 import CalendarExport from '../components/CalendarExport.vue'
+import Substitutions from '../components/Substitutions.vue'
 import TeacherAvailability from '../components/TeacherAvailability.vue'
 import Empty from '../components/Empty.vue'
 import Feedback from '../components/Feedback.vue'
@@ -34,6 +35,7 @@ const rooms = ref<Room[]>([])
 const roomFilter = ref('')
 const courseMap = ref(new Map<string, { id: string; name: string; type: string }>())
 const roomChoices = computed(() => roomOptions(schedule.value, rooms.value))
+const requests = ref<InstanceType<typeof Substitutions>>()
 const scheduleDetail = ref<TeacherSession>()
 const estimate = ref<Estimate[]>([])
 const actualAttendance = ref<Record<string, number>>({})
@@ -172,6 +174,7 @@ function showStatement(summary: PayStatement) {
         </article>
         </template>
       </CalendarBoard>
+      <Substitutions ref="requests" />
       <TeacherAvailability :availability="availability" :time-offs="timeOffs" @changed="refresh" />
       <Modal v-if="scheduleDetail" title="場次摘要" @close="scheduleDetail = undefined">
         <div class="section-head"><h3>{{ scheduleDetail.name }}</h3><Badge :value="scheduleDetail.status" /></div>
@@ -179,6 +182,7 @@ function showStatement(summary: PayStatement) {
         <p>{{ scheduleLabel(scheduleDetail) }} · {{ scheduleDetail.room_name }}</p>
         <p v-if="autoCancelNotice(scheduleDetail)" class="message warning">{{ autoCancelNotice(scheduleDetail) }}</p>
         <p v-if="scheduleDetail.points_cost != null">{{ points(scheduleDetail.points_cost) }}</p>
+        <button v-if="scheduleDetail.status === 'PUBLISHED' && isActual(scheduleDetail) && Date.parse(scheduleDetail.starts_at) > Date.now()" class="secondary" @click="requests?.open(scheduleDetail.id); scheduleDetail = undefined">申請代課</button>
         <CalendarExport v-if="scheduleDetail.status !== 'CANCELLED'" :event="{ id:scheduleDetail.id,title:scheduleDetail.name,room:scheduleDetail.room_name,startsAt:scheduleDetail.starts_at,endsAt:scheduleDetail.ends_at }" />
         <div v-if="isActual(scheduleDetail) && scheduleDetail.status !== 'CANCELLED'" class="actions end"><button type="button" class="primary" @click="goToAttendance(scheduleDetail)">點名與完課</button></div>
       </Modal>

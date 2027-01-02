@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import { RouterLink, useRoute, useRouter } from 'vue-router'
 import { loginDestination, rememberLineReturn } from '../router'
 import { ArrowRight } from 'lucide-vue-next'
@@ -19,6 +19,31 @@ const email = ref('')
 const password = ref('')
 const code = ref('')
 const confirmPassword = ref('')
+const resetStep = ref<'request'|'confirm'>()
+const resetToken = ref('')
+const sampleToken = ref('')
+function changeStep(step?: 'request'|'confirm') {
+  resetStep.value = step
+  error.value = notice.value = password.value = confirmPassword.value = ''
+  if (step !== 'confirm') sampleToken.value = resetToken.value = ''
+}
+function resetPassword() {
+  return run(async () => {
+    if (resetStep.value === 'request') {
+      const result = await write<{ demo_token?: string }>('/auth/password-reset/request', { email: email.value.trim() })
+      changeStep('confirm')
+      if (demoMode) sampleToken.value = result.demo_token ?? ''
+      notice.value = '若帳號存在，我們已透過綁定的通知管道發送重設資訊。重設碼 30 分鐘內有效。'
+      return
+    }
+    if (password.value !== confirmPassword.value) throw new Error('兩次輸入的密碼不一致。')
+    try {
+      await write('/auth/password-reset/confirm', { token: resetToken.value.trim(), new_password: password.value })
+      changeStep()
+      notice.value = '密碼已重設，請使用新密碼登入。'
+    } finally { password.value = confirmPassword.value = '' }
+  })
+}
 const mode = ref<'request' | 'verify'>('request')
 const lineConfig = ref<LineConfig>()
 const { busy, error, notice, run } = useAction()
@@ -52,8 +77,27 @@ const lineBanner = ref(currentLineBanner.value)
 const initialLine = lineParam.value
 const showLineLogin = computed(() => demoMode || (Boolean(lineConfig.value?.login_enabled) || liffAvailable(lineConfig.value)))
 
+async function takeResetToken() {
+  const search = new URL(location.href)
+  const token = route.query.reset_token ?? search.searchParams.get('reset_token')
+  if (typeof token === 'string' && token) {
+    changeStep('confirm')
+    resetToken.value = token
+    const { reset_token: _token, ...query } = route.query
+    if (demoMode && search.searchParams.has('reset_token')) {
+      search.searchParams.delete('reset_token')
+      history.replaceState(history.state, '', search)
+    }
+    await router.replace({ path: '/login', query })
+    return true
+  }
+  return false
+}
+watch(() => route.query.reset_token, token => {
+  if (route.path === '/login' && token) void takeResetToken()
+})
 onMounted(async () => {
-  if (route.path !== '/login') return
+  if (route.path !== '/login' || await takeResetToken()) return
   if (route.query.line !== undefined || route.query.reason !== undefined) {
     const { line: _line, reason: _reason, ...query } = route.query
     await router.replace({ path: route.path, query, hash: route.hash })
@@ -118,11 +162,27 @@ function submit() {
 <template>
   <section class="auth-card panel">
     <nav class="tabs" aria-label="帳號操作">
-      <RouterLink class="button secondary small" :to="{ path: '/login', query: { redirect: route.query.redirect } }">登入</RouterLink>
+      <RouterLink class="button secondary small" @click="changeStep()" :to="{ path: '/login', query: { redirect: route.query.redirect } }">登入</RouterLink>
       <RouterLink class="button secondary small" :to="{ path: '/register', query: { redirect: route.query.redirect } }">新會員註冊</RouterLink>
       <RouterLink class="button secondary small" :to="{ path: '/claim', query: { redirect: route.query.redirect } }">帳號認領</RouterLink>
     </nav>
-    <template v-if="route.path === '/login'">
+    <template v-if="route.path === '/login' && resetStep">
+      <h1>{{ resetStep === 'request' ? '忘記密碼' : '設定新密碼' }}</h1>
+      <Feedback :busy="busy" :error="error" :notice="notice" />
+      <form class="stack" @submit.prevent="resetPassword">
+        <label v-if="resetStep === 'request'">電子郵件<input v-model.trim="email" type="email" autocomplete="email" required /></label>
+        <template v-else>
+          <button v-if="demoMode && sampleToken" type="button" class="secondary" @click="resetToken = sampleToken">帶入示範重設碼</button>
+          <label>重設碼<input v-model.trim="resetToken" autocomplete="one-time-code" required maxlength="240" /></label>
+          <label>新密碼（12–256 字元）<input v-model="password" type="password" autocomplete="new-password" required minlength="12" maxlength="256" /></label>
+          <label>確認新密碼<input v-model="confirmPassword" type="password" autocomplete="new-password" required minlength="12" maxlength="256" /></label>
+        </template>
+        <button class="primary" :disabled="busy">{{ resetStep === 'request' ? '發送重設資訊' : '確認重設密碼' }}</button>
+      </form>
+      <button class="secondary" :disabled="busy" @click="changeStep(resetStep === 'request' ? 'confirm' : 'request')">{{ resetStep === 'request' ? '已有重設碼？設定新密碼' : '重新申請重設碼' }}</button>
+      <button class="secondary" :disabled="busy" @click="changeStep()">返回登入</button>
+    </template>
+    <template v-else-if="route.path === '/login'">
       <h1>歡迎回到 {{ studio.studio_name }}</h1>
       <p class="quiet">登入以查看課程、預約與教室營運資訊。</p>
       <RouterLink class="button secondary" to="/explore">免登入瀏覽課表與方案價格</RouterLink>
@@ -134,6 +194,7 @@ function submit() {
         <label>密碼<input v-model="password" type="password" maxlength="256" autocomplete="current-password" required /></label>
         <button class="primary" type="submit" :disabled="busy">登入 <ArrowRight :size="18" /></button>
       </form>
+      <button class="secondary" :disabled="busy" @click="changeStep('request')">忘記密碼</button>
       <button v-if="showLineLogin" type="button" class="line-btn" :disabled="busy" @click="startLineLogin">
         使用 LINE 帳號登入
       </button>

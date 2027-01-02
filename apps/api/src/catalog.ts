@@ -592,7 +592,9 @@ export function catalog(route: Route) {
         method,
         base + (method === "PATCH" ? "/:id" : ""),
         access,
-        shape,
+        sessions && method === "PATCH"
+          ? session.partial().extend({ cancel_hours: z.int().min(0).max(720).optional() })
+          : shape,
         async (c, input) => {
           const { s, ref } = c,
             b: Record<string, any> = { ...input };
@@ -607,8 +609,27 @@ export function catalog(route: Route) {
               b.first_time_only ??= old.first_time_only;
               b.active ??= old.active;
             }
-            if (sessions)
+            if (sessions) {
               ensure(old.session_kind === "REGULAR", "USE_SPECIALIZED_EDITOR");
+              const partialEdit =
+                input.course_id === undefined ||
+                input.starts_at === undefined ||
+                input.ends_at === undefined;
+              const windowKeys = new Set([
+                "booking_open_mode",
+                "booking_open_days_before",
+                "booking_open_minute",
+                "booking_open_at",
+                "booking_close_minutes_before",
+              ]);
+              for (const key of Object.keys(session.shape)) {
+                if (!partialEdit && windowKeys.has(key)) continue;
+                if (b[key] === undefined)
+                  b[key] = old[key] instanceof Date ? old[key].toISOString() : old[key];
+              }
+              if (b.scheduled_teacher_id === old.scheduled_teacher_id)
+                b.actual_teacher_id = old.actual_teacher_id;
+            }
             if (path === "courses")
               for (const key of templateKeys)
                 if (b[key] === undefined) b[key] = old[key];
@@ -643,7 +664,7 @@ export function catalog(route: Route) {
                   )
                 ).capacity >= b.capacity,
               );
-            b.actual_teacher_id = b.scheduled_teacher_id;
+            b.actual_teacher_id ??= b.scheduled_teacher_id;
             await schedule(s, b.actual_teacher_id, b.starts_at, b.ends_at);
           }
           if (path === "time-offs") {

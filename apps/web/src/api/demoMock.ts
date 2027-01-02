@@ -41,6 +41,10 @@ function assert(condition: unknown, message: string): asserts condition { if (!c
 const table = (entity: string) => tables[entity] ??= []
 const row = (entity: string, id: unknown) => table(entity).find(item => item.id === id) ?? missing()
 function insert(entity: string, data: Data): Row {
+  if (entity === 'orders' && ['PENDING_PAYMENT','PENDING_REVIEW'].includes(text(data.status))) {
+    if (data.cohort_id || data.special_session_id) data.hold_expires_at ??= offset(1)
+    else data.payment_due_at ??= offset(1)
+  }
   const value = { id: uuid(), created_at: clock(), ...data }
   table(entity).unshift(value)
   return value
@@ -220,6 +224,7 @@ export function resetDemo() {
       ...orderAmounts(purchased, null), status: 'PENDING_REVIEW', bank_account_id: 'demo-012', last5, transfer_at: clock() })
   }
   insert('orders', { student_id: s.id, plan_id: plan.id, plan_snapshot: structuredClone(plan), ...orderAmounts(plan, null), status: 'PENDING_PAYMENT', bank_account_id: null })
+  insert('orders', { student_id:s.id, plan_id:plan.id, plan_snapshot:structuredClone(plan), ...orderAmounts(plan,null), status:'PENDING_PAYMENT', bank_account_id:'demo-012' })
   const paidExample = insert('orders', { student_id:s.id, plan_id:plan.id, plan_snapshot:structuredClone(plan), ...orderAmounts(plan,null), status:'PENDING_PAYMENT', bank_account_id:null })
   fulfill(paidExample,'cash:DEMO-RCP-018')
   signDemoWaiver(s.id,1)
@@ -261,11 +266,11 @@ export function resetDemo() {
   })
   enqueueDemoNotification(s.user_id, 'BOOKING_CONFIRMED', 'demo-init-s1', '預約成立通知', '您已成功預約「週末伸展練習」，請準時到課。')
   enqueueDemoNotification(s2.user_id, 'ANNOUNCEMENT', 'demo-init-s2', '教室假期與預約異動通知', '本週日館內進行空調保養，下午 14:00 後場次暫停開放。')
-  const coreCourse = table('courses')[0]
+  const coreCourse = row('courses', upcoming.course_id)
   const cohortStart = day(offset(3))
   const cohortEnd = day(offset(28))
   const demoCohort = insert('cohorts', {
-    name: '春季核心皮拉提斯 4 週期班',
+    name: '春季核心皮拉提斯 4 週期班', max_leave_count:2, makeup_valid_days:30, makeup_category:null,
     description: '連續四週系統性核心訓練，適合想穩定建立肌力基礎的學員。',
     course_id: coreCourse.id, scheduled_teacher_id: t.id, room_id: room.id,
     capacity: 10, min_students: 2, pricing_mode: 'HYBRID',
@@ -275,11 +280,11 @@ export function resetDemo() {
   })
   const cohortDirectPlan = insert('card-plans', {
     name: '[期班] ' + demoCohort.name, price_minor: '280000', grant_points: '600', category: '__COHORT__:' + demoCohort.id,
-    plan_kind: 'COHORT', activation_mode: 'FIXED_PERIOD', fixed_from: offset(-1), fixed_until: offset(40), active: true,
+    plan_kind: 'COHORT', activation_mode: 'FIXED_PERIOD', fixed_from: offset(-1), fixed_until: offset(56), active: true,
   })
   const cohortEbPlan = insert('card-plans', {
     name: '[期班早鳥] ' + demoCohort.name, price_minor: '240000', grant_points: '600', category: '__COHORT__:' + demoCohort.id,
-    plan_kind: 'COHORT', activation_mode: 'FIXED_PERIOD', fixed_from: offset(-1), fixed_until: offset(40), active: true,
+    plan_kind: 'COHORT', activation_mode: 'FIXED_PERIOD', fixed_from: offset(-1), fixed_until: offset(56), active: true,
   })
   demoCohort.direct_plan_id = cohortDirectPlan.id
   demoCohort.early_bird_plan_id = cohortEbPlan.id
@@ -294,6 +299,24 @@ export function resetDemo() {
       direct_plan_id: cohortDirectPlan.id, early_bird_plan_id: cohortEbPlan.id,
     })
   }
+  // Keep the open cohort available for trying out new enrollments.
+  const leaveCohort = insert('cohorts', {
+    ...demoCohort, id:uuid(), name:'核心基礎班・請假補課示範', min_students:1, max_leave_count:1,
+    pricing_mode:'POINTS_ONLY', direct_plan_id:null, early_bird_plan_id:null, total_points:'300',
+    direct_price_minor:null, early_bird_price_minor:null, early_bird_until:null,
+    start_date:day(offset(4)), end_date:day(offset(11)), start_minute:840,
+    weekdays:[new Date(day(offset(4)) + 'T00:00:00Z').getUTCDay()],
+  })
+  for (const days of [4,11]) {
+    const starts_at = startAt(today + days,14)
+    insert('sessions', { course_id:coreCourse.id, scheduled_teacher_id:t.id, actual_teacher_id:t.id, room_id:room.id,
+      starts_at, ends_at:new Date(date(starts_at) + 3600000).toISOString(), capacity:10, points_cost_override:'150',
+      cancel_hours:24, status:'PUBLISHED', session_kind:'COHORT', cohort_id:leaveCohort.id, pricing_mode:'POINTS_ONLY', allow_drop_in:false })
+  }
+  const practiceCard = newCard(s.id,{ ...cohortDirectPlan, id:uuid(), name:leaveCohort.name,
+    category:'__COHORT__:' + leaveCohort.id, grant_points:'300', price_minor:'140000' })
+  demoEnrollCohort(leaveCohort.id, s.id, false, practiceCard.id)
+  createSession('核心肌力補課練習', 'GROUP', '150', startAt(today + 12, 14), 8, smallRoom, t2.id)
   const warning = insert('cohorts', { ...demoCohort, id: uuid(), name: '候補開班示範期班', enrollment_deadline: offset(-1), pricing_mode: 'POINTS_ONLY', direct_plan_id: null, early_bird_plan_id: null })
   const warningSlot = slotAt(today + 4, 11 * 60)
   insert('sessions', { course_id: coreCourse.id, scheduled_teacher_id: t.id, actual_teacher_id: t.id, room_id: room.id,
@@ -489,7 +512,9 @@ function planBooking(sid: string, session: Row, cards = table('cards'), verify =
     const activate = card.status === 'UNACTIVATED'
     if (!activate && card.status !== 'ACTIVE') return []
     const plan = card.plan_snapshot
-    if (plan.category && plan.category !== row('courses', session.course_id).category) return []
+    const dedicated = session.cohort_id ? '__COHORT__:' + session.cohort_id : '__SPECIAL__:' + session.id
+    if (plan.category && plan.category !== row('courses', session.course_id).category &&
+        !(bypassWindow && cards.length === 1 && dedicated === plan.category)) return []
     if (activate && date(card.activate_by) < Date.now()) return []
     const start = activate ? new Date(day(session.starts_at) + 'T00:00:00+08:00').toISOString() : card.valid_from
     const end = activate ? activation(plan, start) : card.expires_at
@@ -640,6 +665,24 @@ on('PATCH', '/me/account', 'USER', ({ actor, body }) => {
   account.avatar_mode = mode
   account.avatar_data_url = nextData
   return { user: principal(account) }
+})
+post('/auth/password-reset/request','PUBLIC',({body}) => {
+  const account = table('accounts').find(item => item.email === text(body.email).trim().toLowerCase() && item.status === 'ACTIVE')
+  const token = uuid()
+  if (account) {
+    for (const entry of only('reset-tokens','account_id',account.id)) entry.used = true
+    insert('reset-tokens',{ token, account_id:account.id, expires_at:offset(30 / 1440) })
+  }
+  return { ok:true, demo_token:token }
+})
+post('/auth/password-reset/confirm','PUBLIC',({body}) => {
+  const entry = table('reset-tokens').find(item => item.token === body.token && !item.used && date(item.expires_at) > Date.now())
+  if (!entry) throw new DemoError(400,'INVALID_RESET_TOKEN')
+  assert(typeof body.new_password === 'string' && body.new_password.length >= 12 && body.new_password.length <= 256, '密碼需為 12 至 256 字元。')
+  entry.used = true
+  row('accounts',entry.account_id).password = body.new_password
+  if (loginId === entry.account_id) { loginId = undefined; csrf = undefined }
+  return ok
 })
 post('/auth/login', 'PUBLIC', ({ body }) => {
   const account = table('accounts').find(item => item.email === text(body.email).toLowerCase() && item.status === 'ACTIVE')
@@ -1049,7 +1092,12 @@ read('/me/cards/:id/ledger', st, ctx => only('ledger', 'card_id', belongs(row('c
 read('/me/bookings', st, ctx => only('bookings', 'student_id', student(ctx)).map(({ allocations: _details, ...booking }) => {
   const sess = table('sessions').find(s => s.id === booking.session_id)
   const info = sess ? sessionInfo(sess) : null
-  return { ...booking, course_name: info?.name ?? null, special_title: sess?.special_title ?? null, room_name: info?.room_name ?? null, teacher_name: info?.teacher_name ?? null }
+  const eligible = booking.status === 'CONFIRMED' && !booking.attendance_status && date(booking.starts_at) > Date.now()
+  const cohort = sess?.cohort_id && row('cohorts',sess.cohort_id)
+  const can_cancel = eligible && (!booking.cohort_enrollment_id || !!cohort?.allow_drop_in)
+  const can_request_leave = !!(eligible && booking.cohort_enrollment_id && date(booking.free_cancel_until) >= Date.now()
+    && only('leaves','cohort_enrollment_id',booking.cohort_enrollment_id).length < cohort.max_leave_count)
+  return { ...booking, can_cancel, can_request_leave, cohort_name:cohort?.name, cohort_id:sess?.cohort_id, session_kind:sess?.session_kind ?? 'REGULAR', course_name: info?.name ?? null, special_title: sess?.special_title ?? null, room_name: info?.room_name ?? null, teacher_name: info?.teacher_name ?? null }
 }))
 post('/bookings/preview', st, ctx => planBooking(student(ctx), row('sessions', ctx.body.session_id)))
 post('/bookings', st, ctx => confirmBooking(student(ctx), row('sessions', ctx.body.session_id)))
@@ -1069,7 +1117,13 @@ function counterStudent(value: unknown) {
   return pupil.id
 }
 function requireReason(body: Data) { assert(text(body.reason).trim().length > 0 && text(body.reason).length <= 240, '請填寫 240 字以內的原因。') }
-post('/bookings/:id/cancel', st, ctx => demoCancelBooking(belongs(row('bookings', ctx.args[0]), 'student_id', student(ctx))))
+post('/bookings/:id/cancel', st, ctx => {
+  const booking = belongs(row('bookings', ctx.args[0]), 'student_id', student(ctx))
+  if (booking.attendance_status) throw new DemoError(409,'ALREADY_CHECKED_IN')
+  if (booking.cohort_enrollment_id && !row('cohorts',row('sessions',booking.session_id).cohort_id).allow_drop_in) conflict('期班不可單堂取消')
+  if (date(booking.free_cancel_until) < Date.now() && ctx.body.accept_late_cancel !== true) throw new DemoError(409,'LATE_CANCEL_CONFIRM_REQUIRED')
+  return demoCancelBooking(booking)
+})
 post('/admin/bookings/:id/cancel', admin, ({ args, body }) => { requireReason(body); return demoCancelBooking(row('bookings', args[0]), body.waive_late_fee === true) })
 post('/admin/bookings/preview', admin, ({ body }) => planBooking(counterStudent(body.student_id), row('sessions', body.session_id), undefined, true, true))
 post('/admin/bookings', admin, ({ body }) => { requireReason(body); return confirmBooking(counterStudent(body.student_id), row('sessions', body.session_id), undefined, true, true) })
@@ -1195,6 +1249,9 @@ function fulfill(order: Row, reference: string, entry?: Row) {
   order.paid_amount_minor = payment.amount_minor
   order.status = 'FULFILLED'
   order.card_id = card.id
+  const prefix = 'RCP-' + period().replace('-','') + '-'
+  order.receipt_no = prefix + String(1 + table('receipts').filter(r => r.receipt_no.startsWith(prefix)).length).padStart(6,'0')
+  insert('receipts', {order_id:order.id, ...receiptSnapshot(order)})
   if (entry) entry.matched_order_id = order.id
   journal('SALE', order.id, entry ? 'BANK' : 'CASH', 'AVAILABLE', minor(order.total_minor))
   if (order.cohort_id) {
@@ -1872,6 +1929,58 @@ post('/admin/ledger/:id/reverse', admin, ({ args, body }) => {
 function sessionBookings(id: string) {
   return only('bookings', 'session_id', id).filter(item => ['CONFIRMED','ATTENDED','NO_SHOW'].includes(item.status))
 }
+function substituteCandidates(session:Row) {
+  const links = only('teacher-courses','course_id',session.course_id).filter(link => link.active !== false)
+  return table('teachers').filter(t => t.id !== session.actual_teacher_id && t.active !== false &&
+    row('accounts',t.user_id).status === 'ACTIVE' && (!links.length || links.some(link => link.teacher_id === t.id))
+    && demoTeacherFree(t,date(session.starts_at),date(session.ends_at)))
+    .map(t => ({id:t.id,name:t.name,specialties:t.specialties,...rosterIdentity(t)}))
+}
+function requestList(tid?:string) {
+  const name = (id:string) => id ? row('teachers',id).name : null
+  return table('substitutes').filter(q => !tid || [q.requester_teacher_id,q.proposed_teacher_id].includes(tid)).map(q => {
+    const session = row('sessions',q.session_id)
+    return {...q, course_name:sessionInfo(session).name, session_starts_at:session.starts_at, session_ends_at:session.ends_at,
+      requester_teacher_name:name(q.requester_teacher_id), proposed_teacher_name:name(q.proposed_teacher_id),
+      assigned_teacher_name:name(q.assigned_teacher_id), room_name:sessionInfo(session).room_name}
+  })
+}
+const mine = '/teachers/me/substitute-requests'
+read('/teachers/me/sessions/:id/substitute-candidates',te,ctx =>
+  substituteCandidates(belongs(row('sessions',ctx.args[0]),'actual_teacher_id',teacher(ctx))))
+read(mine,te,ctx => requestList(teacher(ctx)))
+post(mine,te,ctx => {
+  const session = belongs(row('sessions',ctx.body.session_id),'actual_teacher_id',teacher(ctx))
+  if (sessionBookings(session.id).some(b => b.attendance_status)) throw new DemoError(409,'SESSION_HAS_ATTENDANCE')
+  const proposed = ctx.body.proposed_teacher_id
+  const reason = text(ctx.body.reason).trim()
+  assert(reason && reason.length <= 500,'請填寫申請事由')
+  if (!sessionOpen(session)) conflict('僅限尚未開始的場次')
+  if (only('substitutes','session_id',session.id).some(q => q.status === 'PENDING')) throw new DemoError(409,'SUBSTITUTE_REQUEST_EXISTS')
+  if (proposed && !substituteCandidates(session).some(t => t.id === proposed)) throw new DemoError(409,'TEACHER_CONFLICT')
+  return insert('substitutes',{session_id:session.id,reason,proposed_teacher_id:proposed,requester_teacher_id:teacher(ctx),status:'PENDING'})
+})
+on('DELETE',mine + '/:id',te,ctx => {
+  const q = belongs(row('substitutes',ctx.args[0]),'requester_teacher_id',teacher(ctx))
+  if (q.status !== 'PENDING') conflict('申請已處理')
+  return Object.assign(q,{status:'CANCELLED'})
+})
+read('/admin/substitute-requests',admin,() => requestList())
+post('/admin/substitute-requests/:id/review',admin,({args,body}) => {
+  const q = row('substitutes',args[0])
+  const session = row('sessions',q.session_id)
+  if (q.status !== 'PENDING') conflict('申請已處理')
+  const approve = body.decision === 'APPROVE'
+  assert(approve || body.decision === 'REJECT','請選擇審核結果')
+  if (approve) {
+    const target = body.assigned_teacher_id || q.proposed_teacher_id
+    if (sessionBookings(session.id).some(b => b.attendance_status)) throw new DemoError(409,'SESSION_HAS_ATTENDANCE')
+    if (!sessionOpen(session) || session.actual_teacher_id !== q.requester_teacher_id ||
+      !substituteCandidates(session).some(t => t.id === target)) throw new DemoError(409,'TEACHER_CONFLICT')
+    session.actual_teacher_id = q.assigned_teacher_id = target
+  }
+  return Object.assign(q,{status:approve ? 'APPROVED' : 'REJECTED',review_note:body.review_note,reviewed_at:clock()})
+})
 read('/teachers/me/schedule', te, ctx => table('sessions').filter(item => [item.scheduled_teacher_id, item.actual_teacher_id].includes(teacher(ctx))).map(sessionInfo))
 read('/teachers/me/sessions/:id/students', te, ctx => {
   const session = belongs(row('sessions', ctx.args[0]), 'actual_teacher_id', teacher(ctx))
@@ -1906,7 +2015,7 @@ post('/teachers/me/sessions/:id/attendance', te, ctx =>
 post('/admin/sessions/:id/attendance', admin, ctx =>
   recordDemoAttendance(row('sessions', ctx.args[0]), ctx.body.records as { booking_id: string; status: string }[]),
 )
-function computeDemoSessionPay(rule: Row | Data | undefined, params: { people: number; minutes: number; points: bigint; revenue: bigint }) {
+function computeDemoSessionPay(rule: Row | Data | undefined, params: { people: number; attended_count?: number; minutes: number; points: bigint; revenue: bigint }) {
   if (!rule) return { computed_minor: 0n, min_guarantee_minor: 0n, guarantee_mode: 'IF_ATTENDED', guarantee_applied: false, final_amount_minor: 0n }
   const { people, minutes, points, revenue } = params
   const rate = minor(rule.rate_minor ?? '0')
@@ -1946,7 +2055,7 @@ function computeDemoSessionPay(rule: Row | Data | undefined, params: { people: n
   let finalAmount = raw
   let guaranteeApplied = false
   if (minGuarantee > 0n) {
-    const eligible = guaranteeMode === 'ALWAYS_IF_COMPLETED' || people > 0
+    const eligible = guaranteeMode === 'ALWAYS_IF_COMPLETED' || (params.attended_count ?? people) > 0
     if (eligible && raw < minGuarantee) {
       finalAmount = minGuarantee
       guaranteeApplied = true
@@ -1960,9 +2069,11 @@ post('/admin/pay-rules/simulate', admin, ({ body }) => {
   assert(Number.isInteger(people) && people >= 0 && Number.isInteger(duration) && duration >= 1 && duration <= 1440, '模擬參數格式不正確。')
   const totalPoints = BigInt(people) * minor(body.unit_points)
   const revenue = BigInt(people) * minor(body.unit_value_minor)
-  const calc = computeDemoSessionPay(body, { people, minutes: duration, points: totalPoints, revenue })
+  const attended_count = Number(body.attended_count ?? people)
+  assert(Number.isInteger(attended_count) && attended_count >= 0 && attended_count <= people, '實際出席人數不正確')
+  const calc = computeDemoSessionPay(body, { people, attended_count, minutes: duration, points: totalPoints, revenue })
   return {
-    people,
+    people, attended_count, payable_count:people,
     total_points: totalPoints.toString(),
     revenue_minor: revenue.toString(),
     computed_minor: calc.computed_minor.toString(),
@@ -1983,14 +2094,15 @@ function completeDemoSession(session: Row) {
   const minutes = Math.round((date(session.ends_at) - date(session.starts_at)) / 60000)
   const points = paid.reduce((sum, item) => sum + minor(item.points_charged), 0n)
   const revenue = paid.reduce((sum, item) => sum + minor(item.value_charged_minor), 0n)
-  const calc = computeDemoSessionPay(rule, { people: paid.length, minutes, points, revenue })
+  const attended = bookings.filter(item => item.status === 'ATTENDED').length
+  const calc = computeDemoSessionPay(rule, { people: paid.length, attended_count:attended, minutes, points, revenue })
   for (const booking of bookings) settleBooking(booking, false)
   session.status = 'COMPLETED'
   return insert('estimates', { session_id: session.id, starts_at: session.starts_at, teacher_id: session.actual_teacher_id,
     minutes, people: paid.length, points: points.toString(), revenue_minor: revenue.toString(), amount_minor: calc.final_amount_minor.toString(),
     rule_snapshot: {
       ...(structuredClone(rule ?? {}) as Record<string, unknown>),
-      attended: bookings.filter(item => item.status === 'ATTENDED').length,
+      attended, attended_count:attended, payable_count:paid.length,
       no_show: bookings.filter(item => item.status === 'NO_SHOW').length,
       computed_minor: calc.computed_minor.toString(),
       min_guarantee_minor: calc.min_guarantee_minor.toString(),
@@ -2972,8 +3084,57 @@ function demoEnrollCohort(cohortId: string, studentId: string, previewOnly: bool
     cohort_id: cohort.id, student_id: studentId, payment_mode: dedicatedCardId ? 'DIRECT' : 'POINTS',
     order_id: orderId ?? null, status: 'ENROLLED', points_charged: totalPts.toString(), value_charged_minor: totalVal.toString(), session_count: sessions.length,
   })
+  for (const booking of bookings) booking.cohort_enrollment_id = enrollment.id
   return { enrollment, bookings }
 }
+function leaveRequest(ctx:Context, staff = false) {
+  const b = row('bookings',ctx.args[0])
+  if (!staff) belongs(b,'student_id',student(ctx))
+  const session = row('sessions', b.session_id)
+  if (b.attendance_status) throw new DemoError(409,'ALREADY_CHECKED_IN')
+  if (!session.cohort_id || !b.cohort_enrollment_id || b.status !== 'CONFIRMED') throw new DemoError(409,'COHORT_LEAVE_NOT_ALLOWED')
+  const cohort = row('cohorts',session.cohort_id)
+  if (!cohort.max_leave_count) throw new DemoError(409,'COHORT_LEAVE_NOT_ALLOWED')
+  if ((!staff && date(b.free_cancel_until) < Date.now()) || !sessionOpen(session)) throw new DemoError(409,'LEAVE_DEADLINE_PASSED')
+  if (only('leaves','cohort_enrollment_id',b.cohort_enrollment_id).length >= cohort.max_leave_count) throw new DemoError(409,'LEAVE_LIMIT_REACHED')
+  demoCancelBooking(b,true)
+  const leave = insert('leaves', {
+    student_id:b.student_id, cohort_enrollment_id:b.cohort_enrollment_id, cohort_id:cohort.id, booking_id:b.id,
+    reason:text(ctx.body.reason), points_released:b.points_charged, value_released_minor:b.value_charged_minor,
+    original_starts_at:b.starts_at, makeup_category:cohort.makeup_category || row('courses',session.course_id).category,
+    makeup_expires_at:new Date(date(b.starts_at) + DAY * cohort.makeup_valid_days).toISOString(), status:'APPROVED',
+  })
+  if (staff && !showFinance(ctx)) return publicFields(leave,Object.keys(leave).filter(k => k !== 'value_released_minor'))
+  return leave
+}
+function listLeaves(id:string, staff=false, finance=true) {
+  return only('leaves',staff ? 'cohort_id' : 'student_id',id).map(l => {
+    const cohort = row('cohorts',l.cohort_id)
+    const pupil = row('students',l.student_id)
+    return {...l, value_released_minor:finance ? l.value_released_minor : undefined, cohort_name:cohort.name, course_name:row('courses',cohort.course_id).name,
+      status:l.status === 'APPROVED' && date(l.makeup_expires_at) < Date.now() ? 'EXPIRED' : l.status,
+      ...(staff ? rosterIdentity(pupil) : {})}
+  })
+}
+post('/bookings/:id/cohort-leave',st,ctx => leaveRequest(ctx))
+post('/admin/bookings/:id/cohort-leave',admin,ctx => leaveRequest(ctx,true))
+read('/me/cohort-leaves',st,ctx => listLeaves(student(ctx)))
+read('/admin/cohorts/:id/leaves',admin,ctx => listLeaves(ctx.args[0],true,!!showFinance(ctx)))
+post('/me/cohort-leaves/:id/book-makeup',st,ctx => {
+  const sid = student(ctx)
+  const leave = belongs(row('leaves',ctx.args[0]),'student_id',sid)
+  const target = row('sessions',ctx.body.session_id)
+  if (leave.status === 'REDEEMED') throw new DemoError(409,'MAKEUP_ALREADY_REDEEMED')
+  if (date(leave.makeup_expires_at) < Math.max(Date.now(),date(target.starts_at))) throw new DemoError(409,'MAKEUP_EXPIRED')
+  if (target.cohort_id && !target.allow_drop_in || target.pricing_mode === 'CASH_ONLY') conflict('此場次不開放補課')
+  if (leave.makeup_category && leave.makeup_category !== row('courses',target.course_id).category) throw new DemoError(409,'MAKEUP_CATEGORY_MISMATCH')
+  const sources = row('bookings',leave.booking_id).allocations
+  const cards = table('cards').map(c => c.student_id === sid && c.plan_snapshot.category === '__COHORT__:' + leave.cohort_id &&
+    sources.some((a:Data) => a.card_id === c.id) ? {...c,plan_snapshot:{...c.plan_snapshot,category:null}} : c)
+  const booking = confirmBooking(sid,target,cards)
+  Object.assign(leave,{status:'REDEEMED', makeup_booking_id:booking.id, redeemed_at:clock()})
+  return {leave,booking}
+})
 read('/cohorts', 'USER', () => demoListCohorts(true))
 read('/me/cohorts', st, ctx => only('cohort-enrollments', 'student_id', student(ctx)).map(e => {
   const co = table('cohorts').find(c => c.id === e.cohort_id)
@@ -2983,7 +3144,7 @@ read('/admin/cohorts', admin, () => demoListCohorts(false))
 on('PATCH', '/admin/cohorts/:id', admin, ({ args, body }) => {
   const co = row('cohorts', args[0])
   if (co.status === 'CANCELLED') conflict('已取消的期班不可編輯。')
-  for (const key of ['name', 'description', 'enrollment_deadline', 'allow_drop_in', 'status']) {
+  for (const key of ['name', 'description', 'enrollment_deadline', 'allow_drop_in', 'status', 'max_leave_count', 'makeup_valid_days', 'makeup_category']) {
     if (Object.hasOwn(body, key) && body[key] !== undefined) co[key] = body[key]
   }
   return co
@@ -3021,6 +3182,7 @@ post('/admin/cohorts', admin, ({ body }) => {
   const totalPts = minor(body.total_points)
   const ptsPerSession = demoSplitPoints(totalPts, valid.length)
   const cohort = insert('cohorts', {
+    max_leave_count:body.max_leave_count ?? 0, makeup_valid_days:body.makeup_valid_days ?? 30, makeup_category:body.makeup_category || null,
     name: text(body.name).trim(), description: text(body.description).trim(),
     course_id: body.course_id, scheduled_teacher_id: body.scheduled_teacher_id, room_id: roomId,
     capacity: Number(body.capacity), min_students: Number(body.min_students ?? 0),
@@ -3032,7 +3194,7 @@ post('/admin/cohorts', admin, ({ body }) => {
     allow_drop_in: body.allow_drop_in === true, cancel_hours: Number(body.cancel_hours ?? 24), status: 'OPEN',
   })
   if (cohort.pricing_mode !== 'POINTS_ONLY' && cohort.direct_price_minor) {
-    const fixedUntil = new Date(date(valid[valid.length - 1].ends_at) + 7 * DAY).toISOString()
+    const fixedUntil = new Date(date(valid[valid.length - 1].ends_at) + Math.max(7, cohort.max_leave_count ? cohort.makeup_valid_days : 0) * DAY).toISOString()
     cohort.direct_plan_id = insert('card-plans', { name: '[期班] ' + cohort.name, price_minor: cohort.direct_price_minor, grant_points: cohort.total_points, category: '__COHORT__:' + cohort.id, plan_kind: 'COHORT', activation_mode: 'FIXED_PERIOD', fixed_from: offset(-1), fixed_until: fixedUntil, active: true }).id
     if (cohort.early_bird_price_minor) {
       cohort.early_bird_plan_id = insert('card-plans', { name: '[期班早鳥] ' + cohort.name, price_minor: cohort.early_bird_price_minor, grant_points: cohort.total_points, category: '__COHORT__:' + cohort.id, plan_kind: 'COHORT', activation_mode: 'FIXED_PERIOD', fixed_from: offset(-1), fixed_until: fixedUntil, active: true }).id
@@ -3387,7 +3549,7 @@ post('/admin/waiver-templates',admin,({ body }) => {
   for (const item of table('waiver-templates')) item.active = false
   return { ...insert('waiver-templates',{ title,content,version,active:true }),signed_count:0 }
 })
-function demoReceipt(order: Row) {
+function receiptSnapshot(order: Row) {
   if (order.status !== 'FULFILLED') throw new DemoError(409,'CONFLICT','ORDER_NOT_FULFILLED')
   const paid = only('payments','order_id',order.id)[0] ?? missing()
   const card = row('cards',order.card_id)
@@ -3396,7 +3558,7 @@ function demoReceipt(order: Row) {
   const amount = (status:string) => refunds.filter(item => item.status === status).reduce((sum,item) => sum+minor(item.amount_minor),0n)
   const approved = amount('APPROVED'), sent = amount('PAID'), total = approved+sent
   return {
-    receipt_no:'RCP-'+paid.id.slice(0,8).toUpperCase(),issued_at:paid.created_at,
+    receipt_no:order.receipt_no, issued_at:paid.created_at, buyer_title:'', buyer_tax_id:'', reprint_count:0,
     studio:publicFields(publicStudio(),['studio_name','studio_subtitle','contact_phone','contact_address','business_hours']),
     order:{ ...publicFields(order,['id','created_at','status','subtotal_minor','discount_minor','total_minor','coupon_code','cohort_id','special_session_id']),plan_name:order.plan_snapshot?.name ?? '',plan_kind:order.plan_snapshot?.plan_kind ?? 'GENERAL' },
     student:{ ...publicFields(pupil,['id','name','email','phone']),member_no:pupil.member_no ?? null },
@@ -3404,6 +3566,41 @@ function demoReceipt(order: Row) {
     card:publicFields(card,['id','status','original_points','balance_points','valid_from','expires_at','activate_by']),
     refund_summary:{ approved_refund_minor:approved.toString(),paid_refund_minor:sent.toString(),total_refunded_minor:total.toString(),net_paid_minor:(minor(paid.amount_minor)-total).toString() },
   }
+}
+function demoReceipt(order:Row) {
+  const snapshot = only('receipts','order_id',order.id)[0] ?? missing()
+  const { card, refund_summary } = receiptSnapshot(order)
+  return { ...snapshot, card, refund_summary }
+}
+for (const base of ['/me','/admin']) {
+  const role = base === '/me' ? st : admin
+  function orderFor(ctx:Context) {
+    const order = row('orders', ctx.args[0])
+    return base === '/me' ? belongs(order,'student_id',student(ctx)) : order
+  }
+  on('PATCH',base + '/orders/:id/receipt/buyer',role,ctx => {
+    const order = orderFor(ctx)
+    const receipt = only('receipts','order_id',order.id)[0] ?? missing()
+    if (ctx.body.buyer_tax_id !== undefined) {
+      const tax = text(ctx.body.buyer_tax_id).trim()
+      if (tax && !/^\d{8}$/.test(tax)) throw new DemoError(400,'INVALID','INVALID_TAX_ID')
+      receipt.buyer_tax_id = tax
+    }
+    if (ctx.body.buyer_title !== undefined) {
+      const title = text(ctx.body.buyer_title).trim()
+      assert(title.length <= 120, '抬頭最多 120 字')
+      receipt.buyer_title = title
+    }
+    return demoReceipt(order)
+  })
+  read(base + '/orders/:id/payment-info',role,ctx => {
+    const order = orderFor(ctx)
+    if (!['PENDING_PAYMENT','PENDING_REVIEW'].includes(order.status)) throw new DemoError(409,'ORDER_NOT_PAYABLE')
+    const bank = order.bank_account_id === 'demo-012'
+    return {order_id:order.id, ...publicFields(order,['status','total_minor','hold_expires_at','payment_due_at','last5','transfer_at']),
+      bank_code:bank ? '012' : null, bank_account:bank ? '0000000000000001' : null,
+      twqr:bank ? twqr('012','0000000000000001',minor(order.total_minor)) : null}
+  })
 }
 read('/me/orders/:id/receipt',st,ctx => demoReceipt(table('orders').find(item => item.id === ctx.args[0] && item.student_id === student(ctx)) ?? missing()))
 read('/admin/orders/:id/receipt',admin,({ args }) => demoReceipt(row('orders',args[0])))
@@ -3576,4 +3773,3 @@ export async function demoRequest(path: string, method: string, headers: Headers
 }
 
 resetDemo()
-

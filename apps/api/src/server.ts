@@ -40,7 +40,8 @@ import { accounting, nightly } from "./accounting.ts";
 import { imports } from "./imports.ts";
 import { series } from "./series.ts";
 import { erpReports } from "./erpReports.ts";
-import { line, dispatchPendingNotifications } from "./line.ts";
+import { line, dispatchPendingNotifications, enqueueNotification } from "./line.ts";
+import { substitutes } from "./substitutes.ts";
 import { announcements } from "./announcements.ts";
 import { cohorts } from "./cohorts.ts";
 import { parallel } from "./parallel.ts";
@@ -58,6 +59,8 @@ const management = [
 ] as const;
 const roleCode = z.enum([...management, "TEACHER", "STUDENT"]);
 const operations = new Set([
+  "substitute-requests",
+  "cohort-leaves",
   "analytics",
   "checkin",
   "teacher-courses",
@@ -169,6 +172,10 @@ function reauthPassword(
 }
 
 async function invalidateCredentials(s: Sql, user: string, keep?: string) {
+  await s.rows(
+    "update password_reset_tokens set used_at=clock_timestamp() where user_id=$1 and used_at is null",
+    user,
+  );
   await s.one(
     "update users set credential_version=credential_version+1 where id=$1 returning id",
     user,
@@ -228,6 +235,12 @@ async function lockManagedUser(
   }
   return old;
 }
+type ResetDelivery = { userId: string; email: string; token: string; expiresAt: string };
+let passwordResetSink: ((payload: ResetDelivery) => void) | null = null;
+export function setPasswordResetSink(fn: typeof passwordResetSink) {
+  passwordResetSink = fn;
+}
+
 const loginFailures = new Map<string, { count: number; resetAt: number }>();
 
 export function resetLoginFailures() {
@@ -305,6 +318,11 @@ async function insertSession(
 
 // Only expose known business codes. Database diagnostics stay internal.
 const businessCodes = new Set([
+  "ALREADY_CHECKED_IN", "SESSION_HAS_ATTENDANCE", "LATE_CANCEL_CONFIRM_REQUIRED",
+  "LEAVE_LIMIT_REACHED", "LEAVE_DEADLINE_PASSED", "COHORT_LEAVE_NOT_ALLOWED",
+  "MAKEUP_EXPIRED", "MAKEUP_CATEGORY_MISMATCH", "MAKEUP_ALREADY_REDEEMED",
+  "SUBSTITUTE_REQUEST_EXISTS", "TEACHER_CONFLICT", "INVALID_RESET_TOKEN",
+  "INVALID_TAX_ID", "ORDER_NOT_PAYABLE",
   "MIXED_REFUND_SOURCE",
   "PRICE_CHANGED",
   "ATTENDANCE_CHANGED",
@@ -691,9 +709,10 @@ export async function build() {
                   fail("IDEMPOTENCY_CONFLICT");
                 if (!canSeeFinance(u.roles) && (
                   path === "/admin/bookings" || path === "/admin/bookings/preview" ||
-                  path === "/admin/cohorts/:id/withdraw"
+                  path === "/admin/cohorts/:id/withdraw" ||
+                  path === "/admin/bookings/:id/cohort-leave"
                 )) {
-                  const { value_charged_minor, refunded_value_minor, ...safe } = prev.response;
+                  const { value_charged_minor, refunded_value_minor, value_released_minor, ...safe } = prev.response;
                   if (safe.allocations) safe.allocations = safe.allocations.map(
                     ({ amount_minor, ...item }: Record<string, unknown>) => item);
                   return safe;
@@ -712,6 +731,10 @@ export async function build() {
             }
             const c: Ctx = { s, u, r, reply, ref: ref || "" };
             const out = await fn(c, b);
+            // LINE needs the message body, but outbox viewers must never receive reset codes.
+            if (path === "/admin/notifications" && Array.isArray(out))
+              return out.map(row => row.event_type === "PASSWORD_RESET"
+                ? { ...row, payload: { title: "密碼重設" }, last_error: null } : row);
             afterCommit = c.afterCommit;
             if (write) {
               const maskSecretCode =
@@ -765,6 +788,62 @@ export async function build() {
   }));
   const email = z.email().toLowerCase(),
     password = z.string().min(12).max(256);
+  const requestReset = z.strictObject({ email });
+  const confirmReset = z.strictObject({ token: str, new_password: password });
+  app.post("/api/v1/auth/password-reset/request", {
+    config: { rateLimit: { max: process.env.ISOLATED_TEST === "1" ? 5000 : 5, timeWindow: "1 minute" } },
+  }, async (r, reply) => {
+    reply.header("cache-control", "no-store");
+    const b = requestReset.parse(r.body);
+    const raw = token(), ip = clientIp(r);
+    const delivery = await tx(async s => {
+      const user = await s.maybe(
+        "select id,email from users where email=$1 and status='ACTIVE' for update", b.email);
+      await s.insert("audit_logs", {
+        actor_id: null, action: "POST /auth/password-reset/request", ip, epoch: epoch(),
+        reason: "PASSWORD_RESET_REQUEST", detail: { user_id: user?.id },
+      });
+      if (!user) return;
+      await s.rows("update password_reset_tokens set used_at=clock_timestamp() where user_id=$1 and used_at is null", user.id);
+      const reset = await s.one(
+        `insert into password_reset_tokens(user_id,token_hash,expires_at,requested_ip)
+         values($1,$2,clock_timestamp()+interval '30 minutes',$3) returning id,expires_at`,
+        user.id, digest(raw), ip);
+      if (await s.maybe("select from external_identities where user_id=$1 and provider='LINE'", user.id))
+        await enqueueNotification(s, {
+          user_id: user.id, event_type: "PASSWORD_RESET", dedupe_key: "reset:" + reset.id,
+          title: "密碼重設",
+          body: "請在忘記密碼頁輸入以下重設碼並設定新密碼，30 分鐘內有效。請勿轉傳。若非本人申請，請忽略。\n" + raw,
+        });
+      return { userId: user.id, email: user.email, token: raw, expiresAt: reset.expires_at.toISOString() };
+    });
+    if (delivery) passwordResetSink?.(delivery);
+    return { ok: true, message: "若帳號存在，我們已透過綁定的通知管道發送重設資訊。" };
+  });
+  app.post("/api/v1/auth/password-reset/confirm", {
+    config: { rateLimit: { max: 10, timeWindow: "1 minute" } },
+  }, async (r, reply) => {
+    reply.header("cache-control", "no-store");
+    const b = confirmReset.parse(r.body);
+    const passwordHash = await hash(b.new_password);
+    const account = await tx(async s => {
+      const reset = await s.maybe(
+        `select pr.id,u.id user_id,u.email from password_reset_tokens pr join users u on u.id=pr.user_id
+         where pr.token_hash=$1 and pr.used_at is null and pr.expires_at>clock_timestamp()
+           and u.status='ACTIVE' for update of u,pr`, digest(b.token));
+      if (!reset) fail("CONFLICT", 409, "INVALID_RESET_TOKEN");
+      await s.rows("update users set password_hash=$2 where id=$1", reset.user_id, passwordHash);
+      // Consumes the token, increments credential_version once and revokes every device.
+      await invalidateCredentials(s, reset.user_id);
+      await s.insert("audit_logs", {
+        actor_id: reset.user_id, action: "POST /auth/password-reset/confirm",
+        ip: clientIp(r), epoch: epoch(), reason: "PASSWORD_RESET_CONFIRM", detail: { reset_id: reset.id },
+      });
+      return reset.email;
+    });
+    clearLoginFailure(account);
+    return { ok: true };
+  });
   route("GET", "/public/waiver", "PUBLIC", empty, ({ s }) =>
     s.one(activeWaiver),
   );
@@ -1350,6 +1429,7 @@ export async function build() {
     analytics,
     settings,
     catalog,
+    substitutes,
     sales,
     bookings,
     appointments,

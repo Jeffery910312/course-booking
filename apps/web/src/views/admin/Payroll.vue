@@ -31,7 +31,7 @@ const rule = ref<Row>()
 const ruleOpen = ref(false)
 const tiers = ref<{ people: string; points: string; amount: string }[]>([])
 const values = reactive<Record<string, string | boolean>>({})
-const simForm = reactive({ people: '3', unit_points: '1.5', unit_value: '400', duration_minutes: '60' })
+const simForm = reactive({ attended_count: '3', payable_count: '3', unit_points: '1.5', unit_value: '400', duration_minutes: '60' })
 const simResult = ref<PaySimulateResult>()
 const simAction = useAction()
 const kinds = ['ATTENDANCE_TIER', 'POINT_TIER', 'BASE_SALARY', 'PER_SESSION', 'HOURLY', 'BASE_PLUS_HEAD', 'BASE_PLUS_POINT', 'PER_POINT', 'REVENUE_SHARE']
@@ -155,7 +155,10 @@ function simulateRule() {
   return simAction.run(async () => {
     const ruleType = String(values.rule_type || '')
     if (!ruleType) throw new Error('請先選擇計薪方式。')
-    const people = Number(simForm.people)
+    const people = Number(simForm.payable_count)
+    const attended_count = Number(simForm.attended_count)
+    if ([simForm.payable_count,simForm.attended_count].some(n => String(n).trim() === '') ||
+      !Number.isSafeInteger(attended_count) || attended_count < 0 || attended_count > people) throw new Error('請輸入兩欄人數，實際出席不得超過計薪人數。')
     const duration = Number(simForm.duration_minutes)
     if (!Number.isInteger(people) || people < 0) throw new Error('模擬計薪人數須為非負整數。')
     if (!Number.isInteger(duration) || duration < 1 || duration > 1440) throw new Error('課程時長須為 1 至 1440 分鐘。')
@@ -171,7 +174,7 @@ function simulateRule() {
       min_guarantee_minor: ruleType === 'BASE_SALARY' ? '0' : (values.min_guarantee_minor ? decimalToMinor(String(values.min_guarantee_minor)) : '0'),
       guarantee_mode: ruleType === 'BASE_SALARY' ? 'IF_ATTENDED' : String(values.guarantee_mode || 'IF_ATTENDED'),
       tiers: (ruleType === 'ATTENDANCE_TIER' || ruleType === 'POINT_TIER') ? buildTiers(ruleType) : [],
-      people,
+      people, attended_count,
       unit_points: unitPts,
       unit_value_minor: decimalToMinor(simForm.unit_value),
       duration_minutes: duration,
@@ -294,7 +297,8 @@ function payment(id: string) {
           <button type="button" class="secondary small" :disabled="simAction.busy.value || edit.busy.value" @click="simulateRule">試算薪資</button>
         </div>
         <div class="form-grid">
-          <label>模擬計薪人數<input v-model="simForm.people" type="number" min="0" step="1" :disabled="simAction.busy.value" /></label>
+          <label>實際出席人數<input v-model="simForm.attended_count" type="number" min="0" step="1" :disabled="simAction.busy.value" /></label>
+          <label>計薪人數（含計薪未到者）<input v-model="simForm.payable_count" type="number" min="0" step="1" :disabled="simAction.busy.value" /></label>
           <label>單人課程點數<input v-model="simForm.unit_points" inputmode="decimal" :disabled="simAction.busy.value" /></label>
           <label>模擬單人課值（元）<input v-model="simForm.unit_value" inputmode="decimal" :disabled="simAction.busy.value" /></label>
           <label>課程時長（分）<input v-model="simForm.duration_minutes" type="number" min="1" max="1440" :disabled="simAction.busy.value" /></label>
@@ -302,9 +306,9 @@ function payment(id: string) {
         <Feedback :busy="simAction.busy.value" :error="simAction.error.value" />
         <div v-if="simResult" class="stack">
           <div class="section-head">
-            <strong>試算結果</strong>
+            <strong>試算結果 · 出席 {{ simResult.attended_count }} 人／計薪 {{ simResult.payable_count }} 人</strong>
             <span v-if="simResult.guarantee_applied" class="badge good">已觸發保底開課</span>
-            <span v-else class="badge">依公式實計</span>
+            <span v-else class="badge">未觸發保底，依公式實計</span>
           </div>
           <div class="metrics">
             <div><small class="quiet">計薪總點數</small><strong>{{ points(simResult.total_points) }}</strong></div>

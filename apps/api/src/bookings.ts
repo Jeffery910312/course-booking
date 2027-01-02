@@ -19,7 +19,7 @@ import {
   type Ctx,
   type Route,
 } from "./core.ts";
-import { validity, expire, cards } from "./cards.ts";
+import { validity, expire, cards, dedicated } from "./cards.ts";
 import { snapshot } from "./payroll.ts";
 import { enqueueNotification } from "./line.ts";
 
@@ -35,7 +35,7 @@ export const avatarProjection = `case
   when u.avatar_mode='CUSTOM' then u.avatar_data_url
   when u.avatar_mode='LINE' and ei.picture_url ~ '^https://' then ei.picture_url
   else null end as avatar_url`;
-const studentIdentity = `coalesce(nullif(btrim(u.real_name),''),d.name) as real_name,
+export const studentIdentity = `coalesce(nullif(btrim(u.real_name),''),d.name) as real_name,
   u.nickname,${avatarProjection}`;
 
 const checkinTtl = 300;
@@ -255,7 +255,7 @@ function checkinRoutes(route: Route) {
     };
   });
 }
-function taipeiTime(date: Date) {
+export function taipeiTime(date: Date) {
   return new Intl.DateTimeFormat("sv-SE", {
     timeZone: "Asia/Taipei",
     year: "numeric",
@@ -289,6 +289,8 @@ export interface ReserveOptions {
   bypassBookingWindow?: boolean;
   promoted?: boolean;
   dedicatedCardId?: string;
+  allowedDedicatedCardIds?: string[];
+  skipCohortDropInGuard?: boolean;
   pointsOverride?: bigint;
   suppressNotification?: boolean;
   cohortEnrollmentId?: string;
@@ -322,6 +324,9 @@ export async function reserveSession(
     suppressNotification = false,
   } = opts;
   const { s } = c;
+  if (!opts.skipCohortDropInGuard)
+    ensure((!a.cohort_id && a.session_kind !== "COHORT") || a.allow_drop_in, "COHORT_ENROLL_ONLY");
+  if (!dedicatedCardId) ensure(a.pricing_mode !== "CASH_ONLY", "CASH_ONLY_SESSION");
   ensure(a.starts_at > new Date(), "STARTED");
   if (!opts.bypassBookingWindow && !promoted && !dedicatedCardId && !opts.cohortEnrollmentId) {
     checkBookingWindow(a);
@@ -358,10 +363,10 @@ export async function reserveSession(
     )
     .filter(
       (x) =>
-        (dedicatedCardId
-          ? true
-          : !x.plan_snapshot.category ||
-            x.plan_snapshot.category === a.category) &&
+        (dedicatedCardId ||
+          (dedicated(x)
+            ? opts.allowedDedicatedCardIds?.includes(x.id)
+            : !x.plan_snapshot.category || x.plan_snapshot.category === a.category)) &&
         x.valid_from <= a.starts_at &&
         a.starts_at <= x.expires_at &&
         (x.status === "ACTIVE" || a.starts_at <= x.activate_by),
@@ -519,10 +524,17 @@ export async function promoteWaitlist(c: Ctx, a: any) {
   )
     return;
   const queue = await c.s.rows(
-    "select * from waitlist_entries where session_id=$1 and status='WAITING' order by queue_no for update",
+    `select w.*,u.status user_status from waitlist_entries w
+     join students d on d.id=w.student_id join users u on u.id=d.user_id
+     where w.session_id=$1 and w.status='WAITING' order by w.queue_no
+     for update of w for share of u`,
     a.id,
   );
   for (const w of queue) {
+    if (w.user_status !== "ACTIVE") {
+      await c.s.rows("update waitlist_entries set status='EXPIRED' where id=$1", w.id);
+      continue;
+    }
     await c.s.rows("savepoint try_wait");
     try {
       await reserveSession(c, a, w.student_id, { promoted: true });
@@ -542,6 +554,13 @@ export async function promoteWaitlist(c: Ctx, a: any) {
       );
     }
   }
+}
+export async function releaseBookedSeat(c: Ctx, a: any) {
+  const row = await c.s.one(
+    "update class_sessions set booked_count=booked_count-1 where id=$1 returning booked_count",
+    a.id,
+  );
+  if (a.allow_drop_in) await promoteWaitlist(c, { ...a, booked_count: row.booked_count });
 }
 // The caller holds the same session row lock used for reservations and attendance.
 export async function cancelSession(c: Ctx, a: any, automatic: boolean) {
@@ -629,11 +648,6 @@ export function bookings(route: Route) {
     admin = false,
   ) {
     const a = await loadSessionForBooking(c, sid);
-    ensure(
-      a.session_kind !== "COHORT" || a.allow_drop_in,
-      "COHORT_ENROLL_ONLY",
-    );
-    ensure(a.pricing_mode !== "CASH_ONLY", "CASH_ONLY_SESSION");
     if (admin) await counterStudent(c.s, student);
     const result = await reserveSession(c, a, student, { preview, bypassBookingWindow: admin });
     if (!admin || canSeeFinance(c.u.roles)) return result;
@@ -659,7 +673,19 @@ export function bookings(route: Route) {
   );
   route("GET", "/me/bookings", "STUDENT", empty, async ({ s, u }) =>
     s.rows(
-      "select b.*,t.name teacher_name,c.name course_name,a.special_title,a.session_kind,r.name room_name from bookings b join class_sessions a on a.id=b.session_id join courses c on c.id=a.course_id join teachers t on t.id=a.actual_teacher_id left join rooms r on r.id=a.room_id where b.student_id=$1 and b.status<>'VOIDED' order by b.starts_at desc",
+      `select b.*,t.name teacher_name,c.name course_name,a.special_title,a.session_kind,r.name room_name,
+         a.allow_drop_in,a.cohort_id,ch.name cohort_name,
+         (b.status='CONFIRMED' and a.starts_at>now() and ar.id is null
+           and (b.cohort_enrollment_id is null or a.allow_drop_in)) can_cancel,
+         (b.status='CONFIRMED' and b.cohort_enrollment_id is not null and a.starts_at>now()
+           and ar.id is null and now()<=b.free_cancel_until and ch.max_leave_count>0
+           and (select count(*) from cohort_leave_requests l
+                where l.cohort_enrollment_id=b.cohort_enrollment_id)<ch.max_leave_count) can_request_leave
+       from bookings b join class_sessions a on a.id=b.session_id
+       join courses c on c.id=a.course_id join teachers t on t.id=a.actual_teacher_id
+       left join rooms r on r.id=a.room_id left join cohorts ch on ch.id=a.cohort_id
+       left join attendance_records ar on ar.booking_id=b.id
+       where b.student_id=$1 and b.status<>'VOIDED' order by b.starts_at desc`,
       u.student_id,
     ),
   );
@@ -725,7 +751,7 @@ export function bookings(route: Route) {
       u.student_id,
     ),
   );
-  async function cancelBooking(c: Ctx, admin = false, waive = false) {
+  async function cancelBooking(c: Ctx, admin = false, waive = false, acceptLateCancel = true) {
     const { s, u, ref } = c;
     const target = await s.one(
       "select b.session_id,d.user_id from bookings b join students d on d.id=b.student_id where b.id=$1 and ($2::boolean or b.student_id=$3)",
@@ -738,16 +764,16 @@ export function bookings(route: Route) {
       "select * from bookings where id=$1 and status='CONFIRMED' for update",
       ref,
     );
+    ensure(!(await s.maybe("select 1 from attendance_records where booking_id=$1", b.id)), "ALREADY_CHECKED_IN");
     if (b.cohort_enrollment_id && !a.allow_drop_in) {
       const code = "COHORT_WITHDRAW_REQUIRED";
       throw Object.assign(new Failure(409, "CONFLICT", code), { code });
     }
-    ensure(a.starts_at > new Date());
-    const out = await settleBooking(
-      c,
-      b,
-      waive || new Date() <= b.free_cancel_until ? "CANCELLED" : "LATE_CANCEL",
-    );
+    const now = new Date();
+    ensure(a.starts_at > now);
+    const late = !waive && now > b.free_cancel_until;
+    if (late && !acceptLateCancel) fail("CONFLICT", 409, "LATE_CANCEL_CONFIRM_REQUIRED");
+    const out = await settleBooking(c, b, late ? "LATE_CANCEL" : "CANCELLED");
     await enqueueNotification(s, {
       user_id: target.user_id,
       event_type: "BOOKING_CANCELLED",
@@ -759,16 +785,13 @@ export function bookings(route: Route) {
           : "您已取消預約，點數已原路退還至原課卡。",
       meta: { booking_id: out.id, session_id: a.id, status: out.status },
     });
-    await s.rows(
-      "update class_sessions set booked_count=booked_count-1 where id=$1",
-      a.id,
-    );
-    a.booked_count--;
-    await promoteWaitlist(c, a);
+    await releaseBookedSeat(c, a);
     return out;
   }
-  route("POST", "/bookings/:id/cancel", "STUDENT", empty, (c) =>
-    cancelBooking(c),
+  route(
+    "POST", "/bookings/:id/cancel", "STUDENT",
+    z.strictObject({ accept_late_cancel: z.boolean().optional() }).optional(),
+    (c, b) => cancelBooking(c, false, false, b?.accept_late_cancel),
   );
   route(
     "POST",

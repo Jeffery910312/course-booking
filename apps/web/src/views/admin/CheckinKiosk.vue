@@ -36,7 +36,9 @@ function focusBlank(event: MouseEvent) {
   if (!window.getSelection()?.toString()) scanner.value?.focus()
 }
 function refresh() {
-  if (!kiosk.value) return state.load(() => get<CheckinBoard>('/admin/checkin/today'), value => { board.value = value })
+  return state.load(() => get<CheckinBoard>('/admin/checkin/today'), value => {
+    board.value = kiosk.value ? { ...value, recent_checkins: [] } : value
+  })
 }
 function checked(result: CheckinResult) {
   if (!kiosk.value) { void refresh(); return }
@@ -76,23 +78,60 @@ function exit() {
   })
 }
 function toggleSound() { sound.value = !sound.value; if (sound.value) prepareCheckinSound() }
+const canWake = typeof navigator.wakeLock?.request === 'function'
+const keepAwake = ref(false)
+const wakeIssue = ref(false)
+let wake: WakeLockSentinel | undefined
+let wakeRevision = 0
+async function syncWake() {
+  const revision = ++wakeRevision
+  wakeIssue.value = false
+  if (!keepAwake.value || document.hidden) {
+    const previous = wake
+    wake = undefined
+    await previous?.release().catch(() => {})
+    return
+  }
+  if (wake && !wake.released) return
+  try {
+    const next = await navigator.wakeLock.request('screen')
+    if (revision !== wakeRevision) { await next.release(); return }
+    wake = next
+    next.addEventListener('release', () => {
+      if (wake === next && !document.hidden && keepAwake.value) wakeIssue.value = true
+    })
+  } catch { if (revision === wakeRevision) wakeIssue.value = true }
+}
+function resume() {
+  void syncWake()
+  if (document.hidden) return
+  clock.value = new Date()
+  void refresh()
+  if (!unlocking.value) scanner.value?.focus()
+}
 onMounted(() => {
+  document.addEventListener('visibilitychange', resume)
   void refresh()
   interval = window.setInterval(() => {
     clock.value = new Date()
     if (!kiosk.value && clock.value.getSeconds() % 30 === 0 && !state.busy.value) void refresh()
   },1000)
 })
-onUnmounted(() => { clearFeedback(); window.clearInterval(interval); state.reset() })
+onUnmounted(() => {
+  document.removeEventListener('visibilitychange', resume)
+  keepAwake.value = false
+  void syncWake()
+  clearFeedback(); window.clearInterval(interval); state.reset() })
 </script>
 
 <template>
   <div v-if="!kiosk" class="stack" @click="focusBlank">
     <section class="panel stack">
       <div class="section-head"><span class="badge good">USB 掃碼器就緒（SUNMI NS010 / 鍵盤掃碼）</span><div class="actions">
+        <label v-if="canWake" class="check-label"><input type="checkbox" v-model="keepAwake" @change="syncWake" />保持螢幕常亮<span v-if="wakeIssue" role="status">（暫不可用）</span></label>
         <button class="secondary small" :aria-pressed="sound" @click="toggleSound">提示音{{ sound ? '開啟' : '關閉' }}</button>
         <button class="secondary small" :disabled="state.busy.value" @click="refresh">重新整理</button>
-        <button class="primary small" :disabled="transition.busy.value" @click="enter">啟動自助報到看板</button>
+        <button class="primary small" :disabled="transition.busy.value || !!scanner?.backlog" @click="enter">啟動自助報到看板</button>
       </div></div>
       <CheckinScanner ref="scanner" endpoint="/admin/checkin/scan" inline :sound="sound" @checked="checked" />
     </section>
@@ -116,7 +155,8 @@ onUnmounted(() => { clearFeedback(); window.clearInterval(interval); state.reset
   </div>
   <Teleport v-else to="body">
     <main class="self-checkin" aria-label="學員自助報到看板" @click="focusBlank">
-      <div class="actions end self-controls"><button class="secondary small" :aria-pressed="sound" @click="toggleSound">音效{{ sound ? '開啟' : '關閉' }}</button><button class="secondary small" @click="unlocking = true">結束自助模式</button></div>
+      <div class="actions end self-controls"><label v-if="canWake" class="check-label"><input type="checkbox" v-model="keepAwake" @change="syncWake" />保持螢幕常亮<span v-if="wakeIssue" role="status">（暫不可用）</span></label>
+        <button class="secondary small" :aria-pressed="sound" @click="toggleSound">音效{{ sound ? '開啟' : '關閉' }}</button><button class="secondary small" :disabled="!!scanner?.backlog" @click="unlocking = true">結束自助模式</button></div>
       <section class="self-content stack">
         <BrandMark /><time>{{ taipei.format(clock) }}</time>
         <Transition name="checkin-feedback" mode="out-in">

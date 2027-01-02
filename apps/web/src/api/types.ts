@@ -122,6 +122,9 @@ export interface Allocation extends Omit<AllocationDTO, 'expires_at'> {
   expires_at: string | null
 }
 export interface Preview extends Omit<PreviewDTO, 'allocations'> {
+  can_cancel?: boolean
+  can_request_leave?: boolean
+  cohort_name?: string | null
   student_id: string
   starts_at: string
   ends_at: string
@@ -142,7 +145,22 @@ export interface Waitlist {
   queue_no: string | number
   status: string
 }
+export interface OrderReceipt {
+  buyer_title:string; buyer_tax_id:string; reprint_count:number
+  receipt_no:string; issued_at:string
+  studio:Pick<import('../lib/branding').StudioSettings,'studio_name'|'studio_subtitle'|'contact_phone'|'contact_address'|'business_hours'>
+  student:{ name:string; member_no:string|null; email:string; phone:string|null }
+  order:{ plan_name:string; subtotal_minor:string; discount_minor:string; total_minor:string; coupon_code:string|null }
+  payment:{ method:string; last5:string|null; reference:string }
+  card:{ original_points:string; valid_from:string|null; expires_at:string|null; activate_by:string|null }
+  refund_summary:{ approved_refund_minor:string; paid_refund_minor:string; total_refunded_minor:string; net_paid_minor:string }
+}
 export interface Order extends Partial<Pick<OrderDTO, 'twqr'>>, Omit<OrderDTO, 'twqr'> {
+  receipt_no?: string | null
+  hold_expires_at?: string | null
+  payment_due_at?: string | null
+  bank_code?: string | null
+  bank_account?: string | null
   student_id: string
   plan_name?: string | null
   student_name?: string | null
@@ -576,6 +594,8 @@ export type PricingMode = 'POINTS_ONLY' | 'CASH_ONLY' | 'HYBRID'
 export type GuaranteeMode = 'IF_ATTENDED' | 'ALWAYS_IF_COMPLETED'
 
 export interface PaySimulateResult {
+  payable_count: number
+  attended_count: number
   people: number
   total_points: string
   revenue_minor: string
@@ -585,6 +605,9 @@ export interface PaySimulateResult {
   final_amount_minor: string
 }
 export interface Cohort {
+  max_leave_count?: number
+  makeup_valid_days?: number
+  makeup_category?: string | null
   id: string
   name: string
   description: string

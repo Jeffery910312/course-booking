@@ -157,22 +157,20 @@ it("refuses receipts for pending payment, pending review and cancelled orders", 
   await expectBlocked();
 });
 
-it("returns the settled discounted sale and current studio branding", async () => {
+it("returns the settled discounted sale and studio branding at issuance", async () => {
   const coupon = await call(finance, "/admin/coupons", {
     code: "RECEIPT60",
     name: "Receipt discount",
     discount_type: "FIXED_AMOUNT",
     discount_minor: "100000",
   });
-  const { order, settled, reference } = await purchase(coupon.code);
   await pool.query(
     "update studio_settings set studio_name=$1,contact_address=$2 where id=1",
     ["日光教室", "台北市中山區測試路 60 號"],
   );
+  const { order, settled, reference } = await purchase(coupon.code);
   const receipt = await call(student, memberReceipt(order.id));
-  expect(receipt.receipt_no).toBe(
-    "RCP-" + settled.payment_id.slice(0, 8).toUpperCase(),
-  );
+  expect(receipt.receipt_no).toMatch(/^RCP-\d{6}-\d{6}$/);
   expect(receipt.issued_at).toBe(receipt.payment.paid_at);
   expect(receipt.studio).toMatchObject({
     studio_name: "日光教室",

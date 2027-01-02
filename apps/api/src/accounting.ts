@@ -344,6 +344,30 @@ export async function expireSeatHolds(s: Sql) {
   return seats;
 }
 
+export async function expireUnpaidOrders(s: Sql) {
+  const orders = await s.rows(`select o.id from orders o
+    where o.status='PENDING_PAYMENT' and o.payment_due_at is not null
+      and o.payment_due_at<=statement_timestamp()
+      and not exists(select from order_seat_holds h where h.order_id=o.id and h.status='ACTIVE')
+    order by o.id for update of o skip locked`);
+  if (!orders.length) return orders;
+  const actor = await s.one(
+    "select id from users where email='system@internal.invalid'",
+  );
+  for (const order of orders) {
+    await cancelPendingOrder(s, order.id, "PAYMENT_EXPIRED");
+    await s.insert("audit_logs", {
+      actor_id: actor.id,
+      action: "PAYMENT_EXPIRED",
+      ip: "local",
+      reason: "automatic",
+      epoch: epoch(),
+      detail: { order_id: order.id, previous_status: "PENDING_PAYMENT" },
+    });
+  }
+  return orders;
+}
+
 export async function nightly() {
   const tasks: Record<string, (s: Sql) => Promise<unknown>> = {
     cleanupAuth: async (s) => {
@@ -378,6 +402,7 @@ export async function nightly() {
         ),
       } as Ctx),
     expireSeatHolds,
+    expireUnpaidOrders,
     scanScheduledNotifications,
     check: async (s) => {
       if (

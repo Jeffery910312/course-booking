@@ -17,11 +17,14 @@ import {
   type Route,
   type Sql,
 } from "./core.ts";
-import { validity } from "./cards.ts";
+import { dedicated, validity } from "./cards.ts";
 import { quote as baseQuote, orderInput } from "./coupons.ts";
 import {
   loadSessionForBooking,
-  promoteWaitlist,
+  releaseBookedSeat,
+  lineIdentityJoin,
+  studentIdentity,
+  taipeiTime,
   checkCapacity,
   reserveSession,
   settleBooking,
@@ -52,7 +55,20 @@ const cancellationKeys = Object.keys(
   cancellationFields,
 ) as (keyof typeof cancellationFields)[];
 
+const bookingWindowFields = {
+  booking_open_mode: z.enum(["IMMEDIATE", "DAYS_BEFORE"]).optional(),
+  booking_open_days_before: z.int().min(1).max(365).nullable().optional(),
+  booking_open_minute: z.int().min(0).max(1439).nullable().optional(),
+  booking_close_minutes_before: z.int().min(0).max(10080).optional(),
+};
+const leaveFields = {
+  max_leave_count: z.int().min(0).max(50).optional(),
+  makeup_valid_days: z.int().min(1).max(365).optional(),
+  makeup_category: z.string().trim().max(80).nullable().optional(),
+};
+
 const cohortPreviewSchema = z.strictObject({
+  ...bookingWindowFields,
   course_id: id,
   scheduled_teacher_id: id,
   room_id: id.nullable().optional(),
@@ -65,6 +81,8 @@ const cohortPreviewSchema = z.strictObject({
 });
 
 const createCohortSchema = z.strictObject({
+  ...bookingWindowFields,
+  ...leaveFields,
   name: str,
   description: z.string().trim().max(4000).default(""),
   course_id: id,
@@ -90,6 +108,9 @@ const createCohortSchema = z.strictObject({
 
 const createSpecialSchema = z.strictObject({
   ...cancellationFields,
+  ...bookingWindowFields,
+  booking_open_mode: z.enum(["IMMEDIATE", "DAYS_BEFORE", "FIXED_TIME"]).optional(),
+  booking_open_at: time.nullable().optional(),
   course_id: id,
   scheduled_teacher_id: id,
   room_id: id.nullable().optional(),
@@ -371,6 +392,15 @@ async function enrollCohortInternal(
 
   let sessionPoints: bigint[];
   if (dedicatedCardId) {
+    // A pending order can predate a change to the cohort's leave policy.
+    // Only extend a newly issued card here, never an existing card at redemption.
+    if (cohort.max_leave_count > 0) {
+      await s.rows(
+        `update student_cards set expires_at=$3::timestamptz + make_interval(days => $4)
+         where id=$1 and student_id=$2 and expires_at < $3::timestamptz + make_interval(days => $4)`,
+        dedicatedCardId, studentId, sessions[sessions.length - 1].ends_at, cohort.makeup_valid_days,
+      );
+    }
     const card = await s.one(
       "select balance_points from student_cards where id=$1 and student_id=$2 for update",
       dedicatedCardId,
@@ -386,7 +416,7 @@ async function enrollCohortInternal(
       "select * from student_cards where student_id=$1 and status in ('ACTIVE','PENDING_ACTIVATION') and balance_points>0 order by id",
       studentId,
     );
-    const working = rawCards.map((x) => ({
+    const working = rawCards.filter((x) => !dedicated(x)).map((x) => ({
       ...x,
       balance: BigInt(x.balance_points),
       value: BigInt(x.available_value_minor),
@@ -484,6 +514,7 @@ async function enrollCohortInternal(
   for (let i = 0; i < sessions.length; i++) {
     const bk = await reserveSession(c, sessions[i], studentId, {
       dedicatedCardId,
+      skipCohortDropInGuard: true,
       cohortEnrollmentId,
       pointsOverride: sessionPoints[i],
       suppressNotification: true,
@@ -661,7 +692,128 @@ function pick(row: Record<string, unknown>, keys: string[]) {
   return Object.fromEntries(keys.map((k) => [k, row[k]]));
 }
 
+function visibleLeave(c: Ctx, leave: Record<string, any>, admin: boolean) {
+  if (!admin || canSeeFinance(c.u.roles)) return leave;
+  const { value_released_minor, ...rest } = leave;
+  return rest;
+}
+
+async function requestLeave(c: Ctx, admin: boolean, reason: string) {
+  const { s, u, ref } = c;
+  // Match withdrawal's lock order and serialize the leave quota per enrollment.
+  const policy = await s.one(
+    `select ch.id,ch.name,ch.max_leave_count,ch.makeup_valid_days,ch.makeup_category,
+       ce.id enrollment_id,b.session_id,d.user_id
+     from cohorts ch join cohort_enrollments ce on ce.cohort_id=ch.id
+     join bookings b on b.cohort_enrollment_id=ce.id join students d on d.id=b.student_id
+     where b.id=$1 and b.status='CONFIRMED' and ce.status='ENROLLED'
+       and ce.student_id=b.student_id and ($2::boolean or b.student_id=$3)
+     for update of ch,ce`,
+    ref, admin, u.student_id,
+  );
+  const a = await loadSessionForBooking(c, policy.session_id);
+  const b = await s.one(
+    `select * from bookings where id=$1 and status='CONFIRMED'
+     and cohort_enrollment_id=$2 for update`,
+    ref, policy.enrollment_id,
+  );
+  ensure(a.cohort_id === policy.id && policy.max_leave_count > 0, "COHORT_LEAVE_NOT_ALLOWED");
+  const now = new Date();
+  ensure(a.starts_at > now, "STARTED");
+  ensure(!(await s.maybe("select 1 from attendance_records where booking_id=$1", ref)), "ALREADY_CHECKED_IN");
+  ensure(admin || now <= b.free_cancel_until, "LEAVE_DEADLINE_PASSED");
+  const { used } = await s.one(
+    "select count(*)::int used from cohort_leave_requests where cohort_enrollment_id=$1",
+    policy.enrollment_id,
+  );
+  ensure(used < policy.max_leave_count, "LEAVE_LIMIT_REACHED");
+  const source = await s.one(
+    "select card_id from booking_card_allocations where booking_id=$1 order by points desc,card_id limit 1",
+    ref,
+  );
+  await settleBooking(c, b, "CANCELLED");
+  await releaseBookedSeat(c, a);
+  const leave = await s.one(
+    `insert into cohort_leave_requests(
+       cohort_id,cohort_enrollment_id,booking_id,student_id,source_card_id,
+       points_released,value_released_minor,makeup_category,makeup_expires_at,status,reason,requested_by
+     ) values ($1,$2,$3,$4,$5,$6,$7,$8,
+       greatest(clock_timestamp(),$9::timestamptz)+make_interval(days => $10),'APPROVED',$11,$12)
+     returning *`,
+    policy.id, policy.enrollment_id, ref, b.student_id, source.card_id,
+    b.points_charged, b.value_charged_minor, policy.makeup_category ?? a.category,
+    a.starts_at, policy.makeup_valid_days, reason, u.id,
+  );
+  await enqueueNotification(s, {
+    user_id: policy.user_id,
+    event_type: "COHORT_LEAVE_APPROVED",
+    dedupe_key: "cohort_leave_approved:" + leave.id,
+    title: "期班請假成功通知",
+    body: `「${policy.name}」請假成功，點數已退回原課卡。請選擇 ${taipeiTime(leave.makeup_expires_at)} 前開課的場次補課。`,
+    meta: { leave_id: leave.id, booking_id: ref, makeup_expires_at: leave.makeup_expires_at },
+  });
+  return visibleLeave(c, leave, admin);
+}
+
+async function listLeaves(c: Ctx, admin: boolean) {
+  const rows = await c.s.rows(
+    `select l.*,ch.name cohort_name,k.name course_name,b.starts_at original_starts_at,
+       (l.status='APPROVED' and l.makeup_expires_at<now()) expired
+       ${admin ? ", " + studentIdentity : ""}
+     from cohort_leave_requests l join cohorts ch on ch.id=l.cohort_id
+     join courses k on k.id=ch.course_id join bookings b on b.id=l.booking_id
+     ${admin ? `join students d on d.id=l.student_id join users u on u.id=d.user_id ${lineIdentityJoin}` : ""}
+     where ${admin ? "l.cohort_id" : "l.student_id"}=$1 order by l.created_at desc,l.id`,
+    admin ? c.ref : c.u.student_id,
+  );
+  return rows.map(({ expired, ...leave }) =>
+    visibleLeave(c, expired ? { ...leave, status: "EXPIRED" } : leave, admin),
+  );
+}
+
+async function bookMakeup(c: Ctx, sessionId: string) {
+  const { s, u, ref } = c;
+  const leave = await s.one(
+    "select * from cohort_leave_requests where id=$1 and student_id=$2 for update",
+    ref, u.student_id,
+  );
+  ensure(leave.status !== "REDEEMED", "MAKEUP_ALREADY_REDEEMED");
+  ensure(leave.status === "APPROVED" && new Date() <= leave.makeup_expires_at, "MAKEUP_EXPIRED");
+  const target = await loadSessionForBooking(c, sessionId);
+  ensure(target.starts_at > new Date(), "STARTED");
+  // reserveSession also checks drop-in eligibility, points pricing and the booking window.
+  ensure(target.starts_at <= leave.makeup_expires_at, "MAKEUP_EXPIRED");
+  ensure(leave.makeup_category === null || target.category === leave.makeup_category, "MAKEUP_CATEGORY_MISMATCH");
+  const sources = await s.rows(
+    `select a.card_id from booking_card_allocations a join student_cards sc on sc.id=a.card_id
+     where a.booking_id=$1 and sc.student_id=$2 and sc.plan_snapshot->>'category'=$3`,
+    leave.booking_id, u.student_id, "__COHORT__:" + leave.cohort_id,
+  );
+  const booking = await reserveSession(c, target, u.student_id!, {
+    allowedDedicatedCardIds: sources.map((x) => x.card_id),
+  });
+  const redeemed = await s.one(
+    `update cohort_leave_requests set status='REDEEMED',makeup_booking_id=$2,redeemed_at=clock_timestamp()
+     where id=$1 returning *`,
+    ref, booking.id,
+  );
+  return { leave: redeemed, booking };
+}
+
 export function cohorts(route: Route) {
+  const leaveBody = z.strictObject({ reason: z.string().trim().max(500).optional() }).optional();
+  route("POST", "/bookings/:id/cohort-leave", "STUDENT", leaveBody, (c, b) =>
+    requestLeave(c, false, b?.reason ?? ""),
+  );
+  route("POST", "/admin/bookings/:id/cohort-leave", "ADMIN", leaveBody, (c, b) =>
+    requestLeave(c, true, b?.reason ?? ""),
+  );
+  route("GET", "/me/cohort-leaves", "STUDENT", empty, (c) => listLeaves(c, false));
+  route("GET", "/admin/cohorts/:id/leaves", "ADMIN", empty, (c) => listLeaves(c, true));
+  route("POST", "/me/cohort-leaves/:id/book-makeup", "STUDENT",
+    z.strictObject({ session_id: id }), (c, b) => bookMakeup(c, b.session_id),
+  );
+
   route("GET", "/public/cohorts", "PUBLIC", empty, async ({ s }) =>
     (await listCohorts(s, true, true)).map((co) => ({
       ...pick(co, [
@@ -676,6 +828,7 @@ export function cohorts(route: Route) {
         "total_points",
         "enrollment_deadline",
         "allow_drop_in",
+        ...Object.keys(leaveFields),
         "enrolled_count",
         "remaining_seats",
         ...publicPricing,
@@ -704,7 +857,10 @@ export function cohorts(route: Route) {
 
   route("GET", "/me/cohorts", "STUDENT", empty, ({ s, u }) =>
     s.rows(
-      `select e.*,c.name,c.status cohort_status,c.start_date,c.end_date from cohort_enrollments e join cohorts c on c.id=e.cohort_id where e.student_id=$1 order by e.created_at desc`,
+      `select e.*,c.name,c.status cohort_status,c.start_date,c.end_date,
+         c.max_leave_count,c.makeup_valid_days,c.makeup_category
+       from cohort_enrollments e join cohorts c on c.id=e.cohort_id
+       where e.student_id=$1 order by e.created_at desc`,
       u.student_id,
     ),
   );
@@ -714,6 +870,7 @@ export function cohorts(route: Route) {
     "ADMIN",
     z
       .strictObject({
+        ...leaveFields,
         name: str,
         description: z.string().trim().max(4000),
         enrollment_deadline: time.nullable(),
@@ -737,13 +894,17 @@ export function cohorts(route: Route) {
           b.allow_drop_in,
         );
       return s.one(
-        "update cohorts set name=$2,description=$3,enrollment_deadline=$4,allow_drop_in=$5,status=$6 where id=$1 returning *",
+        `update cohorts set name=$2,description=$3,enrollment_deadline=$4,allow_drop_in=$5,status=$6,
+           max_leave_count=$7,makeup_valid_days=$8,makeup_category=$9 where id=$1 returning *`,
         ref,
         n.name,
         n.description,
         n.enrollment_deadline,
         n.allow_drop_in,
         n.status,
+        n.max_leave_count,
+        n.makeup_valid_days,
+        n.makeup_category,
       );
     },
   );
@@ -841,7 +1002,7 @@ export function cohorts(route: Route) {
         );
       }
 
-      const { uniqueWeekdays, room_id, valid, conflicts } =
+      const { uniqueWeekdays, room_id, bookingWindow, valid, conflicts } =
         await evaluateScheduleCandidates(s, b, true);
 
       if (b.conflict_policy === "FAIL" && conflicts.length > 0) {
@@ -872,6 +1033,9 @@ export function cohorts(route: Route) {
         start_date: b.start_date,
         end_date: b.end_date,
         enrollment_deadline: b.enrollment_deadline ?? null,
+        max_leave_count: b.max_leave_count,
+        makeup_valid_days: b.makeup_valid_days,
+        makeup_category: b.makeup_category,
         allow_drop_in: b.allow_drop_in,
         cancel_hours: b.cancel_hours,
       });
@@ -882,7 +1046,7 @@ export function cohorts(route: Route) {
         const lastEndsAt = valid[valid.length - 1].ends_at;
         const fixed_from = new Date(Date.now() - 3600000).toISOString();
         const fixed_until = new Date(
-          Date.parse(lastEndsAt) + 7 * 86400000,
+          Date.parse(lastEndsAt) + Math.max(7, cohort.max_leave_count ? cohort.makeup_valid_days : 0) * 86400000,
         ).toISOString();
         const category = `__COHORT__:${cohort.id}`;
 
@@ -922,6 +1086,8 @@ export function cohorts(route: Route) {
       for (let i = 0; i < valid.length; i++) {
         const item = valid[i];
         const row = await s.insert("class_sessions", {
+          // set_booking_window() materializes both timestamps in PostgreSQL.
+          ...bookingWindow,
           course_id: b.course_id,
           scheduled_teacher_id: b.scheduled_teacher_id,
           actual_teacher_id: b.scheduled_teacher_id,
@@ -1130,12 +1296,8 @@ export function cohorts(route: Route) {
         if (!bkRow) continue;
 
         await settleBooking(c, bkRow, "CANCELLED");
-        await s.rows(
-          "update class_sessions set booked_count = booked_count - 1 where id=$1",
-          item.session_id,
-        );
         const session = await loadSessionForBooking(c, item.session_id);
-        if (session.allow_drop_in) await promoteWaitlist(c, session);
+        await releaseBookedSeat(c, session);
         cancelled_sessions++;
         refunded_points += BigInt(bkRow.points_charged);
         refunded_value_minor += BigInt(bkRow.value_charged_minor);
@@ -1182,6 +1344,18 @@ export function cohorts(route: Route) {
         ref,
       );
       c.before = cohort;
+      const candidates = await s.rows(
+        `select * from class_sessions
+         where cohort_id=$1 and status='PUBLISHED' and starts_at>now()
+         order by starts_at,id for update`,
+        ref,
+      );
+      // Read attendance after acquiring every session lock so a concurrent scan is visible.
+      ensure(!(await s.maybe(
+        `select 1 from attendance_records r join bookings b on b.id=r.booking_id
+         where b.session_id=any($1::uuid[]) limit 1`,
+        candidates.map((a) => a.id),
+      )), "SESSION_HAS_ATTENDANCE");
       await s.rows("update cohorts set status='CANCELLED' where id=$1", ref);
 
       const planIds = [cohort.direct_plan_id, cohort.early_bird_plan_id].filter(
@@ -1194,29 +1368,8 @@ export function cohorts(route: Route) {
         );
       }
 
-      const candidates = await s.rows(
-        `select id from class_sessions
-         where cohort_id=$1 and status='PUBLISHED' and starts_at > now()
-         order by starts_at, id`,
-        ref,
-      );
-
       const cancelled_session_ids: string[] = [];
-      for (const { id: sid } of candidates) {
-        const a = await s.maybe(
-          `select a.* from class_sessions a
-           where a.id=$1
-             and a.status='PUBLISHED'
-             and a.starts_at > now()
-             and not exists (
-               select 1 from attendance_records r
-               join bookings b on b.id = r.booking_id
-               where b.session_id = a.id
-             )
-           for update of a`,
-          sid,
-        );
-        if (!a) continue;
+      for (const a of candidates) {
         await cancelSession(c, a, false);
         cancelled_session_ids.push(a.id);
       }
@@ -1286,9 +1439,17 @@ export function cohorts(route: Route) {
       );
 
       const resolved: Record<string, any> = {};
-      for (const k of cancellationKeys) {
+      const windowKeys = Object.keys(bookingWindowFields) as (keyof typeof bookingWindowFields)[];
+      for (const k of [...cancellationKeys, ...windowKeys]) {
         resolved[k] = b[k] === undefined ? co[k] : b[k];
       }
+      if (resolved.booking_open_mode === "DAYS_BEFORE") {
+        if (resolved.booking_open_days_before == null) fail("INVALID", 400);
+      } else {
+        resolved.booking_open_days_before = null;
+        resolved.booking_open_minute = null;
+      }
+      if (resolved.booking_open_mode === "FIXED_TIME" && !b.booking_open_at) fail("INVALID", 400);
       ensure((resolved.min_attendees ?? 0) <= b.capacity);
 
       const priceRule = await s.maybe(
@@ -1310,11 +1471,8 @@ export function cohorts(route: Route) {
         capacity: b.capacity,
         points_cost_override: effectivePoints,
         cancel_hours: b.cancel_hours,
-        min_attendees: resolved.min_attendees,
-        auto_cancel_mode: resolved.auto_cancel_mode,
-        auto_cancel_hours: resolved.auto_cancel_hours ?? null,
-        auto_cancel_days_before: resolved.auto_cancel_days_before ?? null,
-        auto_cancel_minute: resolved.auto_cancel_minute ?? null,
+        ...resolved,
+        booking_open_at: resolved.booking_open_mode === "FIXED_TIME" ? b.booking_open_at : null,
         session_kind: "SPECIAL",
         pricing_mode: b.pricing_mode,
         allow_drop_in: true,

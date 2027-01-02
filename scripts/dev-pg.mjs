@@ -28,7 +28,7 @@ export async function run(mode, seedFn) {
     );
   let db;
   try {
-    if (test || !process.env.DATABASE_URL) {
+    if ((test && process.env.CI_EXTERNAL_PG !== "1") || !process.env.DATABASE_URL) {
       const { default: Embedded } = await import("embedded-postgres");
       process.env.EMBEDDED_LOCAL = "1";
       const databaseDir = test
@@ -92,14 +92,15 @@ export async function run(mode, seedFn) {
       )
         await (seedFn ?? (await import("./seed.mjs")).seed)();
       if (test) {
+        const args = process.argv.slice(3);
+        const targets = args.length ? args : ["tests"];
         const child = spawn(
           process.execPath,
           [
             "node_modules/vitest/vitest.mjs",
             "run",
-            "tests",
             "--no-file-parallelism",
-            ...process.argv.slice(3),
+            ...targets,
           ],
           { stdio: "inherit", windowsHide: true },
         );

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { onMounted, ref } from 'vue'
-import { get } from '../api/client'
-import type { StudioSettings } from '../lib/branding'
+import { get, write } from '../api/client'
+import type { OrderReceipt } from '../api/types'
 import { dateTime, money, points } from '../lib/format'
 import { useAction } from '../lib/state'
 import Modal from './Modal.vue'
@@ -9,27 +9,33 @@ import Feedback from './Feedback.vue'
 
 const props = defineProps<{ id:string; admin?:boolean }>()
 defineEmits<{ close:[] }>()
-type Receipt = {
-  receipt_no:string; issued_at:string
-  studio:Pick<StudioSettings,'studio_name'|'studio_subtitle'|'contact_phone'|'contact_address'|'business_hours'>
-  student:{ name:string; member_no:string|null; email:string; phone:string|null }
-  order:{ plan_name:string; subtotal_minor:string; discount_minor:string; total_minor:string; coupon_code:string|null }
-  payment:{ method:string; last5:string|null; reference:string }
-  card:{ original_points:string; valid_from:string|null; expires_at:string|null; activate_by:string|null }
-  refund_summary:{ approved_refund_minor:string; paid_refund_minor:string; total_refunded_minor:string; net_paid_minor:string }
+const path = (props.admin ? '/admin' : '/me') + '/orders/' + props.id + '/receipt'
+const receipt = ref<OrderReceipt>()
+const title = ref('')
+const tax = ref('')
+const { busy,error,run,notice } = useAction()
+function apply(value: OrderReceipt) {
+  receipt.value = value
+  title.value = value.buyer_title
+  tax.value = value.buyer_tax_id
 }
-const receipt = ref<Receipt>()
-const { busy,error,run } = useAction()
 function load() {
-  return run(async () => { receipt.value = await get<Receipt>((props.admin ? '/admin' : '/me') + '/orders/' + props.id + '/receipt') })
+  return run(async () => apply(await get<OrderReceipt>(path)))
+}
+function save() {
+  return run(async () => {
+    if (tax.value && !/^\d{8}$/.test(tax.value)) throw new Error('統一編號須為 8 碼數字')
+    apply(await write<OrderReceipt>(path + '/buyer', { buyer_title:title.value.trim(), buyer_tax_id:tax.value }, 'PATCH'))
+    notice.value = '買受人資料已更新'
+  })
 }
 function print() { window.print() }
 onMounted(load)
 </script>
 <template>
   <Modal title="交易收據" @close="$emit('close')">
-    <Feedback :busy="busy" :error="error" />
-    <button v-if="error" class="secondary" @click="load">重新載入</button>
+    <Feedback :busy="busy" :error="error" :notice="notice" />
+    <button v-if="error && !receipt" class="secondary" @click="load">重新載入</button>
     <template v-if="receipt">
       <Teleport v-for="paper in [false,true]" :key="String(paper)" to="body" :disabled="!paper">
         <article :class="paper ? 'statement-print receipt-paper' : 'receipt-document'" class="stack">
@@ -40,6 +46,9 @@ onMounted(load)
           </header>
           <dl class="details">
             <dt>開立時間</dt><dd>{{ dateTime(receipt.issued_at) }}</dd>
+            <dt>補印次數</dt><dd>{{ receipt.reprint_count }}</dd>
+            <dt>買受人抬頭</dt><dd class="wrap">{{ receipt.buyer_title || "—" }}</dd>
+            <dt>統一編號</dt><dd>{{ receipt.buyer_tax_id || "—" }}</dd>
             <dt>學員</dt><dd>{{ receipt.student.name }} {{ receipt.student.member_no }}</dd>
             <dt>電子郵件</dt><dd class="wrap">{{ receipt.student.email }}</dd>
             <dt v-if="receipt.student.phone">電話</dt><dd v-if="receipt.student.phone">{{ receipt.student.phone }}</dd>
@@ -59,7 +68,12 @@ onMounted(load)
           </tbody></table>
         </article>
       </Teleport>
-      <div class="actions end"><button class="primary" @click="print">列印／另存 PDF</button></div>
+      <form class="stack" @submit.prevent="save">
+        <label>買受人抬頭（選填）<input v-model.trim="title" maxlength="120" /></label>
+        <label>統一編號（選填）<input v-model.trim="tax" inputmode="numeric" pattern="[0-9]{8}" title="請填寫 8 碼數字" /></label>
+        <button class="secondary" :disabled="busy">儲存買受人資料</button>
+      </form>
+      <div class="actions end"><button class="primary" :disabled="busy || title !== receipt.buyer_title || tax !== receipt.buyer_tax_id" @click="print">列印／另存 PDF</button></div>
     </template>
   </Modal>
 </template>

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import CohortLeaves from '../../components/CohortLeaves.vue'
 import { computed, onMounted, reactive, ref } from 'vue'
 import { get, write } from '../../api/client'
 import type {
@@ -89,7 +90,7 @@ const cohortForm = reactive({
   end_date: addDays(today(), 30),
   enrollment_deadline: '',
   cancel_hours: '24',
-  allow_drop_in: false,
+  max_leave_count: 0, makeup_valid_days: 30, makeup_category: '', allow_drop_in: false,
   conflict_policy: 'SKIP' as 'SKIP' | 'FAIL',
 })
 
@@ -116,6 +117,7 @@ function openCohortModal() {
   cohortForm.end_date = addDays(today(), 30)
   cohortForm.enrollment_deadline = ''
   cohortForm.cancel_hours = '24'
+  Object.assign(cohortForm, { max_leave_count: 0, makeup_valid_days: 30, makeup_category: '' })
   cohortForm.allow_drop_in = false
   cohortForm.conflict_policy = 'SKIP'
   cohortPreview.value = undefined
@@ -193,6 +195,9 @@ function createCohort() {
       early_bird_price_minor: ebMinor,
       early_bird_until: ebMinor !== null && cohortForm.early_bird_until ? taipeiISO(cohortForm.early_bird_until) : null,
       enrollment_deadline: cohortForm.enrollment_deadline ? taipeiISO(cohortForm.enrollment_deadline) : null,
+      max_leave_count: Number(cohortForm.max_leave_count),
+      makeup_valid_days: Number(cohortForm.makeup_valid_days),
+      makeup_category: cohortForm.makeup_category.trim() || null,
       allow_drop_in: cohortForm.allow_drop_in,
       cancel_hours: Number(String(cohortForm.cancel_hours ?? '').trim() || '24'),
       conflict_policy: cohortForm.conflict_policy,
@@ -253,13 +258,16 @@ function cancelCohort(cohort: Cohort) {
 }
 
 const editCohortTarget = ref<Cohort>()
-const editCohortForm = reactive({ name: '', description: '', enrollment_deadline: '', allow_drop_in: false, status: 'OPEN' as 'OPEN' | 'CLOSED' })
+const editCohortForm = reactive({ name: '', description: '', enrollment_deadline: '', max_leave_count: 0, makeup_valid_days: 30, makeup_category: '', allow_drop_in: false, status: 'OPEN' as 'OPEN' | 'CLOSED' })
 const editCohortAction = useAction()
 function openEditCohort(item: Cohort) {
   editCohortTarget.value = item
   editCohortForm.name = item.name
   editCohortForm.description = item.description ?? ''
   editCohortForm.enrollment_deadline = item.enrollment_deadline ? localInput(item.enrollment_deadline) : ''
+  editCohortForm.max_leave_count = item.max_leave_count ?? 0
+  editCohortForm.makeup_valid_days = item.makeup_valid_days ?? 30
+  editCohortForm.makeup_category = item.makeup_category ?? ''
   editCohortForm.allow_drop_in = item.allow_drop_in
   editCohortForm.status = item.status === 'CLOSED' ? 'CLOSED' : 'OPEN'
   editCohortAction.error.value = ''
@@ -273,6 +281,9 @@ function saveEditCohort() {
       name: editCohortForm.name.trim(),
       description: editCohortForm.description.trim(),
       enrollment_deadline: editCohortForm.enrollment_deadline ? taipeiISO(editCohortForm.enrollment_deadline) : null,
+      max_leave_count: Number(editCohortForm.max_leave_count),
+      makeup_valid_days: Number(editCohortForm.makeup_valid_days),
+      makeup_category: editCohortForm.makeup_category.trim() || null,
       allow_drop_in: editCohortForm.allow_drop_in,
       status: editCohortForm.status,
     }, 'PATCH')
@@ -611,6 +622,9 @@ function cancelSpecial(sp: SpecialClass) {
         <label>報名截止時間（台北）<span class="optional">選填</span><input v-model="cohortForm.enrollment_deadline" type="datetime-local" :disabled="cohortAction.busy.value" /></label>
         <label>免費取消（課前小時）<input v-model="cohortForm.cancel_hours" type="number" min="0" max="720" :disabled="cohortAction.busy.value" /></label>
       </div>
+      <label>每期可請假次數<input v-model.number="cohortForm.max_leave_count" type="number" min="0" max="50" required /></label>
+      <label>補課有效天數<input v-model.number="cohortForm.makeup_valid_days" type="number" min="1" max="365" required /></label>
+      <label>補課允許分類<input v-model="cohortForm.makeup_category" maxlength="80" placeholder="留白同課程分類" /></label>
       <label class="check-label"><input v-model="cohortForm.allow_drop_in" type="checkbox" :disabled="cohortAction.busy.value" /> 允許單堂插班（allow_drop_in）</label>
 
       <div v-if="cohortPreview" class="stack">
@@ -647,6 +661,7 @@ function cancelSpecial(sp: SpecialClass) {
 
   <!-- 期班學員名單與退班 Modal -->
   <Modal v-if="rosterCohort" :title="'期班學員名單 — ' + rosterCohort.name" @close="rosterCohort = undefined">
+    <CohortLeaves :cohort-id="rosterCohort.id" />
     <Feedback :busy="rosterAction.busy.value" :error="rosterAction.error.value" />
     <Empty v-if="!enrollments.length && !rosterAction.busy.value" text="目前尚無學員報名此期班" />
     <div v-else class="table-scroll">
@@ -743,6 +758,9 @@ function cancelSpecial(sp: SpecialClass) {
           </select>
         </label>
       </div>
+      <label>每期可請假次數<input v-model.number="editCohortForm.max_leave_count" type="number" min="0" max="50" required /></label>
+      <label>補課有效天數<input v-model.number="editCohortForm.makeup_valid_days" type="number" min="1" max="365" required /></label>
+      <label>補課允許分類<input v-model="editCohortForm.makeup_category" maxlength="80" placeholder="留白同課程分類" /></label>
       <label class="check-label"><input v-model="editCohortForm.allow_drop_in" type="checkbox" :disabled="editCohortAction.busy.value" /> 允許單堂插班（allow_drop_in）</label>
       <Feedback :busy="editCohortAction.busy.value" :error="editCohortAction.error.value" />
       <div class="actions end">

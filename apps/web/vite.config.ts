@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
 import vue from '@vitejs/plugin-vue'
 import { createHash } from 'node:crypto'
 import { defineConfig, loadEnv, transformWithEsbuild, type Plugin } from 'vite'
@@ -6,14 +8,25 @@ function offlineShell(): Plugin {
   return {
     name: 'booking-offline-shell',
     apply: 'build',
-    generateBundle(_options, bundle) {
+    enforce: 'post',
+    generateBundle: { order: 'post', handler(_options, bundle) {
       const files = ['/', '/icon.svg', '/icon-192.png', '/icon-512.png', '/manifest.webmanifest', ...Object.keys(bundle).filter(name => name.startsWith('assets/')).map(name => `/${name}`)].sort()
-      const version = createHash('sha256').update(JSON.stringify(files)).digest('hex').slice(0, 12)
+      const hash = createHash('sha256')
+      for (const url of files) {
+        const name = url === '/' ? 'index.html' : url.slice(1)
+        const entry = bundle[name]
+        const bytes = entry ? (entry.type === 'chunk' ? entry.code : entry.source) : readFileSync(resolve('public', name))
+        hash.update(name).update(bytes)
+      }
+      const version = hash.digest('hex').slice(0, 24)
       this.emitFile({
         type: 'asset', fileName: 'sw.js', source: `
 const name = 'booking-shell-${version}';
 const files = ${JSON.stringify(files)};
-self.addEventListener('install', event => event.waitUntil(caches.open(name).then(cache => cache.addAll(files))));
+self.addEventListener('message', event => {
+  if (event.data === 'SKIP_WAITING') event.waitUntil(self.skipWaiting());
+});
+self.addEventListener('install', event => event.waitUntil(caches.open(name).then(cache => cache.addAll(files.map(url => new Request(url, { cache:'reload' }))))));
 self.addEventListener('activate', event => event.waitUntil(caches.keys().then(keys => Promise.all(keys.filter(key => key.startsWith('booking-shell-') && key !== name).map(key => caches.delete(key)))).then(() => self.clients.claim())));
 self.addEventListener('fetch', event => {
   const url = new URL(event.request.url);
@@ -25,7 +38,7 @@ self.addEventListener('fetch', event => {
   }
 });`,
       })
-    },
+    } },
   }
 }
 

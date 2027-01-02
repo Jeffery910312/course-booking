@@ -203,7 +203,7 @@ function manual(match: Match) {
   <section v-if="allowed('/admin/orders') && tab === 'orders'" class="panel stack">
     <div class="section-head"><h2>全站訂單</h2><button class="secondary small" :disabled="load.busy.value" @click="refresh">重新整理</button></div>
     <div class="actions" aria-label="訂單狀態快篩"><button v-for="[key,label] in orderFilters" :key="key" class="chip" :class="{selected:orderFilter===key}" :aria-pressed="orderFilter===key" @click="orderFilter=key">{{ label }}（{{ orders.filter(item=>matchesOrder(item,key)).length }}）</button></div>
-    <DataTable searchable :rows="orderRows" :columns="{ plan_name: '方案名稱', student_name: '學員', member_no: '會員編號', status: '狀態', subtotal_minor: '原價', discount_minor: '折抵', coupon_code: '優惠碼', total_minor: '應付金額', paid_amount_minor: '實收金額', last5: '末五碼', transfer_at: '轉帳時間', created_at: '建立時間' }">
+    <DataTable searchable :rows="orderRows" :columns="{ plan_name: '方案名稱', receipt_no: '收據編號', student_name: '學員', member_no: '會員編號', status: '狀態', subtotal_minor: '原價', discount_minor: '折抵', coupon_code: '優惠碼', total_minor: '應付金額', paid_amount_minor: '實收金額', last5: '末五碼', transfer_at: '轉帳時間', created_at: '建立時間' }">
       <template #toolbar="{rows}"><div><button class="secondary small" :disabled="!rows.length" @click="exportOrders(rows as Order[])">匯出目前訂單 CSV</button></div></template>
       <template #actions="{ row }">
         <button v-if="(row as Order).status === 'FULFILLED' && allowed('/admin/orders/' + (row as Order).id + '/receipt')" class="secondary small" @click="receiptId = (row as Order).id">收據</button>

@@ -485,12 +485,16 @@ dialog::backdrop { background: var(--modal-scrim); }
 .bar-track { height: 8px; border-radius: 999px; background: var(--sage); overflow: hidden; margin-top: 4px; }
 .bar-fill { height: 100%; border-radius: 999px; background: var(--green); }
 .print-only { display: none; }
+@media (max-width: 767px) {
+  :root body :is(input, select, textarea) { font-size: max(16px, 1rem) !important; }
+}
+.update-button { position: fixed; z-index: 20; right: 1rem; bottom: calc(5rem + env(safe-area-inset-bottom)); box-shadow: var(--shadow); }
 .line-btn {
-  width: 100%; min-height: 44px; border-radius: 10px; border: 1px solid #06c755; padding: .54rem .84rem;
-  background: #06c755; color: #ffffff; font-weight: 760; font-size: .92rem;
+  width: 100%; min-height: 44px; border-radius: 10px; border: 1px solid #037b36; padding: .54rem .84rem;
+  background: #037b36; color: #ffffff; font-weight: 760; font-size: .92rem;
   display: inline-flex; justify-content: center; align-items: center; gap: 8px;
 }
-.line-btn:hover:not(:disabled) { background: #05b34c; border-color: #05b34c; }
+.line-btn:hover:not(:disabled) { background: #03602c; border-color: #03602c; }
 .announcement-strip { display: grid; gap: 8px; }
 .announcement-card {
   width: 100%; text-align: left; border: 1px solid var(--line); border-left-width: 4px; border-radius: 12px;

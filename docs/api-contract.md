@@ -1,4 +1,4 @@
-# Course Booking v0.8.2 後端 API 合約
+# Course Booking v0.9.0 後端 API 合約
 
 本版單一營運組織，單筆訂單一張卡。所有路徑以 `/api/v1` 開頭，健康檢查除外。前端部署使用同源相對路徑。Vite 開發時將 /api 與 /health proxy 到 http://127.0.0.1:3000。API 偵測到 apps/web/dist/index.html 時同埠提供 SPA，前端更新後重啟後端。
 
@@ -71,7 +71,7 @@ const result = await fetch('/api/v1/bookings', {
 | 查閱教室設定 | ADMIN、OPS_ADMIN、FINANCE_ADMIN、SYSTEM_ADMIN | 無 |
 | 修改教室設定、發布電子切結書新版本 | ADMIN、SYSTEM_ADMIN | 無 |
 | 查閱電子切結書歷史版本與簽署數 | ADMIN、SYSTEM_ADMIN、OPS_ADMIN | 無 |
-| 查閱後台交易收據 | ADMIN、FINANCE_ADMIN | 無 |
+| 查閱後台交易收據、編輯買受人與重開付款資訊 | ADMIN、FINANCE_ADMIN | 無 |
 | 排課、名冊、眷屬、代點名與代完課、一般代客預約／取消／候補 | ADMIN、OPS_ADMIN；名冊的指定財務查閱亦開放 FINANCE_ADMIN | 一般作業無；停課退點、期班／特別課等標 F 作業須重驗 |
 | 代取消並免收遲取消費 | ADMIN、FINANCE_ADMIN | 有，僅 `waive_late_fee=true` |
 | 櫃檯 QR 報到、今日報到進度、師資可授課程配對（`checkin`、`teacher-courses`） | ADMIN、OPS_ADMIN | 無 |
@@ -171,6 +171,21 @@ Migration 021 將官方品牌圖標固定為 `logo_style='BRAND'`、`logo_text='
 |GET /teachers/me/availability、GET /teachers/me/time-offs|T|本人有效固定可排時段及請假紀錄，新增及取消見[老師自助排班與請假](#老師自助排班與請假)|
 
 `credential_version` 是伺服器內部資料，登入與受保護寫入會核對版本及有效工作階段。改密、重設密碼、角色或帳號狀態變更會遞增版本、作廢舊認領／重設碼並撤銷既有工作階段。本人改密保留目前工作階段；其他失效的工作階段須重新登入。
+
+### 忘記密碼自助重設
+
+兩支公開 POST 均使用嚴格 JSON，不需登入、CSRF 或冪等鍵。正式環境依來源 IP 限流，超過回 429。
+
+| 路徑 | 請求與結果 |
+|---|---|
+| `POST /auth/password-reset/request` | `{email}`，每分鐘 5 次。有效格式的請求不論帳號存在、停用、封存或待認領均回 200 `{"ok":true,"message":"若帳號存在，我們已透過綁定的通知管道發送重設資訊。"}` |
+| `POST /auth/password-reset/confirm` | `{token,new_password}`，每分鐘 10 次，新密碼 12–256 字元。成功回 `{"ok":true}`，需重新登入。重設碼無效、已使用、過期或帳號不再啟用時回 409 `INVALID_RESET_TOKEN` |
+
+只有 ACTIVE 帳號會取得 30 分鐘有效的單次重設碼，新申請作廢先前未用的碼。`password_reset_tokens` 保存 SHA-256 摘要，稽核不記明碼。已綁 LINE 才將含碼的 `PASSWORD_RESET` 訊息排入通知佇列，管理端 `GET /admin/notifications` 遮蔽內容。HTTP 200 不保證送達，也不代表寄出 Email。
+
+確認時在交易外執行 scrypt，交易內鎖定帳號與權杖、更新密碼、遞增 `credential_version` 並作廢重設碼、全部工作階段及舊認領碼。提交後清除該帳號的登入失敗計數。
+
+### 學員檔案與名冊
 
 **360° 學員檔案**回傳 `{student,line_linked,dependents,cards,points_summary,bookings,orders,cohort_enrollments,waiver}`。近期預約最多 50 筆、訂單最多 30 筆。ADMIN／OPS_ADMIN 可讀傷病、緊急聯絡、生日、管理備註、標籤及眷屬備註。ADMIN／FINANCE_ADMIN 可讀課卡、預約與訂單金額。欄位依角色省略，接收端須容許缺欄。本人 `/me/profile` 可讀自己的個人資料及 LINE 綁定狀態，PATCH 只接受表列的四個本人欄位。後台學生名冊新增／編輯另支援 `member_no,admin_note,tags` 與前述本人欄位。
 
@@ -279,6 +294,23 @@ Migration 022 的 `guard_waiver_template_immutable` 限制既有模板只能切�
 
 POST /admin/sessions/:id/substitute（A）傳 actual_teacher_id,reason → 更新場次。POST /admin/sessions/:id/cancel（F）傳 reason → 停課場次，已確認預約全退，已有點名拒絕。POST /admin/sessions/auto-cancel（F）傳 {} → {cancelled,session_ids}，針對已過 auto_cancel_at 且人數不足 min_attendees 之場次執行自動停課與原路全額退點（每分鐘背景工作亦自動執行）。教師沒有設定任何固定排班時視為可排，仍會檢查請假及重疊。
 
+### 老師申請代課與管理端審核
+
+`PATCH /admin/sessions/:id` 可局部編輯符合條件的一般場次。未同時送出 `course_id,starts_at,ends_at` 時，省略的預約時間窗欄位沿用舊值。省略 `scheduled_teacher_id` 或送回原排老師時，保留既有代課老師，依 `actual_teacher_id` 檢查排班、請假與衝突。若將原排老師改為另一人，實際授課老師也改為新指定者。
+
+| 方法與路徑 | 權限 | 合約 |
+|---|---|---|
+| `GET /teachers/me/sessions/:id/substitute-candidates` | T | 未開課的 PUBLISHED 場次，限實際授課者。只回 `id,name,nickname,avatar_url,specialties`，不含 Email、電話 |
+| `POST /teachers/me/substitute-requests` | T | `{session_id,proposed_teacher_id?,reason}`。限上述實際授課者，提名可為 null，原因去空白後 1–500 字元。回 PENDING 申請，同場已有待審申請回 409 `SUBSTITUTE_REQUEST_EXISTS` |
+| `GET /teachers/me/substitute-requests` | T | 本人發起或被提名的申請 |
+| `DELETE /teachers/me/substitute-requests/:id` | T | `{}`，僅發起人可撤回 PENDING 申請，回 CANCELLED 申請 |
+| `GET /admin/substitute-requests` | ADMIN、OPS_ADMIN | 選填 `status` 為 PENDING、APPROVED、REJECTED 或 CANCELLED。待審優先，其次按建立時間新到舊 |
+| `POST /admin/substitute-requests/:id/review` | ADMIN、OPS_ADMIN | `{decision,assigned_teacher_id?,review_note?}`，決定為 APPROVE 或 REJECT，備註最多 500 字元。回更新後申請，含 `reviewer_id,reviewed_at,review_note` |
+
+兩種清單均附 `course_name,room_name,session_starts_at,session_ends_at`，以及 `requester_teacher_name,proposed_teacher_name,assigned_teacher_name` 本名與對應的 `*_teacher_nickname`。候選須為其他啟用師資且帳號 ACTIVE。有課程師資配對時限已配對者，排除時段重疊的未取消實授課與有效請假。提名和核准都會重新檢查。
+
+審核鎖定 PENDING 申請及尚未開課的 PUBLISHED 場次。核准以指定老師優先，未指定則採提名者。無人接班、原實授老師已變更或人選不符回 409 `TEACHER_CONFLICT`，已有點名回 409 `SESSION_HAS_ATTENDANCE`。核准只改 `actual_teacher_id`，保留 `scheduled_teacher_id`，記錄 APPROVED 並通知雙方。拒絕記錄 REJECTED，維持原排課並通知申請人。
+
 ### 老師自助排班與請假
 
 以下端點限登入的 `TEACHER` 操作本人紀錄。寫入需帶 `X-CSRF-Token` 與 `Idempotency-Key`，請求 body 採嚴格驗證，老師 ID 由登入身分取得。
@@ -316,10 +348,10 @@ POST /admin/sessions/:id/substitute（A）傳 actual_teacher_id,reason → 更�
 |GET /cohorts、GET /admin/cohorts|U / A|期班清單（含 `course_name`, `teacher_name`, `room_name`, `session_count`, `future_session_count`, `enrolled_count`, `remaining_seats`, `active_direct_price_minor`, `is_early_bird`, `sessions[]`）|
 |GET /admin/cohorts/:id/enrollments|A|期班學員名單（含 `student_name`, `email`, `payment_mode`, `status`, `points_charged`, `value_charged_minor`）。無財務權限時省略 `value_charged_minor`|
 |GET /admin/cohorts/under-minimum|A|已達報名截止但低於 `min_students` 的 OPEN 期班；未設定截止時以首個未取消場次前 24 小時為準，回傳 `enrolled_count`、`first_starts_at`|
-|PATCH /admin/cohorts/:id|A|`{name?,description?,enrollment_deadline?,allow_drop_in?,status?}`，至少一個欄位。截止可為 null，狀態僅 OPEN／CLOSED|
+|PATCH /admin/cohorts/:id|A|`{name?,description?,enrollment_deadline?,allow_drop_in?,status?,max_leave_count?,makeup_valid_days?,makeup_category?}`，至少一個欄位。截止可為 null，狀態僅 OPEN／CLOSED|
 |GET /me/cohorts|S|本人的期班報名紀錄及期班狀態、起訖日期|
 |POST /admin/cohorts/preview|A|週期表單 → `{total_candidates,valid,conflicts}`（同週期排課 5 種衝突檢查）|
-|POST /admin/cohorts|F|建立期班（含 `name,description?,course_id,scheduled_teacher_id,room_id?,capacity,min_students?,pricing_mode,total_points,direct_price_minor?,early_bird_price_minor?,early_bird_until?,weekdays,start_minute,duration_minutes,start_date,end_date,enrollment_deadline?,allow_drop_in?,cancel_hours?,conflict_policy?`）→ `{cohort,created_count,created_ids,skipped}`|
+|POST /admin/cohorts|F|建立期班（含 `name,description?,course_id,scheduled_teacher_id,room_id?,capacity,min_students?,pricing_mode,total_points,direct_price_minor?,early_bird_price_minor?,early_bird_until?,weekdays,start_minute,duration_minutes,start_date,end_date,enrollment_deadline?,allow_drop_in?,cancel_hours?,conflict_policy?,max_leave_count?,makeup_valid_days?,makeup_category?`）→ `{cohort,created_count,created_ids,skipped}`|
 |POST /cohorts/:id/enroll/preview、POST /cohorts/:id/enroll|S|`{}` → 點數整期報名預覽／原子報名（跨卡精準分攤零餘數）|
 |POST /cohorts/:id/order|S|`{coupon_code?}` → 直購期班建單（自動套用早鳥價與折價券），回傳訂單加 `is_early_bird`, `twqr`|
 |POST /admin/cohorts/:id/withdraw|F|`{student_id,reason}` → 單一學員退班，無財務權限時省略 `refunded_value_minor`。原路退還未來未點名場次，回 `{cohort_id,student_id,cancelled_sessions,refunded_points,refunded_value_minor?}`|
@@ -328,6 +360,26 @@ POST /admin/sessions/:id/substitute（A）傳 actual_teacher_id,reason → 更�
 |PATCH /admin/special-classes/:id|A|`{special_title?,special_description?,guest_teacher_name?,cancel_hours?}`，至少一個欄位，限 PUBLISHED 特別課。客座姓名可為 null，取消時數為 0–720 整數|
 |POST /admin/special-classes|F|建立特別課場次（含 `special_title,special_description?,guest_teacher_name?,pricing_mode,points_cost_override?,direct_price_minor?,early_bird_price_minor?,early_bird_until?,cancel_hours?` 及自動停課欄位）|
 |POST /special-classes/:id/order|S|`{coupon_code?}` → 直購特別課門票建單（早鳥價＋折價券＋`twqr`）；`POINTS_ONLY`/`HYBRID` 亦可直接用 `POST /bookings` 扣點預約|
+
+### 期班請假與補課換堂
+
+期班與特別課建場時繼承課程的開放模式、提前天數、台北開放分鐘及課前截止分鐘，可依建場輸入覆寫。期班採 IMMEDIATE 或 DAYS_BEFORE，特別課另可用 FIXED_TIME 並提供 `booking_open_at`。整期流班前先鎖定所有待取消的未來 PUBLISHED 場次，任一場已有點名即回 409 `SESSION_HAS_ATTENDANCE`，整批不取消。
+
+建立或編輯期班可設 `max_leave_count`（每筆整期報名 0–50 次，預設 0 禁用）、`makeup_valid_days`（1–365 天，預設 30）與 `makeup_category`（最多 80 字元，設定值為 null 時請假沿用原課程分類）。
+
+| 方法與路徑 | 權限 | 請求與回應 |
+|---|---|---|
+| `POST /bookings/:id/cohort-leave` | S | 本人預約，`{reason?}`，原因最多 500 字元，成功回 APPROVED 請假紀錄 |
+| `POST /admin/bookings/:id/cohort-leave` | ADMIN、OPS_ADMIN | 同上代請假，可略過免費取消期限，仍須課前且未點名 |
+| `GET /me/cohort-leaves` | S | 本人請假紀錄，含 `cohort_name,course_name,original_starts_at`，過期未用顯示 EXPIRED |
+| `GET /admin/cohorts/:id/leaves` | 管理端 | 指定期班的紀錄與學員身分，無財務權限時管理端查詢及代請假省略 `value_released_minor` |
+| `POST /me/cohort-leaves/:id/book-makeup` | S | `:id` 為本人請假紀錄 ID，送 `{session_id}` 指定補課場次，回 `{leave,booking}`，成功後狀態 REDEEMED 並記錄 `makeup_booking_id,redeemed_at` |
+
+請假限 ENROLLED 報名下的 CONFIRMED 預約。未開放請假、超過本人免費取消期限、次數用盡、已有點名分別回 409 `COHORT_LEAVE_NOT_ALLOWED`、`LEAVE_DEADLINE_PASSED`、`LEAVE_LIMIT_REACHED`、`ALREADY_CHECKED_IN`。已兌換或過期紀錄仍計次。
+
+請假會取消該堂、釋放席位，將保留點值原路退回，記錄 `source_card_id,points_released,value_released_minor,makeup_category,makeup_expires_at`。期限按原場次開課時間加有效天數計算。申請補課時及目標場次開課時間均不得晚於期限。逾期、分類不符、重複兌換分別回 409 `MAKEUP_EXPIRED`、`MAKEUP_CATEGORY_MISMATCH`、`MAKEUP_ALREADY_REDEEMED`。
+
+補課仍檢查預約時間窗、單堂開放條件、容量及點數，按目標場次重新預扣。原預約用過的直購期班專屬卡可參與本次扣點。預約與兌換在同一交易完成，未成功不消耗補課資格。請假與補課沿用課卡流水及預收分錄，避免重複發點或認列收入，納入六大健檢。
 
 ## 訂單、銀行 CSV、課卡
 
@@ -338,8 +390,8 @@ POST /admin/sessions/:id/substitute（A）傳 actual_teacher_id,reason → 更�
 |PATCH /admin/coupons/:id|F|可調整 name,max_redemptions,per_student_limit,starts_at,ends_at,active（折扣條件與 code 不可竄改）→ 更新列|
 |DELETE /admin/coupons/:id|F|{} → 停用折價券（active=false）|
 |POST /orders/preview|S|plan_id,coupon_code? → {plan_id,subtotal_minor,discount_minor,total_minor,coupon}（依整數基點向下取整元計算折後實付）|
-|POST /orders|S|plan_id,coupon_code? → {id,student_id,subtotal_minor,discount_minor,total_minor,coupon_id,coupon_code,coupon_snapshot,status,bank_account_id,twqr}，TWQR 與核銷對應折後實付 total_minor；未配置銀行時 twqr=null|
-|GET /me/orders、GET /admin/orders|S / A|訂單列含 `last5,transfer_at,payment_method,paid_amount_minor`。付款方式為 CASH 或 BANK，實付為分字串，尚無付款時兩個付款欄位均為 null。PENDING_PAYMENT → PENDING_REVIEW → FULFILLED|
+|POST /orders|S|plan_id,coupon_code? → {id,student_id,subtotal_minor,discount_minor,total_minor,coupon_id,coupon_code,coupon_snapshot,status,bank_account_id,payment_due_at,twqr}，TWQR 與核銷對應折後實付 total_minor；未配置銀行時 twqr=null|
+|GET /me/orders、GET /admin/orders|S / A|訂單列含 `last5,transfer_at,payment_method,paid_amount_minor,payment_due_at,receipt_no`。付款方式為 CASH 或 BANK，實付為分字串，尚無付款時兩個付款欄位均為 null。PENDING_PAYMENT → PENDING_REVIEW → FULFILLED|
 |GET /me/orders/:id/receipt|S|本人已核帳訂單收據，見下方[正式購卡與交易收據](#正式購卡與交易收據)|
 |GET /admin/orders/:id/receipt|ADMIN、FINANCE_ADMIN|已核帳訂單收據，相同結構|
 |POST /admin/orders/preview|A|`{student_id,plan_id,coupon_code?}` → 代客預覽一般方案價格|
@@ -384,15 +436,29 @@ POST /admin/sessions/:id/substitute（A）傳 actual_teacher_id,reason → 更�
 
 相同五個入口也會檢查配額。方案總量用盡回 409 `PLAN_SOLD_OUT`，學員已達每人上限回 409 `PLAN_STUDENT_LIMIT`。兩者皆達上限時優先回 `PLAN_SOLD_OUT`。限量或限購方案建單時，先以 `FOR UPDATE` 鎖定方案列，再在同一交易內計數及建立訂單，防止併發超賣。預覽檢查當下配額，正式建單仍須重新檢查。
 
+### 待付款資訊與棄單清理
+
+`GET /me/orders/:id/payment-info` 限本人，`GET /admin/orders/:id/payment-info` 限 ADMIN、FINANCE_ADMIN。查無或不屬本人回 404。只接受 PENDING_PAYMENT 或 PENDING_REVIEW，其他狀態回 409 `ORDER_NOT_PAYABLE`。
+
+回 `{order_id,status,total_minor,bank_code,bank_account,twqr,hold_expires_at,payment_due_at,last5,transfer_at}`。只在現行銀行帳戶識別碼與建單時相符時，依原訂單總額重建 TWQR。未設定或不符時 `bank_code,bank_account,twqr` 均為 null，請聯繫櫃檯。待審訂單應先查核申報紀錄，避免重複付款。
+
+新建一般購卡訂單的 `payment_due_at` 為建單後 24 小時。背景工作取消已到期、無有效保留席位且仍為 PENDING_PAYMENT 的訂單，記錄 `PAYMENT_EXPIRED`，釋放限量、個人限購、首購資格與折價券。期限為 null 或已轉 PENDING_REVIEW 的訂單不適用。期班與特別課直購另看 `hold_expires_at`，手動取消釋放保留席位時，符合遞補條件的場次會自動依序嘗試候補。
+
 ### 正式購卡與交易收據
+
+核帳交易寫入 `order_receipts`，每筆訂單與付款各限一張收據。教室、學員、訂單及付款快照與號碼、開立時間不可變更。Migration 023 以付款時間順序回填既有已履約訂單，回填時使用當時可取得的主檔。課卡與退款摘要仍反映查詢當下狀態。
+
+`PATCH /me/orders/:id/receipt/buyer` 限本人，`PATCH /admin/orders/:id/receipt/buyer` 限 ADMIN、FINANCE_ADMIN。須 CSRF 與冪等鍵，免二次驗證。僅限 FULFILLED，送 `{buyer_title?,buyer_tax_id?}` 至少一欄，回完整收據。去除首尾空白後抬頭最多 120 字元，統編須為 8 位數字字串或空字串，格式錯誤回 400 `INVALID_TAX_ID`。省略保留原值，空字串清除，修改不重編號。
 
 兩支 GET 都以訂單 UUID 為 `:id`，無 query 參數。訂單不存在，或會員端的訂單不屬於本人，回 404 `NOT_FOUND`。僅 `FULFILLED` 訂單可開立收據，`PENDING_PAYMENT`、`PENDING_REVIEW`、`CANCELLED` 回 409 `ORDER_NOT_FULFILLED`。成功回傳 JSON，可供前端顯示、列印或另存 PDF。
 
 | 欄位 | 定義 |
 |---|---|
-| `receipt_no` | `RCP-` 加付款 UUID 前 8 字元的大寫值 |
+| `receipt_no` | `RCP-YYYYMM-NNNNNN`，依台北付款月份編列的唯一六位流水號 |
+| `buyer_title,buyer_tax_id` | 買受人抬頭與統編，預設空字串 |
+| `reprint_count` | 不可遞減的重印計數，預設 0。查詢及修改買受人均不自動累加 |
 | `issued_at` | 付款建立時間，與 `payment.paid_at` 相同 |
-| `studio` | 目前教室設定的 `studio_name,studio_subtitle,contact_phone,contact_address,business_hours` |
+| `studio` | 開立時教室快照的 `studio_name,studio_subtitle,contact_phone,contact_address,business_hours` |
 | `order` | `id,created_at,status,plan_name,plan_kind,subtotal_minor,discount_minor,total_minor,coupon_code,cohort_id,special_session_id`。方案名稱與類型取訂單快照，缺值時分別為空字串與 `GENERAL`。折價券、期班與特別課欄位缺值時為 `null` |
 | `student` | `id,name,member_no,email,phone`。無會員編號或電話時為 `null` |
 | `payment` | `id,method,amount_minor,reference,paid_at,last5`。`method` 為 `CASH` 或 `BANK`，`last5` 取訂單申報資料，缺值時為 `null` |
@@ -457,8 +523,8 @@ CSV 一律用 UTF-8 字串放入 JSON，最多 5000 列，整體請求上限 4 M
 |POST /bookings/preview|S|session_id → 預覽，含 session_id,student_id,starts_at,ends_at,free_cancel_until,points_charged,value_charged_minor,allocations[]|
 |POST /bookings|S|session_id → 重新鎖定計算並回預覽欄位加 id,status=CONFIRMED|
 |POST /admin/bookings/preview、POST /admin/bookings|A|`{student_id,session_id}`；正式送出另需 `reason` → 代客預覽或確認預約|
-|GET /me/bookings|S|預約列，含上列主要欄位，不含 allocations|
-|POST /bookings/:id/cancel|S|{} → CANCELLED 或 LATE_CANCEL 預約列|
+|GET /me/bookings|S|預約列另含 `allow_drop_in,can_cancel,can_request_leave,cohort_id,cohort_name`，不含 allocations|
+|POST /bookings/:id/cancel|S|`{accept_late_cancel?}` → CANCELLED 或 LATE_CANCEL 預約列|
 |POST /admin/bookings/:id/cancel|A|`{reason,waive_late_fee?}` → 代取消。免收遲取消費只限財務授權者並須重驗密碼|
 |POST /sessions/:id/waitlist|S|{} → 候補列，滿班且尚未進入取消期限|
 |GET /me/waitlist|S|候補列含 id,session_id,queue_no,status|
@@ -473,7 +539,11 @@ CSV 一律用 UTF-8 字串放入 JSON，最多 5000 列，整體請求上限 4 M
 |POST /admin/sessions/:id/attendance|A|`{records:[{booking_id,status}]}`，非空陣列，status 限 ATTENDED／NO_SHOW；開課後登記本場預約，完課前可修改 → `{count}`|
 |POST /admin/sessions/:id/complete|A|`{expected_attendance_digest?}`，下課且點名齊全後完課。營運角色回 `{session_id,status:"COMPLETED"}`；有薪資權限時回計薪快照|
 
-allocations[] 含 card_id,points,amount_minor,remaining_points,activate,valid_from,expires_at。預覽不保留席位。首堂卡按第一次確認場次的台北日曆日起算，取消不歸零啟用日。預約即扣可用點轉入待核銷，免費取消回原卡，截止時刻仍免費。遲取消立即認列，NO_SHOW 在完課時核銷。進入免費取消期限後不再自動遞補。候補狀態 WAITING / PROMOTED / SKIPPED / CANCELLED。
+`can_cancel` 要求已確認、未開課、無點名且非整期報名或允許單堂參加。`can_request_leave` 另依整期報名、免費期限及請假剩餘次數判斷。提前 QR 報到後已有點名紀錄，學員及櫃檯取消都回 409 `ALREADY_CHECKED_IN`。
+
+學員首次取消建議明傳 `accept_late_cancel:false`。若已過免費期限，回 409 `LATE_CANCEL_CONFIRM_REQUIRED`，確認學員同意不退點後以新冪等鍵送 `true`。**省略此欄位沿用舊版預設 true，可能直接遲取消且不退點。**
+
+allocations[] 含 card_id,points,amount_minor,remaining_points,activate,valid_from,expires_at。預覽不保留席位。首堂卡按第一次確認場次的台北日曆日起算，取消不歸零啟用日。預約即扣可用點轉入待核銷，免費取消回原卡，截止時刻仍免費。遲取消立即認列，NO_SHOW 在完課時核銷。進入免費取消期限後不再自動遞補。候補遞補會跳過停權等非 ACTIVE 帳號，將該筆標為 EXPIRED 並繼續下一位。候補狀態 WAITING / PROMOTED / SKIPPED / EXPIRED / CANCELLED。
 
 `POST /bookings/preview`、`POST /bookings` 及 `POST /sessions/:id/waitlist` 會檢查場次的預約時間窗。尚未開放回 409 `BOOKING_NOT_OPEN_YET`，已到截止時間回 409 `BOOKING_CLOSED`。預約仍須在開課前完成，候補也須符合滿班及免費取消期限等原有條件。櫃檯的 `POST /admin/bookings/preview`、`POST /admin/bookings` 及 `POST /admin/sessions/:id/waitlist` 可略過自助時間窗，其餘條件照常驗證。已入隊的自動遞補，以及期班整期或專屬課卡履約，沿用既有流程。
 
